@@ -1,6 +1,6 @@
 #define MyAppName "Finalis Core"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.2.14"
+  #define MyAppVersion "2.2.15"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\windows\payload"
