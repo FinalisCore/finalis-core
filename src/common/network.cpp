@@ -113,9 +113,9 @@ NetworkConfig make_testnet() {
   net.default_seeds = {"130.61.126.39:19540", "159.200.236.114:19540"};
   // testnet-3 ran one certifier term per epoch through h=4800; v2.2.13 (C1) took over at 4801.
   net.ingress_certifier_terms_activation_height = 4801;
-  // The last flag day: signals and signaled activation from h=8001 (first block of an epoch, about
-  // 2026-11-15 14:40 UTC at 184 s per block). Below it the rules fingerprint is v2.2.14's.
-  net.upgrade_signal_activation_height = 8001;
+  // The last flag day: signals and signaled activation from h=8065 (first block of an epoch, about
+  // 2026-11-15 18:00 UTC at 184.5 s per block). Below it the rules fingerprint is v2.2.14's.
+  net.upgrade_signal_activation_height = 8065;
   net.upgrade_signal_window_blocks = 1'440;
   return net;
 }

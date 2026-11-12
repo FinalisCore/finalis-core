@@ -63,8 +63,8 @@ activation heights. Only the source of the height changes, from a constant to ch
 A fee-free transaction with no inputs and exactly one zero-value `SCUPGSIG` output: prefix(8) |
 validator_pubkey(32) | upgrade_id(32) | expiry_height(u64le) | sig(64). Nothing is spent, so the node
 can send it with the validator key alone and the operator funds nothing (decision 7, §8). It is
-accepted from the network's `upgrade_signal_activation_height` (mainnet 0; testnet-3 8001, its
-last flag day, about 2026-11-15 14:40 UTC), so releases without the mechanism never see one in a block they validate. Rules (stateless
+accepted from the network's `upgrade_signal_activation_height` (mainnet 0; testnet-3 8065, its
+last flag day, about 2026-11-15 18:00 UTC), so releases without the mechanism never see one in a block they validate. Rules (stateless
 ones in step 2a, stateful ones in 2b):
 
 - The validator key signs `upgrade_signal_message(chain_domain, upgrade_id, validator_pubkey,

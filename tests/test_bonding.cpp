@@ -1455,7 +1455,7 @@ TEST(test_upgrade_signal_validation_checks_value_signature_chain_expiry_and_shap
   ASSERT_EQ(r.error, std::string("SCUPGSIG not active on this network yet"));
   before.current_height = 100;
   ASSERT_TRUE(validate_outputs({signal_out(domain, 100)}, &before).ok);
-  ASSERT_EQ(testnet_network().upgrade_signal_activation_height, 8001u);
+  ASSERT_EQ(testnet_network().upgrade_signal_activation_height, 8065u);
   ASSERT_EQ(mainnet_network().upgrade_signal_activation_height, 0u);
 
   SpecialValidationContext timed = admit;
