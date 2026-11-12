@@ -49,6 +49,13 @@ It checks the download's checksum, installs to `/opt/finalis-core`, and runs the
 `finalis-testnet` service under its own `finalis` user, with data in `/var/lib/finalis`. Read the
 [script](../scripts/install.sh) first if you like; re-running it upgrades the node.
 
+If GitHub is unreachable, use the GitLab mirror. The script then downloads from GitLab releases by
+itself:
+
+```bash
+curl -fsSL https://gitlab.com/FinalisCore/finalis-core/-/raw/main/scripts/install.sh | bash
+```
+
 **B. Docker** (any Linux with Docker, including older distros):
 
 ```bash
@@ -63,7 +70,7 @@ Data and keys live in the `finalis-data` volume. Watch it with `docker logs -f f
 **C. Build from source** (also installs a local block explorer):
 
 ```bash
-git clone https://github.com/FinalisCore/finalis-core.git
+git clone https://github.com/FinalisCore/finalis-core.git   # or https://gitlab.com/FinalisCore/finalis-core.git
 cd finalis-core
 FINALIS_NETWORK=testnet SERVICE_NAME=finalis-testnet ./scripts/start.sh
 ```

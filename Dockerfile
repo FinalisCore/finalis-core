@@ -32,16 +32,17 @@ RUN cmake -S . -B build -G Ninja \
       -DFINALIS_BUILD_FUZZ=OFF \
       -DFINALIS_BUILD_NGINX=OFF \
       -DFINALIS_GENERATE_NGINX_CONFIG=OFF \
-    && cmake --build build --target finalis-node finalis-lightserver finalis-cli finalis-explorer finalis-nodetest -j"$(nproc)"
+    && cmake --build build --target finalis-node finalis-lightserver finalis-cli finalis-explorer finalis-nodetest finalis-updater -j"$(nproc)"
 
 # ---- Stage 2: portable Linux tarball payload ----------------------------------
 # Binaries plus every shared library they load except glibc, found through an
 # $ORIGIN-relative RPATH, so the tarball runs on any distro with glibc >= the
 # builder's (2.39: Ubuntu 24.04+, Debian 13+, Fedora 40+, Arch). Exported with
-# `docker buildx build --target dist --output type=local,dest=...`.
+# `docker buildx build --target dist --output type=local,dest=...`, or without BuildKit by
+# scripts/build_linux_release.sh.
 FROM builder AS dist-stage
 RUN set -eu; d=/dist; mkdir -p "$d/bin" "$d/lib" "$d/testnet" "$d/packaging"; \
-    for b in finalis-node finalis-lightserver finalis-cli finalis-explorer finalis-nodetest; do \
+    for b in finalis-node finalis-lightserver finalis-cli finalis-explorer finalis-nodetest finalis-updater; do \
       cp "build/$b" "$d/bin/"; strip "$d/bin/$b"; \
       ldd "build/$b" | awk '/=> \//{print $3}'; \
     done | sort -u | grep -vE '/(libc|libm|libdl|libpthread|librt|libresolv|ld-linux[^/]*)\.so' \
@@ -77,6 +78,8 @@ COPY --from=builder /src/build/finalis-lightserver /opt/finalis-core/bin/finalis
 COPY --from=builder /src/build/finalis-explorer /opt/finalis-core/bin/finalis-explorer
 # Testnet traffic tool (refuses mainnet); apps/finalis-nodetest/README.md.
 COPY --from=builder /src/build/finalis-nodetest /opt/finalis-core/bin/finalis-nodetest
+# Signed-release checks (docs/operations/UPDATER.md).
+COPY --from=builder /src/build/finalis-updater /opt/finalis-core/bin/finalis-updater
 COPY --from=builder /src/mainnet/SEEDS.json  /opt/finalis-core/mainnet/SEEDS.json
 
 ENV PATH="/opt/finalis-core/bin:${PATH}" \

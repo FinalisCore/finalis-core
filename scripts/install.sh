@@ -4,6 +4,7 @@
 # Install a Finalis testnet node from the prebuilt Linux tarball and run it under systemd.
 #
 #   curl -fsSL https://raw.githubusercontent.com/FinalisCore/finalis-core/main/scripts/install.sh | bash
+#   curl -fsSL https://gitlab.com/FinalisCore/finalis-core/-/raw/main/scripts/install.sh | bash   (mirror)
 #
 # Needs: x86_64 or aarch64 Linux with systemd and glibc >= 2.39 (Ubuntu 24.04+, Debian 13+,
 # Fedora 40+, Arch). Older systems: use the Docker image (testnet/JOIN.md).
@@ -12,6 +13,8 @@
 #   FINALIS_RELEASE    release tag to install (default: newest tagged release with Linux
 #                      packages, else the main-latest-linux pre-release)
 #   FINALIS_TARBALL    install from this local tarball instead of downloading
+#   FINALIS_RELEASE_BASE  download from this URL (a directory holding the tarball and
+#                      SHA256SUMS-linux.txt) instead of GitHub and the GitLab mirror
 #   FINALIS_NO_START=1 install without enabling and starting the service
 #
 # Re-running upgrades the binaries in place; chain data and keys are kept.
@@ -19,6 +22,7 @@
 set -euo pipefail
 
 REPO="FinalisCore/finalis-core"
+GITLAB="https://gitlab.com/FinalisCore/finalis-core/-/releases"
 OPT_DIR=/opt/finalis-core
 DATA_DIR=/var/lib/finalis
 SERVICE=finalis-testnet
@@ -67,10 +71,16 @@ if [[ -n "${FINALIS_TARBALL:-}" ]]; then
   log "Using local tarball ${FINALIS_TARBALL}"
   cp "${FINALIS_TARBALL}" "${WORK}/${ASSET}"
 else
-  if [[ -n "${FINALIS_RELEASE:-}" ]]; then
-    bases=("https://github.com/${REPO}/releases/download/${FINALIS_RELEASE}")
+  # GitHub first, then the GitLab mirror (same tarballs and checksums), so one host being down does
+  # not stop installs.
+  if [[ -n "${FINALIS_RELEASE_BASE:-}" ]]; then
+    bases=("${FINALIS_RELEASE_BASE%/}")
+  elif [[ -n "${FINALIS_RELEASE:-}" ]]; then
+    bases=("https://github.com/${REPO}/releases/download/${FINALIS_RELEASE}"
+           "${GITLAB}/${FINALIS_RELEASE}/downloads")
   else
     bases=("https://github.com/${REPO}/releases/latest/download"
+           "${GITLAB}/permalink/latest/downloads"
            "https://github.com/${REPO}/releases/download/main-latest-linux")
   fi
   got=""
@@ -82,7 +92,7 @@ else
       break
     fi
   done
-  [[ -n "${got}" ]] || die "no Linux release found on github.com/${REPO}/releases."
+  [[ -n "${got}" ]] || die "no Linux release found (tried: ${bases[*]})."
   log "Verifying checksum"
   (cd "${WORK}" && grep " ${ASSET}\$" "${SUMS}" | sha256sum -c --quiet -) || die "checksum mismatch for ${ASSET}."
 fi
@@ -115,7 +125,8 @@ ${SUDO} rm -rf "${OPT_DIR}.old"
 [[ -d "${OPT_DIR}" ]] && ${SUDO} mv "${OPT_DIR}" "${OPT_DIR}.old"
 ${SUDO} mv "${OPT_DIR}.new" "${OPT_DIR}"
 ${SUDO} rm -rf "${OPT_DIR}.old"
-for b in finalis-node finalis-lightserver finalis-cli finalis-explorer finalis-nodetest; do
+for b in finalis-node finalis-lightserver finalis-cli finalis-explorer finalis-nodetest finalis-updater; do
+  [[ -x "${OPT_DIR}/bin/${b}" ]] || continue
   ${SUDO} ln -sf "${OPT_DIR}/bin/${b}" "/usr/local/bin/${b}"
 done
 

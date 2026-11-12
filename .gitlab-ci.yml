@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: MIT
+#
+# GitLab mirror pipeline (gitlab.com/FinalisCore/finalis-core). GitHub Actions stays the main CI;
+# this one lets a release go out when GitHub is unavailable.
+#
+# - Tag v*: build the portable Linux tarball (amd64) with scripts/build_linux_release.sh, upload it to
+#   the generic package registry and publish a GitLab release that links it. scripts/install.sh falls
+#   back to these downloads (releases/<tag>/downloads, releases/permalink/latest/downloads).
+# - Started by hand (Build > Pipelines > Run pipeline): build and test (manual job, over an hour on a
+#   small runner; the free tier has 400 compute minutes a month) and a tarball dry run that builds and
+#   smoke-tests the tarball without publishing it.
+# - Ordinary pushes start no pipeline.
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+variables:
+  PACKAGE_URL: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/finalis-core/${CI_COMMIT_TAG}"
+  FINALIS_TEST_QUIET_LOGS: "1"
+
+stages:
+  - test
+  - build
+  - publish
+
+build-and-test:
+  stage: test
+  image: ubuntu:24.04
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+  allow_failure: true
+  timeout: 3h
+  script:
+    - apt-get update
+    - DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake ninja-build git pkg-config
+      libssl-dev libsodium-dev librocksdb-dev nlohmann-json3-dev
+    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFINALIS_STRICT_WARNINGS=ON
+      -DFINALIS_BUILD_NGINX=OFF -DFINALIS_GENERATE_NGINX_CONFIG=OFF
+    - cmake --build build -j"$(nproc)"
+    - ctest --test-dir build --output-on-failure --timeout 5400 -LE known-defect
+
+linux-tarball:
+  stage: build
+  image: docker:29
+  services:
+    - docker:29-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "web"
+  timeout: 2h
+  script:
+    - apk add --no-cache bash git coreutils curl tar
+    - version="$(sed -nE 's/^project\(finalis_core VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)"
+    - '[ -z "${CI_COMMIT_TAG}" ] || [ "${CI_COMMIT_TAG#v}" = "${version}" ] || { echo "tag ${CI_COMMIT_TAG} does not match CMakeLists.txt version ${version}"; exit 1; }'
+    - bash scripts/build_linux_release.sh --out out
+    - cd out
+    - cat SHA256SUMS-linux.txt
+    - '[ -n "${CI_COMMIT_TAG}" ] || { echo "dry run: not published"; exit 0; }'
+    - |
+      for f in finalis-core-linux-amd64.tar.gz SHA256SUMS-linux.txt; do
+        curl --fail --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "$f" "${PACKAGE_URL}/$f"
+      done
+  artifacts:
+    paths:
+      - out/
+    expire_in: 30 days
+
+release:
+  stage: publish
+  image: registry.gitlab.com/gitlab-org/release-cli:v0.18.0
+  rules:
+    - if: $CI_COMMIT_TAG
+  needs: [linux-tarball]
+  script:
+    - echo "Publishing ${CI_COMMIT_TAG}"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    name: "Finalis Core $CI_COMMIT_TAG"
+    description: "Finalis Core $CI_COMMIT_TAG. Linux amd64 tarball (install with scripts/install.sh). Release notes: see the GitHub release or the announcement."
+    assets:
+      links:
+        - name: finalis-core-linux-amd64.tar.gz
+          url: "${PACKAGE_URL}/finalis-core-linux-amd64.tar.gz"
+          direct_asset_path: /finalis-core-linux-amd64.tar.gz
+          link_type: package
+        - name: SHA256SUMS-linux.txt
+          url: "${PACKAGE_URL}/SHA256SUMS-linux.txt"
+          direct_asset_path: /SHA256SUMS-linux.txt
+          link_type: other
