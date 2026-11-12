@@ -49,8 +49,8 @@ It checks the download's checksum, installs to `/opt/finalis-core`, and runs the
 `finalis-testnet` service under its own `finalis` user, with data in `/var/lib/finalis`. Read the
 [script](../scripts/install.sh) first if you like; re-running it upgrades the node.
 
-If GitHub is unreachable, use the GitLab mirror. The script then downloads from GitLab releases by
-itself:
+Releases are published on GitLab, and the script downloads from there first. The same script is
+also on GitLab:
 
 ```bash
 curl -fsSL https://gitlab.com/FinalisCore/finalis-core/-/raw/main/scripts/install.sh | bash

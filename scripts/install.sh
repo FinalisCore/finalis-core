@@ -71,16 +71,16 @@ if [[ -n "${FINALIS_TARBALL:-}" ]]; then
   log "Using local tarball ${FINALIS_TARBALL}"
   cp "${FINALIS_TARBALL}" "${WORK}/${ASSET}"
 else
-  # GitHub first, then the GitLab mirror (same tarballs and checksums), so one host being down does
-  # not stop installs.
+  # GitLab first (releases are published there since 2026-11), then GitHub, so one host being down
+  # does not stop installs. Both carry the same tarball names and checksum file.
   if [[ -n "${FINALIS_RELEASE_BASE:-}" ]]; then
     bases=("${FINALIS_RELEASE_BASE%/}")
   elif [[ -n "${FINALIS_RELEASE:-}" ]]; then
-    bases=("https://github.com/${REPO}/releases/download/${FINALIS_RELEASE}"
-           "${GITLAB}/${FINALIS_RELEASE}/downloads")
+    bases=("${GITLAB}/${FINALIS_RELEASE}/downloads"
+           "https://github.com/${REPO}/releases/download/${FINALIS_RELEASE}")
   else
-    bases=("https://github.com/${REPO}/releases/latest/download"
-           "${GITLAB}/permalink/latest/downloads"
+    bases=("${GITLAB}/permalink/latest/downloads"
+           "https://github.com/${REPO}/releases/latest/download"
            "https://github.com/${REPO}/releases/download/main-latest-linux")
   fi
   got=""

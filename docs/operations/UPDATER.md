@@ -80,8 +80,8 @@ tarball (`Dockerfile` target `dist-stage`):
 
 - **GitLab mirror:** push the `v*` tag to `gitlab.com/FinalisCore/finalis-core`. `.gitlab-ci.yml`
   builds `finalis-core-linux-amd64.tar.gz`, uploads it with `SHA256SUMS-linux.txt` to the package
-  registry and publishes a GitLab release. `scripts/install.sh` tries GitHub first, then
-  `gitlab.com/FinalisCore/finalis-core/-/releases/<tag or permalink/latest>/downloads`.
+  registry and publishes a GitLab release. `scripts/install.sh` tries
+  `gitlab.com/FinalisCore/finalis-core/-/releases/<tag or permalink/latest>/downloads` first, then GitHub.
 - **Any machine with Docker:** `scripts/build_linux_release.sh [--sign-key <release key>]` writes the
   tarball, checksums and (with a key) `manifest.txt` and `manifest.sig` to `dist/release-<version>`.
   Serve that directory over HTTPS. Operators install with

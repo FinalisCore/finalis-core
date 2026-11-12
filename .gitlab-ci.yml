@@ -6,15 +6,19 @@
 # - Tag v*: build the portable Linux tarball (amd64) with scripts/build_linux_release.sh, upload it to
 #   the generic package registry and publish a GitLab release that links it. scripts/install.sh falls
 #   back to these downloads (releases/<tag>/downloads, releases/permalink/latest/downloads).
-# - Started by hand (Build > Pipelines > Run pipeline): build and test (manual job, over an hour on a
-#   small runner; the free tier has 400 compute minutes a month) and a tarball dry run that builds and
+# - Build and test runs on the project's own runner (tag `finalis-self`, docs/operations/GITLAB.md),
+#   so it uses no shared-runner minutes: on every push to main, on merge requests, and when started by
+#   hand. Without that runner online the job waits.
+# - Started by hand (Build > Pipelines > Run pipeline): also a tarball dry run that builds and
 #   smoke-tests the tarball without publishing it.
-# - Ordinary pushes start no pipeline.
+# - Other branch pushes start no pipeline.
 
 workflow:
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/
     - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
 
 variables:
   PACKAGE_URL: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/finalis-core/${CI_COMMIT_TAG}"
@@ -28,15 +32,16 @@ stages:
 build-and-test:
   stage: test
   image: ubuntu:24.04
+  tags: [finalis-self]
   rules:
-    - if: $CI_PIPELINE_SOURCE == "web"
-      when: manual
-  allow_failure: true
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
   timeout: 3h
   script:
     - apt-get update
     - DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake ninja-build git pkg-config
-      libssl-dev libsodium-dev librocksdb-dev nlohmann-json3-dev
+      libssl-dev libsodium-dev librocksdb-dev nlohmann-json3-dev python3
     - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFINALIS_STRICT_WARNINGS=ON
       -DFINALIS_BUILD_NGINX=OFF -DFINALIS_GENERATE_NGINX_CONFIG=OFF
     - cmake --build build -j"$(nproc)"
@@ -52,6 +57,7 @@ linux-tarball:
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_PIPELINE_SOURCE == "web"
+  needs: []
   timeout: 2h
   script:
     - apk add --no-cache bash git coreutils curl tar
