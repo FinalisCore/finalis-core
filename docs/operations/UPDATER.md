@@ -72,3 +72,20 @@ fewer keys is then reported `untrusted`.
   rollback, never below an ACTIVE upgrade): §9.2–9.3.
 - The early-adopter gate for unattended install (§9.3).
 - Reproducible builds with independent builders (§9.1).
+
+## Publishing a release without GitHub
+
+GitHub Actions builds releases normally. If GitHub is unavailable, either path gives the same Linux
+tarball (`Dockerfile` target `dist-stage`):
+
+- **GitLab mirror:** push the `v*` tag to `gitlab.com/FinalisCore/finalis-core`. `.gitlab-ci.yml`
+  builds `finalis-core-linux-amd64.tar.gz`, uploads it with `SHA256SUMS-linux.txt` to the package
+  registry and publishes a GitLab release. `scripts/install.sh` tries
+  `gitlab.com/FinalisCore/finalis-core/-/releases/<tag or permalink/latest>/downloads` first, then GitHub.
+- **Any machine with Docker:** `scripts/build_linux_release.sh [--sign-key <release key>]` writes the
+  tarball, checksums and (with a key) `manifest.txt` and `manifest.sig` to `dist/release-<version>`.
+  Serve that directory over HTTPS. Operators install with
+  `FINALIS_RELEASE_BASE=https://<host>/<dir> bash install.sh` and check it with
+  `finalis-updater check --url https://<host>/<dir>`.
+
+Both build amd64 only; arm64 and Windows still need GitHub Actions or an arm64 or Windows machine.
