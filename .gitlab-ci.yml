@@ -11,9 +11,24 @@
 # - Build and test runs on the project's own runner (tag `finalis-self`, docs/operations/GITLAB.md),
 #   so it uses no shared-runner minutes: on every push to main, on merge requests, and when started by
 #   hand. Without that runner online the job waits.
-# - Started by hand (Build > Pipelines > Run pipeline): also a tarball dry run that builds and
+# - Started by hand (Build > Pipelines > New pipeline): also a tarball dry run that builds and
 #   smoke-tests the tarball without publishing it.
 # - Other branch pushes start no pipeline.
+#
+# Inputs are set on Build > Pipelines > New pipeline; pushes, tags and merge requests use the
+# defaults. They are inputs, not pipeline variables, because GitLab.com blocks pipeline variables in
+# new projects.
+spec:
+  inputs:
+    image_ref:
+      description: "Docker image: an existing release tag to build and publish, e.g. v2.2.15. Empty = test build, nothing pushed."
+      default: ""
+      regex: ^(v[0-9]+\.[0-9]+\.[0-9]+)?$
+    image_latest:
+      description: "Docker image: also move the latest tag to this release."
+      type: boolean
+      default: true
+---
 
 workflow:
   rules:
@@ -23,6 +38,8 @@ workflow:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
 
 variables:
+  IMAGE_REF: "$[[ inputs.image_ref ]]"
+  IMAGE_LATEST: "$[[ inputs.image_latest ]]"
   PACKAGE_URL: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/finalis-core/${CI_COMMIT_TAG}"
   FINALIS_TEST_QUIET_LOGS: "1"
 
@@ -82,9 +99,9 @@ linux-tarball:
 # Each architecture builds natively on a GitLab shared runner and pushes <version>-<arch>;
 # docker-manifest joins them into <version>, <major>.<minor> and latest.
 # - Tag v*: build and publish that tag.
-# - Started by hand with IMAGE_REF=v<x.y.z>: check out that existing tag, build and publish it (for a
-#   tag that was pushed before these jobs existed). IMAGE_LATEST=0 leaves `latest` alone.
-# - Started by hand without IMAGE_REF: build and smoke-test only, nothing is pushed.
+# - Started by hand with input image_ref=v<x.y.z>: check out that existing tag, build and publish it
+#   (for a tag that was pushed before these jobs existed). image_latest=false leaves `latest` alone.
+# - Started by hand with image_ref empty: build and smoke-test only, nothing is pushed.
 .docker-image:
   stage: build
   image: docker:29
@@ -158,7 +175,7 @@ docker-manifest:
       img="${CI_REGISTRY_IMAGE}"
       echo "${CI_REGISTRY_PASSWORD}" | docker login -u "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
       tags="-t ${img}:${version} -t ${img}:${minor}"
-      [ "${IMAGE_LATEST:-1}" = "0" ] || tags="${tags} -t ${img}:latest"
+      [ "${IMAGE_LATEST:-true}" = "false" ] || tags="${tags} -t ${img}:latest"
       docker buildx imagetools create ${tags} "${img}:${version}-amd64" "${img}:${version}-arm64"
       docker buildx imagetools inspect "${img}:${version}"
 
