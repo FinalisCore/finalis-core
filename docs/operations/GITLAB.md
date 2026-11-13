@@ -1,51 +1,29 @@
-# GitLab: mirror, CI runner and releases
+# GitLab: CI and releases
 
-The project lives at `gitlab.com/FinalisCore/finalis-core` as well as GitHub. `.gitlab-ci.yml`:
+The project lives at `gitlab.com/FinalisCore/finalis-core` (group `finaliscore`; the GitHub
+account is suspended). `.gitlab-ci.yml`:
 
 | Job | Runs on | When |
 |---|---|---|
-| `build-and-test` (full build, `ctest -LE known-defect`) | the project runner (tag `finalis-self`) | push to `main`, merge requests, pipelines started by hand |
+| `build-and-test` (full build, `ctest -LE known-defect`) | GitLab shared runner `saas-linux-medium-amd64` (4 vCPU, 16 GB) | push to `main`, merge requests, pipelines started by hand |
 | `linux-tarball` | GitLab shared runners | `v*` tags (publishes), pipelines started by hand (dry run) |
 | `release` | GitLab shared runners | `v*` tags |
 | `docker-image-amd64`, `docker-image-arm64`, `docker-manifest` | GitLab shared runners (arm64: `saas-linux-small-arm64`) | `v*` tags (publish), pipelines started by hand (dry run, or publish with input `image_ref`) |
 
-Release builds use shared runners, so a release does not depend on one machine being on. Tests use
-the project runner, so they cost no shared-runner minutes (the free tier has 400 a month, and one
-full test run takes about 47).
+Everything runs on GitLab's shared runners, so no machine of ours has to be on.
 
-## Set up the project runner
+## CI minutes
 
-On a Linux machine with Docker (the full suite needs about 4 cores, 8 GB RAM and 10 GB disk):
+The group is in the GitLab for Open Source program (approved 2026-11-13): Ultimate tier with about
+50,000 compute minutes a month, instead of the free tier's 400. One full test run takes about 47
+minutes of wall time. Check use under the group's **Settings > Usage quotas**.
 
-1. GitLab: **Settings > CI/CD > Runners > New project runner**.
-   - Tags: `finalis-self`.
-   - Leave "Run untagged jobs" off, so only jobs that ask for this runner land on it.
-   - Create, then copy the token (`glrt-…`).
-2. Install and register:
-
-   ```bash
-   curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" | sudo bash
-   sudo apt-get install -y gitlab-runner
-   sudo gitlab-runner register --non-interactive --url https://gitlab.com --token glrt-XXXX \
-     --executor docker --docker-image ubuntu:24.04 --description finalis-runner
-   sudo sed -i 's/^concurrent = .*/concurrent = 1/' /etc/gitlab-runner/config.toml
-   sudo systemctl restart gitlab-runner
-   ```
-
-3. The runner shows a green dot under **Settings > CI/CD > Runners**.
-
-Security:
-- Jobs run in throwaway Docker containers (not privileged), but they run code from the repository.
-  Only project members can start pipelines on this runner; pipelines from forks run in the fork.
-- Do not use a machine that holds validator or release keys outside Docker, unless you accept that
-  a malicious commit by a member could reach them.
-- Keep the member list short.
-
-## More shared-runner minutes
-
-Apply to the GitLab for Open Source program (<https://about.gitlab.com/solutions/open-source/join/>):
-it is free for public projects under an OSI license (MIT here), and gives about 50,000 compute
-minutes a month. It is renewed yearly.
+- The program is renewed yearly: GitLab emails a renewal link and coupon. Only the person who
+  claimed the subscription in the Customers Portal can renew it.
+- The program only accepts projects inside a group, not in a personal namespace.
+- On GitLab.com a project with container images cannot move to another top-level namespace, and a
+  user with registry images cannot be renamed. Delete the images first and rebuild them afterwards
+  (Run pipeline with input `image_ref`).
 
 ## Releases
 
