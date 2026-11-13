@@ -89,7 +89,7 @@ volume (the wallet stays there):
 ```bash
 docker run -d --name finalis-nodetest --restart unless-stopped --network host \
   -v finalis-data:/var/lib/finalis --entrypoint finalis-nodetest \
-  ghcr.io/finaliscore/finalis-core:latest auto
+  registry.gitlab.com/finaliscore/finalis-core:latest auto
 docker logs -f finalis-nodetest
 ```
 

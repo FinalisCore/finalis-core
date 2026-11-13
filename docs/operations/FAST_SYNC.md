@@ -30,7 +30,7 @@ and keeps `keystore/` and `logs/`. Try `--dry-run` first; it validates the file 
 | install (see [testnet/JOIN.md](../../testnet/JOIN.md)) | commands |
 |---|---|
 | A. prebuilt | `sudo systemctl stop finalis-testnet`<br>`sudo -u finalis -H finalis-cli --testnet fast_sync --snapshot /path/snap.bin --dry-run`<br>`sudo -u finalis -H finalis-cli --testnet fast_sync --snapshot /path/snap.bin --force`<br>`sudo systemctl start finalis-testnet` |
-| B. Docker | `docker stop finalis`<br>`docker run --rm --entrypoint finalis-cli -v finalis-data:/var/lib/finalis -v "$PWD":/snap:ro ghcr.io/finaliscore/finalis-core:latest --testnet fast_sync --snapshot /snap/snap.bin --force`<br>`docker start finalis` |
+| B. Docker | `docker stop finalis`<br>`docker run --rm --entrypoint finalis-cli -v finalis-data:/var/lib/finalis -v "$PWD":/snap:ro registry.gitlab.com/finaliscore/finalis-core:latest --testnet fast_sync --snapshot /snap/snap.bin --force`<br>`docker start finalis` |
 | C. source | `sudo systemctl stop finalis-testnet`<br>`./build/finalis-cli --testnet fast_sync --snapshot /path/snap.bin --force`<br>`sudo systemctl start finalis-testnet` |
 
 For A, the file must be readable by the `finalis` user. Without `--db`, `finalis-cli` uses the same
