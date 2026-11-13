@@ -8,9 +8,8 @@
 #   back to these downloads (releases/<tag>/downloads, releases/permalink/latest/downloads).
 # - Tag v*: also the Docker image registry.gitlab.com/finaliscore/finalis-core (amd64 + arm64,
 #   see docker-image-* below).
-# - Build and test runs on the project's own runner (tag `finalis-self`, docs/operations/GITLAB.md),
-#   so it uses no shared-runner minutes: on every push to main, on merge requests, and when started by
-#   hand. Without that runner online the job waits.
+# - Build and test runs on a GitLab shared runner (saas-linux-medium-amd64; the group has the GitLab
+#   for Open Source minutes): on every push to main, on merge requests, and when started by hand.
 # - Started by hand (Build > Pipelines > New pipeline): also a tarball dry run that builds and
 #   smoke-tests the tarball without publishing it.
 # - Other branch pushes start no pipeline.
@@ -51,7 +50,8 @@ stages:
 build-and-test:
   stage: test
   image: ubuntu:24.04
-  tags: [finalis-self]
+  # GitLab shared runner, 4 vCPU / 16 GB (the full suite needs about 4 cores and 8 GB).
+  tags: [saas-linux-medium-amd64]
   rules:
     - if: $CI_COMMIT_TAG
       when: never
