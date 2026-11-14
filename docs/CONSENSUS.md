@@ -380,6 +380,10 @@ data, so every node names the same certifier; a node without that data does not 
 that stops signing therefore holds a lane for at most about a liveness window plus a term, and a
 censoring one for a term.
 
+No rule makes a leader include certified records: a proposal that leaves them out is valid, and the
+bound is leader rotation (a left-out transaction finalizes under later leaders,
+`test_tx_left_out_by_censoring_leader_finalizes_under_later_leaders`).
+
 Uncertified mempool transactions are re-tried every 5 s and at each term change. While the certifier is
 not a direct peer, a transaction is relayed to the other validators once per term. Both parameters are
 part of the handshake's consensus-rules fingerprint.

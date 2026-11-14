@@ -6535,6 +6535,87 @@ TEST(test_tx_final_within_epoch_when_designated_certifier_online) {
   ASSERT_TRUE(certifier_scenario_tx_final_in_time(false));
 }
 
+// Censorship bound: honest validators accept a leader's proposal that leaves out an already certified
+// transaction (no rule forces inclusion), so the protection is leader rotation. The left-out
+// transaction must still finalize within a few heights once other leaders propose.
+TEST(test_tx_left_out_by_censoring_leader_finalizes_under_later_leaders) {
+  constexpr std::uint64_t kEpochBlocks = 64;
+  constexpr std::uint64_t kFinalWithinBlocks = 6;
+  const auto keys = node::Node::deterministic_test_keypairs();
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_censoring_leader"), 4, 4, MAX_COMMITTEE,
+                              [](node::NodeConfig& cfg) { cfg.network.committee_epoch_blocks = kEpochBlocks; });
+  auto& nodes = cluster.nodes;
+
+  std::optional<FundedTestWallet> funded;
+  ASSERT_TRUE(wait_for([&]() {
+    for (const auto& n : nodes)
+      if (n->status().height < 3) return false;
+    funded = find_funded_test_wallet(*nodes[0], keys, 1'000'000, 1);
+    return funded.has_value();
+  }, ci_timeout_seconds(120)));
+
+  for (auto& n : nodes) n->pause_proposals_for_test(true);
+  ASSERT_TRUE(wait_for_stable_same_tip(nodes, ci_timeout_seconds(30)));
+  const std::uint64_t h = nodes[0]->status().height + 1;
+  funded = find_funded_test_wallet(*nodes[0], keys, 1'000'000, 1);
+  ASSERT_TRUE(funded.has_value());
+
+  const auto leader_pub = nodes[0]->proposer_for_height_round_for_test(h, 0);
+  ASSERT_TRUE(leader_pub.has_value());
+  int leader = -1;
+  for (int i = 0; i < 4; ++i)
+    if (nodes[i]->local_validator_pubkey_for_test() == *leader_pub) leader = i;
+  ASSERT_TRUE(leader >= 0);
+
+  // The censoring proposal: built before the transaction exists, so it carries no records.
+  const auto censored = nodes[leader]->build_frontier_proposal_for_test(h, 0);
+  ASSERT_TRUE(censored.has_value());
+  ASSERT_TRUE(censored->ordered_records.empty());
+
+  const auto& sender = keys[funded->key_index];
+  const auto sender_pkh = crypto::h160(Bytes(sender.public_key.begin(), sender.public_key.end()));
+  std::array<std::uint8_t, 20> recipient_pkh{};
+  recipient_pkh.fill(0xC3);
+  const auto& prev = funded->utxos.front();
+  std::vector<TxOut> outputs{TxOut{1'000, address::p2pkh_script_pubkey(recipient_pkh)},
+                             TxOut{prev.second.value - 1'000 - 10'000, address::p2pkh_script_pubkey(sender_pkh)}};
+  std::string err;
+  const auto tx = build_signed_p2pkh_tx_single_input(node_chain_domain(nodes[0]), prev.first, prev.second,
+                                                     Bytes(sender.private_key.begin(), sender.private_key.end()), outputs, &err);
+  ASSERT_TRUE(tx.has_value());
+  ASSERT_TRUE(nodes[leader]->inject_tx_for_test(*tx, true));
+
+  // The transaction is certified and the leader holds it: an honest build at (h, 0) would include it.
+  ASSERT_TRUE(wait_for([&]() {
+    const auto honest = nodes[leader]->build_frontier_proposal_for_test(h, 0);
+    return honest.has_value() && !honest->ordered_records.empty();
+  }, ci_timeout_seconds(30)));
+
+  // The leader proposes without it, and every honest validator accepts that proposal.
+  const auto msg = make_test_frontier_propose_msg(nodes[0]->consensus_domain_for_test(), *censored);
+  for (auto& n : nodes) ASSERT_EQ(n->inject_network_propose_result_for_test(msg), std::string("accepted"));
+  ASSERT_TRUE(wait_for([&]() {
+    for (const auto& n : nodes)
+      if (n->status().height < h) return false;
+    return true;
+  }, ci_timeout_seconds(60)));
+  ASSERT_EQ(nodes[0]->status().transition_hash, censored->transition.transition_id());
+  ASSERT_TRUE(nodes[0]->find_utxos_by_pubkey_hash_for_test(recipient_pkh).empty());
+
+  // Later leaders include it.
+  for (auto& n : nodes) n->pause_proposals_for_test(false);
+  const std::uint64_t deadline = h + kFinalWithinBlocks;
+  bool final_in_time = false;
+  ASSERT_TRUE(wait_for([&]() {
+    if (!nodes[0]->find_utxos_by_pubkey_hash_for_test(recipient_pkh).empty()) {
+      final_in_time = nodes[0]->status().height <= deadline + 1;  // seen within a poll of the deadline
+      return true;
+    }
+    return nodes[0]->status().height > deadline;
+  }, ci_timeout_seconds(180)));
+  ASSERT_TRUE(final_in_time);
+}
+
 TEST(test_tx_status_reports_certified_ingress_before_finalization) {
   const std::string base = unique_test_base("/tmp/finalis_it_tx_status_certified_ingress");
 
