@@ -2632,6 +2632,10 @@ void Node::maybe_refresh_stun_external_endpoint(std::uint64_t now_ms) {
     used_server = server;
     std::string err;
     auto mapped = stun_query_external_endpoint(server, cfg_.p2p_port, cfg_.stun_timeout_ms, &err);
+    // STUN gives the public IP only. Its port is the UDP mapping the NAT made for this query (random
+    // behind symmetric or carrier-grade NAT), not the TCP port peers dial; that is the P2P port, the
+    // one an operator forwards (N1, tests/KNOWN_DEFECTS.md).
+    if (mapped.has_value()) mapped->port = cfg_.p2p_port;
     if (mapped.has_value()) {
       std::lock_guard<std::mutex> lk(mu_);
       auto& st = stun_server_backoff_[server];

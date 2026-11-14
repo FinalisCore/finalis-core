@@ -6616,6 +6616,101 @@ TEST(test_tx_left_out_by_censoring_leader_finalizes_under_later_leaders) {
   ASSERT_TRUE(final_in_time);
 }
 
+// N1: behind a NAT that rewrites source ports (symmetric NAT, carrier-grade NAT), STUN
+// reports the UDP port the NAT picked for the STUN query, not the TCP port peers must dial. The node
+// must take only the public IP from STUN and announce it with its own P2P port (the port an operator
+// forwards). A fake STUN server on loopback answers 203.0.113.7 with a different port.
+TEST(test_stun_endpoint_announces_p2p_port_not_the_stun_mapped_udp_port) {
+  const std::string base = unique_test_base("/tmp/finalis_it_stun_mapped_port");
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+
+  ASSERT_TRUE(finalis::net::ensure_sockets());
+  auto stun_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  ASSERT_TRUE(finalis::net::valid_socket(stun_fd));
+  sockaddr_in stun_addr{};
+  stun_addr.sin_family = AF_INET;
+  stun_addr.sin_port = htons(0);
+  stun_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_TRUE(::bind(stun_fd, reinterpret_cast<sockaddr*>(&stun_addr), sizeof(stun_addr)) == 0);
+  socklen_t stun_len = sizeof(stun_addr);
+  ASSERT_TRUE(::getsockname(stun_fd, reinterpret_cast<sockaddr*>(&stun_addr), &stun_len) == 0);
+  const std::uint16_t stun_port = ntohs(stun_addr.sin_port);
+
+  const std::uint16_t p2p_port = reserve_test_port();
+  ASSERT_TRUE(p2p_port != 0);
+  const std::uint16_t nat_port = static_cast<std::uint16_t>(p2p_port == 40'000 ? 40'001 : 40'000);
+  constexpr std::uint32_t kPublicIp = (203u << 24) | (0u << 16) | (113u << 8) | 7u;  // 203.0.113.7
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> answered{0};
+  std::thread stun_server([&]() {
+    while (!stop.load()) {
+      if (!finalis::net::wait_readable(stun_fd, 100)) continue;
+      std::array<std::uint8_t, 512> req{};
+      sockaddr_in from{};
+      socklen_t from_len = sizeof(from);
+      const int n = ::recvfrom(stun_fd, reinterpret_cast<char*>(req.data()), static_cast<int>(req.size()), 0,
+                               reinterpret_cast<sockaddr*>(&from), &from_len);
+      if (n < 20 || req[0] != 0x00 || req[1] != 0x01) continue;
+      std::array<std::uint8_t, 32> resp{};
+      resp[0] = 0x01;  // Binding Success Response
+      resp[1] = 0x01;
+      resp[3] = 12;  // one 12-byte attribute
+      for (int i = 4; i < 20; ++i) resp[i] = req[i];  // magic cookie + transaction id
+      resp[20] = 0x00;  // XOR-MAPPED-ADDRESS
+      resp[21] = 0x20;
+      resp[23] = 8;
+      resp[25] = 0x01;  // IPv4
+      const std::uint16_t xport = static_cast<std::uint16_t>(nat_port ^ 0x2112);
+      resp[26] = static_cast<std::uint8_t>(xport >> 8);
+      resp[27] = static_cast<std::uint8_t>(xport);
+      const std::uint32_t xip = kPublicIp ^ 0x2112A442u;
+      for (int i = 0; i < 4; ++i) resp[28 + i] = static_cast<std::uint8_t>(xip >> (24 - 8 * i));
+      (void)::sendto(stun_fd, reinterpret_cast<const char*>(resp.data()), static_cast<int>(resp.size()), 0,
+                     reinterpret_cast<const sockaddr*>(&from), from_len);
+      ++answered;
+    }
+  });
+
+  auto cfg = single_node_cfg(base, 1);
+  cfg.disable_p2p = false;
+  cfg.listen = true;
+  cfg.public_mode = true;
+  cfg.bind_ip = "127.0.0.1";  // loopback bind: the config gives no endpoint, so STUN is the source
+  cfg.p2p_port = p2p_port;
+  cfg.dns_seeds = false;
+  cfg.network.default_seeds.clear();
+  cfg.nat_pmp_enabled = false;
+  cfg.upnp_igd_enabled = false;
+  cfg.stun_servers = {"127.0.0.1:" + std::to_string(stun_port)};
+  ASSERT_TRUE(write_mainnet_genesis_file(cfg.genesis_path, 1));
+  keystore::ValidatorKey key;
+  std::string kerr;
+  ASSERT_TRUE(keystore::create_validator_keystore(cfg.validator_key_file, cfg.validator_passphrase, "mainnet", "sc",
+                                                  deterministic_seed_for_node_id(0), &key, &kerr));
+
+  std::optional<p2p::NetAddress> advertised;
+  {
+    node::Node node(cfg);
+    ASSERT_TRUE(node.init());
+    node.start();
+    (void)wait_for([&]() {
+      advertised = node.advertised_endpoint_for_test();
+      return advertised.has_value();
+    }, ci_timeout_seconds(20));
+    node.stop();
+  }
+  stop.store(true);
+  stun_server.join();
+  finalis::net::close_socket(stun_fd);
+
+  ASSERT_TRUE(answered.load() > 0);
+  ASSERT_TRUE(advertised.has_value());
+  ASSERT_EQ(advertised->ip, std::string("203.0.113.7"));
+  ASSERT_EQ(advertised->port, p2p_port);
+}
+
 TEST(test_tx_status_reports_certified_ingress_before_finalization) {
   const std::string base = unique_test_base("/tmp/finalis_it_tx_status_certified_ingress");
 

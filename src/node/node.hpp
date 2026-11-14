@@ -404,6 +404,7 @@ class Node {
   std::uint16_t p2p_port_for_test() const;
   bool endpoint_is_obvious_self_for_test(const std::string& host, std::uint16_t port) const;
   bool self_endpoint_suppressed_for_test(const std::string& host, std::uint16_t port) const;
+  std::optional<p2p::NetAddress> advertised_endpoint_for_test() const;
   std::optional<FrontierProposal> build_frontier_proposal_for_test(std::uint64_t height, std::uint32_t round);
   std::string last_test_hook_error_for_test() const;
   // Replaces the process exit, and holds the node lock as a freeze would.
