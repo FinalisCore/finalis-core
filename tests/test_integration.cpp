@@ -6711,6 +6711,65 @@ TEST(test_stun_endpoint_announces_p2p_port_not_the_stun_mapped_udp_port) {
   ASSERT_EQ(advertised->port, p2p_port);
 }
 
+// A listener that no peer dials in to reports not_seen after the grace period; once a peer completes
+// an inbound handshake it reports reachable. Loopback stands in for a public address here.
+TEST(test_inbound_reachability_reports_not_seen_until_a_peer_dials_in) {
+  const std::string base = unique_test_base("/tmp/finalis_it_inbound_reachability");
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+
+  const std::uint16_t port_a = reserve_test_port();
+  const std::uint16_t port_b = reserve_test_port();
+  ASSERT_TRUE(port_a != 0 && port_b != 0 && port_a != port_b);
+  auto make_cfg = [&](int id, std::uint16_t port) {
+    auto cfg = single_node_cfg(base + "/n" + std::to_string(id), 1);
+    cfg.node_id = id;
+    cfg.genesis_path = base + "/genesis.json";
+    cfg.disable_p2p = false;
+    cfg.listen = true;
+    cfg.bind_ip = "127.0.0.1";
+    cfg.p2p_port = port;
+    cfg.dns_seeds = false;
+    cfg.network.default_seeds.clear();
+    cfg.nat_pmp_enabled = false;
+    cfg.upnp_igd_enabled = false;
+    cfg.stun_servers.clear();
+    return cfg;
+  };
+  auto cfg_a = make_cfg(1, port_a);
+  cfg_a.public_mode = true;
+  cfg_a.external_endpoint = "203.0.113.7:" + std::to_string(port_a);
+  cfg_a.inbound_reachability_grace_ms = 1500;
+  auto cfg_b = make_cfg(2, port_b);
+  ASSERT_TRUE(write_mainnet_genesis_file(cfg_a.genesis_path, 1));
+  keystore::ValidatorKey key;
+  std::string kerr;
+  ASSERT_TRUE(keystore::create_validator_keystore(cfg_a.validator_key_file, cfg_a.validator_passphrase, "mainnet",
+                                                  "sc", deterministic_seed_for_node_id(0), &key, &kerr));
+
+  node::Node a(cfg_a);
+  ASSERT_TRUE(a.init());
+  a.set_loopback_inbound_counts_for_test(true);
+  a.start();
+  ASSERT_EQ(a.inbound_reachability_for_test(), std::string("waiting"));
+  ASSERT_TRUE(wait_for([&]() { return a.inbound_reachability_for_test() == "not_seen"; }, ci_timeout_seconds(10)));
+
+  cfg_b.peers.push_back("127.0.0.1:" + std::to_string(port_a));
+  ASSERT_TRUE(keystore::create_validator_keystore(cfg_b.validator_key_file, cfg_b.validator_passphrase, "mainnet",
+                                                  "sc", deterministic_seed_for_node_id(1), &key, &kerr));
+  {
+    node::Node b(cfg_b);
+    ASSERT_TRUE(b.init());
+    b.start();
+    ASSERT_TRUE(
+        wait_for([&]() { return a.inbound_reachability_for_test() == "reachable"; }, ci_timeout_seconds(20)));
+    b.stop();
+  }
+  // The inbound handshake proves the endpoint after the peer has gone.
+  ASSERT_EQ(a.inbound_reachability_for_test(), std::string("reachable"));
+  a.stop();
+}
+
 TEST(test_tx_status_reports_certified_ingress_before_finalization) {
   const std::string base = unique_test_base("/tmp/finalis_it_tx_status_certified_ingress");
 

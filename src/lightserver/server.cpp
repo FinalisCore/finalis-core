@@ -1186,6 +1186,9 @@ std::string readiness_json(const storage::NodeRuntimeStatusSnapshot& snapshot) {
       << ",\"stun_endpoint_change_hits\":" << snapshot.stun_endpoint_change_hits
       << ",\"stun_endpoint_change_required_hits\":" << snapshot.stun_endpoint_change_required_hits
       << ",\"stun_endpoint_candidate\":\"" << minijson::escape(snapshot.stun_endpoint_candidate) << "\""
+      << ",\"inbound_reachability\":\"" << minijson::escape(snapshot.inbound_reachability) << "\""
+      << ",\"public_inbound_connected\":" << snapshot.public_inbound_connected
+      << ",\"last_public_inbound_unix_ms\":" << snapshot.last_public_inbound_unix_ms
       << ",\"abstaining_heights\":" << abstaining_heights_json(snapshot.abstaining_heights)
       << ",\"finalized_lag\":" << snapshot.finalized_lag
       << ",\"peer_height_disagreement\":" << (snapshot.peer_height_disagreement ? "true" : "false")
@@ -2343,6 +2346,15 @@ std::string Server::handle_rpc_body(const std::string& body, RpcSurface surface)
     else oss << "null";
     oss << ",\"stun_endpoint_candidate\":";
     if (runtime.has_value()) oss << "\"" << minijson::escape(runtime->stun_endpoint_candidate) << "\"";
+    else oss << "null";
+    oss << ",\"inbound_reachability\":";
+    if (runtime.has_value()) oss << "\"" << minijson::escape(runtime->inbound_reachability) << "\"";
+    else oss << "null";
+    oss << ",\"public_inbound_connected\":";
+    if (runtime.has_value()) oss << runtime->public_inbound_connected;
+    else oss << "null";
+    oss << ",\"last_public_inbound_unix_ms\":";
+    if (runtime.has_value()) oss << runtime->last_public_inbound_unix_ms;
     else oss << "null";
     oss << ",\"abstaining_heights\":";
     if (runtime.has_value()) oss << abstaining_heights_json(runtime->abstaining_heights);

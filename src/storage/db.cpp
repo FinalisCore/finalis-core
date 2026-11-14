@@ -1075,6 +1075,9 @@ Bytes serialize_node_runtime_status_snapshot(const NodeRuntimeStatusSnapshot& sn
   w.u64le(snapshot.rejected_consensus_rules);
   w.u64le(snapshot.upgrade_required_height);
   w.bytes_fixed(snapshot.upgrade_required_id);
+  w.varbytes(Bytes(snapshot.inbound_reachability.begin(), snapshot.inbound_reachability.end()));
+  w.u64le(snapshot.public_inbound_connected);
+  w.u64le(snapshot.last_public_inbound_unix_ms);
   return w.take();
 }
 
@@ -1325,6 +1328,14 @@ std::optional<NodeRuntimeStatusSnapshot> parse_node_runtime_status_snapshot(cons
         if (!required_height || !required_id) return false;
         snapshot.upgrade_required_height = *required_height;
         snapshot.upgrade_required_id = *required_id;
+        if (r.eof()) return true;
+        auto reachability = r.varbytes();
+        auto public_inbound = r.u64le();
+        auto last_public_inbound = r.u64le();
+        if (!reachability || !public_inbound || !last_public_inbound) return false;
+        snapshot.inbound_reachability = std::string(reachability->begin(), reachability->end());
+        snapshot.public_inbound_connected = *public_inbound;
+        snapshot.last_public_inbound_unix_ms = *last_public_inbound;
         return r.eof();
       })) {
     return std::nullopt;

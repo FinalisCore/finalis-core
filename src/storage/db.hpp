@@ -143,6 +143,11 @@ struct NodeRuntimeStatusSnapshot {
   std::uint32_t stun_endpoint_change_hits{0};
   std::uint32_t stun_endpoint_change_required_hits{0};
   std::string stun_endpoint_candidate;
+  // See inbound_reachability_state (node_internal.hpp). Judged from peers that dialed in, so a
+  // reachable node nobody has dialed yet also shows not_seen.
+  std::string inbound_reachability;
+  std::uint64_t public_inbound_connected{0};
+  std::uint64_t last_public_inbound_unix_ms{0};
   // Heights at which the node abstains from signing because its consensus safety state was unreadable.
   std::vector<std::uint64_t> abstaining_heights;
   // Quorum diagnosis for the next height. halt_reason is empty while the chain finalizes, otherwise

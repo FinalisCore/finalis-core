@@ -384,3 +384,16 @@ TEST(test_quorum_diagnosis_reports_upgrade_required) {
   ASSERT_TRUE(blocked.find("install a release") != std::string::npos);
   ASSERT_TRUE(blocked.find('"') == std::string::npos);
 }
+
+TEST(test_inbound_reachability_state_rules) {
+  using node::detail::inbound_reachability_state;
+  constexpr std::uint64_t grace = 1000;
+  ASSERT_EQ(inbound_reachability_state(false, 0, 0, 5, 10'000, grace), std::string("none"));
+  ASSERT_EQ(inbound_reachability_state(true, 5000, 0, 0, 5500, grace), std::string("waiting"));
+  ASSERT_EQ(inbound_reachability_state(true, 5000, 0, 0, 6000, grace), std::string("not_seen"));
+  ASSERT_EQ(inbound_reachability_state(true, 5000, 0, 1, 9000, grace), std::string("reachable"));
+  ASSERT_EQ(inbound_reachability_state(true, 5000, 5200, 0, 9000, grace), std::string("reachable"));
+  // Inbound seen before the endpoint changed proves only the old endpoint.
+  ASSERT_EQ(inbound_reachability_state(true, 5000, 4900, 0, 9000, grace), std::string("not_seen"));
+  ASSERT_EQ(inbound_reachability_state(true, 5000, 4900, 0, 5100, grace), std::string("waiting"));
+}
