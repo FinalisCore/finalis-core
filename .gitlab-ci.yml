@@ -74,7 +74,7 @@ build-and-test:
       else
         echo "known-defect tests: OPEN DEFECTS REPRODUCED (tests/KNOWN_DEFECTS.md)"
       fi
-    - fuzz/replay_known_defects.sh build || echo "known-defect fuzz reproducers: OPEN DEFECTS REPRODUCED"
+    - 'fuzz/replay_known_defects.sh build || echo "known-defect fuzz reproducers: OPEN DEFECTS REPRODUCED"'
 
 # Diff base for the checks of changed files: the merge request base, else the previous push.
 .changed-files:
