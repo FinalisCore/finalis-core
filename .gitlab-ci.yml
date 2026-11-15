@@ -5,7 +5,23 @@
 #
 # Every merge request, push to main and hand-started pipeline (shared runners, GitLab for Open Source
 # minutes):
-# - 
+# - build-and-test: Release build with strict warnings, the full ctest gate, the fuzz smoke runs and the
+#   seed corpus replay, and a report of the known-defect tests (tests/KNOWN_DEFECTS.md).
+# - spdx-headers, partner-api: quick source checks.
+# - tla-check, simulator-conformance: only when the files they cover change.
+# - asan-ubsan (with LeakSanitizer), tsan, clang-tidy, coverage: manual buttons on merge requests,
+#   automatic nightly.
+# Nightly (a pipeline schedule, Build > Pipeline schedules, see docs/operations/GITLAB.md): asan-ubsan
+# and tsan (4 shards each), clang-tidy, the coverage report and the TLC suite.
+# CI runs no node network: no chaos devnet, no history replay, nothing that connects to testnet or
+# mainnet, and nothing that mines (GitLab's acceptable use policy forbids proof-of-work for a
+# blockchain on its runners). The tests' own nodes run in-process on 127.0.0.1.
+# Tag v*: the portable Linux tarball, the GitLab release and the Docker image (amd64 + arm64).
+# Started by hand: also a tarball dry run and a Docker test build (see the inputs).
+#
+# Inputs are set on Build > Pipelines > New pipeline; pushes, tags and merge requests use the
+# defaults. They are inputs, not pipeline variables, because GitLab.com blocks pipeline variables in
+# new projects.
 spec:
   inputs:
     image_ref:
@@ -56,6 +72,15 @@ stages:
 .nightly:
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
+
+# Nightly, and a manual button on merge requests and hand-started pipelines (not blocking).
+.nightly-or-manual:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: manual
+      allow_failure: true
 
 build-and-test:
   extends: [.ubuntu-build, .on-change]
@@ -173,43 +198,8 @@ simulator-conformance:
     - python3 -m unittest scripts.tests.test_cpp_fixture_conformance
     - python3 -m unittest scripts.tests.test_protocol_attack_sim
 
-# Replays the recorded testnet-3 history from genesis and checks the tip (scripts/replay_history_check.sh).
-.history-replay:
-  extends: .ubuntu-build
-  stage: test
-  needs: []
-  timeout: 2h
-  variables:
-    # TODO: the recording is still a GitHub release asset; move it to the GitLab package registry.
-    HISTORY_URL: https://github.com/FinalisCore/finalis-core/releases/download/testnet3-history-5173/testnet3-history-5173.bin
-    HISTORY_SHA256: 043956095b0efc14ca81264f5f50efd892f62af5517b434ddf0c5fd2de3b1125
-    HISTORY_HEIGHT: "5173"
-    HISTORY_TIP: 14cd2aa5f391702c593aa09f1b23d609b470aa90fda5d74d2245406b76ed8992
-  script:
-    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFINALIS_BUILD_NGINX=OFF
-      -DFINALIS_GENERATE_NGINX_CONFIG=OFF -DFINALIS_BUILD_FUZZ=OFF
-    - cmake --build build -j"$(nproc)" --target finalis-node finalis-cli
-    - curl -fsSL --retry 5 -o history.bin "${HISTORY_URL}"
-    - echo "${HISTORY_SHA256}  history.bin" | sha256sum -c -
-    - scripts/replay_history_check.sh build history.bin "${HISTORY_HEIGHT}" "${HISTORY_TIP}" 5400
-
-history-replay:
-  extends: .history-replay
-  rules:
-    - if: $CI_COMMIT_TAG || $CI_PIPELINE_SOURCE == "schedule"
-      when: never
-    - changes:
-        - src/**/*
-        - apps/finalis-node/**/*
-        - apps/finalis-cli/**/*
-        - CMakeLists.txt
-        - scripts/replay_history_check.sh
-
-history-replay-nightly:
-  extends: [.history-replay, .nightly]
-
 asan-ubsan:
-  extends: [.ubuntu-build, .nightly]
+  extends: [.ubuntu-build, .nightly-or-manual]
   stage: test
   needs: []
   timeout: 3h
@@ -230,7 +220,7 @@ asan-ubsan:
     - '[ "${FINALIS_TEST_SHARD_INDEX}" != "0" ] || scripts/ci/fuzz_smoke.sh build'
 
 tsan:
-  extends: [.ubuntu-build, .nightly]
+  extends: [.ubuntu-build, .nightly-or-manual]
   stage: test
   needs: []
   timeout: 3h
@@ -249,59 +239,49 @@ tsan:
     - cmake --build build -j"$(nproc)" --target finalis-tests
     - ./build/finalis-tests
 
-# Chaos devnet (scripts/chaos_devnet.py): 7 local nodes on 127.0.0.1 with Byzantine or crash faults.
-# The chaos build exists only here and is never published.
-chaos-build:
-  extends: [.ubuntu-build, .nightly]
+# clang-tidy (.clang-tidy: bug patterns, concurrency, the Clang static analyzer, a few CERT rules) over
+# src/ and apps/. Reports only for now: allow_failure until the existing findings are worked off.
+clang-tidy:
+  extends: [.ubuntu-build, .nightly-or-manual]
   stage: test
   needs: []
-  timeout: 1h
+  timeout: 2h
+  allow_failure: true
   script:
-    - cmake -S . -B build-chaos -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFINALIS_CHAOS_BYZANTINE=ON
-      -DFINALIS_BUILD_NGINX=OFF -DFINALIS_GENERATE_NGINX_CONFIG=OFF -DFINALIS_BUILD_FUZZ=OFF
-    - cmake --build build-chaos -j"$(nproc)" --target finalis-node finalis-lightserver finalis-cli
-  artifacts:
-    paths:
-      - build-chaos/finalis-node
-      - build-chaos/finalis-lightserver
-      - build-chaos/finalis-cli
-    expire_in: 3 days
-
-chaos-campaign:
-  extends: .nightly
-  stage: build
-  image: ubuntu:24.04
-  tags: [saas-linux-medium-amd64]
-  needs: [chaos-build]
-  timeout: 1h
-  parallel:
-    matrix:
-      - CHAOS_OFFSET: "0"
-        CHAOS_FLAGS: "--byzantine 2 --tx-interval 1"
-      - CHAOS_OFFSET: "1"
-        CHAOS_FLAGS: "--byzantine 2 --tx-interval 1"
-      - CHAOS_OFFSET: "2"
-        CHAOS_FLAGS: "--byzantine 2 --tx-interval 1"
-      - CHAOS_OFFSET: "3"
-        CHAOS_FLAGS: "--byzantine 0 --fault-mix crash --tx-interval 1"
-  variables:
-    CHAOS_DURATION: "1200"
-  script:
-    - apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y librocksdb8.9 libsodium23 libssl3t64 python3 curl
-    - chmod +x build-chaos/*
-    - seed=$(( CI_PIPELINE_IID * 100 + CHAOS_OFFSET ))
-    - echo "reproduce with scripts/chaos_devnet.py --nodes 7 --duration ${CHAOS_DURATION} --seed ${seed} ${CHAOS_FLAGS}"
-    - python3 scripts/chaos_devnet.py --nodes 7 --duration "${CHAOS_DURATION}" --seed "${seed}"
-      --build-dir build-chaos --workdir "${CI_PROJECT_DIR}/chaos" ${CHAOS_FLAGS}
-  after_script:
-    - cat chaos/report.md 2>/dev/null || true
+    - DEBIAN_FRONTEND=noninteractive apt-get install -y clang-tidy-18
+    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DFINALIS_BUILD_NGINX=OFF -DFINALIS_GENERATE_NGINX_CONFIG=OFF
+    # Generated and fetched headers (blst, secp256k1-zkp) must exist before clang-tidy parses sources.
+    - cmake --build build -j"$(nproc)" --target finalis_core
+    - scripts/ci/clang_tidy.sh build clang-tidy.txt
   artifacts:
     when: always
     paths:
-      - chaos/report.json
-      - chaos/report.md
-      - chaos/node*.log
-    expire_in: 14 days
+      - clang-tidy.txt
+      - clang-tidy.txt.findings
+      - clang-tidy.txt.summary
+    expire_in: 30 days
+
+# Line and branch coverage of src/ and apps/ by the test suite (scripts/ci/coverage.sh). The HTML
+# report is in the job artifacts (coverage/index.html); merge requests show covered lines in the diff.
+coverage:
+  extends: [.ubuntu-build, .nightly-or-manual]
+  stage: test
+  needs: []
+  timeout: 3h
+  script:
+    - DEBIAN_FRONTEND=noninteractive apt-get install -y gcovr
+    - scripts/ci/coverage.sh build-cov
+  coverage: '/^lines: (\d+(?:\.\d+)?)%/'
+  artifacts:
+    when: always
+    paths:
+      - coverage/
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    expire_in: 30 days
 
 linux-tarball:
   stage: build
