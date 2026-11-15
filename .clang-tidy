@@ -20,5 +20,5 @@ Checks: >
   cert-str34-c,
   performance-move-const-arg,
   performance-use-after-move
-HeaderFilterRegex: '(src|apps)/'
+HeaderFilterRegex: '(^|/)(src|apps)/'
 WarningsAsErrors: ''
