@@ -1223,9 +1223,14 @@ EOF
 # Notify-only release check (docs/operations/UPDATER.md): a timer runs finalis-updater check every 6 h;
 # the node logs the result when a newer signed release is out. Nothing is ever installed automatically.
 install_update_check_timer() {
-  local updater="${BUILD_DIR}/finalis-updater"
-  [[ -x "${updater}" ]] || return 0
+  [[ -x "${BUILD_DIR}/finalis-updater" ]] || return 0
   local s; s="$(need_sudo)"
+  # The check runs sandboxed (ProtectHome=true, a dynamic user), so it cannot run a binary inside a
+  # home directory: install a root-owned copy outside it, refreshed on every start.sh run.
+  local updater="/usr/local/lib/finalis/finalis-updater"
+  id -u finalis-update >/dev/null 2>&1 || ${s} useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin finalis-update
+  ${s} install -d -m 0755 /usr/local/lib/finalis
+  ${s} install -m 0755 "${BUILD_DIR}/finalis-updater" "${updater}"
   ${s} install -d -m 0755 /etc/finalis
   if [[ ! -f /etc/finalis/release-trust.txt ]]; then
     ${s} install -m 0644 "${ROOT_DIR}/packaging/linux/release-trust.txt" /etc/finalis/release-trust.txt

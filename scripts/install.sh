@@ -154,6 +154,7 @@ ${SUDO} install -m 0644 "${WORK}/unit" "${UNIT_PATH}"
 # Notify-only release check (docs/operations/UPDATER.md): logs when a newer signed release is out.
 # Nothing is ever installed automatically. An existing trust policy is kept.
 if [[ -f "${PKG}/packaging/finalis-update-check.service" ]]; then
+  id -u finalis-update >/dev/null 2>&1 || ${SUDO} useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin finalis-update
   ${SUDO} install -d -m 0755 /etc/finalis
   [[ -f /etc/finalis/release-trust.txt ]] || ${SUDO} install -m 0644 "${PKG}/packaging/release-trust.txt" /etc/finalis/release-trust.txt
   sed -e "s|--network mainnet|--network testnet|" "${PKG}/packaging/finalis-update-check.service" > "${WORK}/update-unit"
