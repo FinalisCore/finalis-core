@@ -1240,6 +1240,7 @@ install_update_check_timer() {
   ${s} install -m 0644 "${ROOT_DIR}/packaging/linux/finalis-update-check.timer" /etc/systemd/system/finalis-update-check.timer
   ${s} systemctl daemon-reload
   ${s} systemctl enable --now finalis-update-check.timer >/dev/null || true
+  ${s} systemctl start --no-block finalis-update-check.service || true  # refresh the result for the new version
   log "Installed finalis-update-check.timer (notify only; see: finalis-cli update-status)"
 }
 

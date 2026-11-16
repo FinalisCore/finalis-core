@@ -237,3 +237,31 @@ TEST(test_update_notice_file_roundtrip_and_node_log_choice) {
   ASSERT_TRUE(stale.has_value());
   ASSERT_TRUE(stale->find("finalis-update-check.timer") != std::string::npos);
 }
+
+// The timer's result can predate an upgrade: "2.3.1 available, current 2.3.0" must not make a node
+// that already runs 2.3.1 (or later) log an update. Seen live on testnet after the 2.3.1 release.
+TEST(test_update_notice_ignores_a_release_this_binary_already_runs) {
+  UpdateNotice n;
+  n.status = "update-available";
+  n.current = "2.3.0";
+  n.available = "2.3.1";
+  n.checked_unix = 1'800'000'000;
+  const std::uint64_t now = n.checked_unix + 60;
+
+  const auto older = update_notice_for_running_version(n, "2.3.0");
+  ASSERT_EQ(older.status, std::string("update-available"));
+  ASSERT_TRUE(update_notice_node_log_line(older, now).has_value());
+
+  for (const char* running : {"2.3.1", "2.4.0"}) {
+    const auto same = update_notice_for_running_version(n, running);
+    ASSERT_EQ(same.status, std::string("up-to-date"));
+    ASSERT_EQ(same.current, std::string(running));
+    ASSERT_TRUE(!update_notice_node_log_line(same, now).has_value());
+  }
+  // Other statuses pass through unchanged.
+  auto untrusted = n;
+  untrusted.status = "untrusted";
+  ASSERT_EQ(update_notice_for_running_version(untrusted, "2.3.1").status, std::string("untrusted"));
+  // A version that does not parse leaves the notice as it was.
+  ASSERT_EQ(update_notice_for_running_version(n, "dev").status, std::string("update-available"));
+}

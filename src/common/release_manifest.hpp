@@ -122,6 +122,10 @@ std::string serialize_update_notice(const UpdateNotice& n);
 std::optional<UpdateNotice> parse_update_notice(const std::string& text);
 // One line for logs and the CLI, e.g. "finalis-update: 2.2.17 is available (signed release) ...".
 std::string update_notice_line(const UpdateNotice& n, std::uint64_t now_unix);
+// The notice as seen by a binary of version running_version: the file is written by the timer and
+// can predate an upgrade, so "update-available" for a version this binary already has (or passed)
+// becomes "up-to-date" with current = running_version.
+UpdateNotice update_notice_for_running_version(UpdateNotice n, const std::string& running_version);
 // What the node logs from the notice file: only what the operator must act on (an update, an
 // untrusted manifest, a stale check). nullopt for up to date, not configured, or no file.
 std::optional<std::string> update_notice_node_log_line(const std::optional<UpdateNotice>& n, std::uint64_t now_unix);

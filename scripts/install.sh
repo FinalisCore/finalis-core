@@ -163,7 +163,10 @@ if [[ -f "${PKG}/packaging/finalis-update-check.service" ]]; then
   UPDATE_TIMER=1
 fi
 ${SUDO} systemctl daemon-reload
-[[ "${UPDATE_TIMER:-0}" == "1" ]] && ${SUDO} systemctl enable --now finalis-update-check.timer >/dev/null
+if [[ "${UPDATE_TIMER:-0}" == "1" ]]; then
+  ${SUDO} systemctl enable --now finalis-update-check.timer >/dev/null
+  ${SUDO} systemctl start --no-block finalis-update-check.service || true  # refresh the result for the new version
+fi
 
 if [[ "${FINALIS_NO_START:-0}" == "1" ]]; then
   log "Installed. Start with: sudo systemctl enable --now ${SERVICE}"
