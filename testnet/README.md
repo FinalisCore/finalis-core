@@ -232,7 +232,8 @@ public) from `0.0.0.0/0`:
 | Azure | VM → Networking → Add inbound port rule |
 | Hetzner, DigitalOcean, Vultr | Firewalls in the console (only if a cloud firewall is attached) |
 
-**3. Your home router** (home connection only). The node asks the router to forward 19540 by itself
+**3. Your home router** (home connection only; more in
+[docs/operations/HOME_NODE.md](../docs/operations/HOME_NODE.md)). The node asks the router to forward 19540 by itself
 over UPnP / NAT-PMP; the log shows `upnp-igd-refresh status=ok` when that worked. If it shows
 `status=failed`, forward the port by hand:
 

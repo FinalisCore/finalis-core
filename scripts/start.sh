@@ -60,6 +60,9 @@ EXPLORER_PORT="${EXPLORER_PORT:-18080}"
 EXPLORER_BIND="${EXPLORER_BIND:-${DEFAULT_PUBLIC_BIND}}"
 EXPLORER_RPC_URL="${EXPLORER_RPC_URL:-http://127.0.0.1:${LIGHTSERVER_PORT}/rpc}"
 PUBLIC_NODE="${PUBLIC_NODE:-1}"
+# ip:port other nodes should dial, when the router forwards a different outside port to this node
+# (docs/operations/HOME_NODE.md). Empty: found automatically (UPnP, NAT-PMP, STUN).
+EXTERNAL_ENDPOINT="${EXTERNAL_ENDPOINT:-}"
 OUTBOUND_TARGET="${OUTBOUND_TARGET:-8}"
 HANDSHAKE_TIMEOUT_MS="${HANDSHAKE_TIMEOUT_MS:-30000}"
 FRAME_TIMEOUT_MS="${FRAME_TIMEOUT_MS:-30000}"
@@ -955,6 +958,9 @@ build_node_command() {
 
   if [[ "${PUBLIC_NODE}" == "1" ]]; then
     args+=("--public")
+  fi
+  if [[ -n "${EXTERNAL_ENDPOINT}" ]]; then
+    args+=("--external-endpoint" "${EXTERNAL_ENDPOINT}")
   fi
 
   if [[ "${WITH_LIGHTSERVER}" == "1" ]]; then
