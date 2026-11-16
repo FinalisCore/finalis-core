@@ -976,6 +976,7 @@ std::string Node::version_tags_locked() const {
     tags += ";external_endpoint=" + advertised->key();
   }
   tags += ";validator_pubkey=" + hex_encode(Bytes(local_key_.public_key.begin(), local_key_.public_key.end()));
+  tags += ";instance=" + instance_id_;  // dial-back identity (p2p/dialback.hpp)
   return tags;
 }
 
@@ -1237,6 +1238,8 @@ void Node::on_version(int peer_id, const Bytes& payload) {
   const auto peer_bootstrap = software_fingerprint_value(v->node_software_version, "bootstrap_validator");
   const auto peer_validator = software_fingerprint_value(v->node_software_version, "validator_pubkey");
   const auto peer_external_endpoint = software_fingerprint_value(v->node_software_version, "external_endpoint");
+  std::optional<std::string> peer_instance = software_fingerprint_value(v->node_software_version, "instance");
+  if (peer_instance.has_value() && !p2p::valid_dialback_instance_id(*peer_instance)) peer_instance.reset();
   if (peer_genesis.has_value() && ascii_lower(*peer_genesis) != local_genesis) {
     log_line("reject-version peer_id=" + std::to_string(peer_id) + " reason=genesis-fingerprint-mismatch");
     p2p_.disconnect_peer(peer_id);
@@ -1302,6 +1305,15 @@ void Node::on_version(int peer_id, const Bytes& payload) {
       return;
     }
   }
+  // Was this outbound connection a dial-back probe? Then the instance id decides whether the
+  // endpoint we probed belongs to the node that announced it. The connection is closed shortly.
+  if (const auto probe_info = p2p_.get_peer_info(peer_id); !probe_info.inbound) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (const auto outcome = dialback_.on_version(probe_info.endpoint, peer_instance.value_or(""), now_ms())) {
+      handle_dialback_outcome_locked(*outcome);
+      dialback_close_at_ms_[peer_id] = now_ms() + 5'000;
+    }
+  }
   if (peer_bootstrap.has_value()) {
     auto b = hex_decode(*peer_bootstrap);
     if (b && b->size() == 32) {
@@ -1360,12 +1372,39 @@ void Node::on_version(int peer_id, const Bytes& payload) {
     if (advertised.has_value() && advertised->port != 0 && !advertised->ip.empty()) {
       const auto info = p2p_.get_peer_info(peer_id);
       const std::string remote_ip = info.ip.empty() ? endpoint_to_ip(info.endpoint) : info.ip;
-      if (!remote_ip.empty() && advertised->ip == remote_ip) {
+      const bool ip_matched = !remote_ip.empty() && advertised->ip == remote_ip;
+      const std::string key = advertised->key();
+      bool ignored = false;
+      bool queued = false;
+      {
         std::lock_guard<std::mutex> lk(mu_);
-        addrman_.add_or_update(*advertised, now_unix());
-      } else {
-        log_line("ignore-peer-external-endpoint peer_id=" + std::to_string(peer_id) + " advertised=" +
-                 advertised->key() + " reason=ip-mismatch");
+        if (!peer_instance.has_value()) {
+          // Older node without an instance id: accept only an address it connects from.
+          if (ip_matched) addrman_.add_or_update(*advertised, now_unix());
+          ignored = !ip_matched;
+        } else if (!info.inbound && info.endpoint == key) {
+          // We dialed this very endpoint and found this node there.
+          dialback_.mark_verified(key, *peer_instance, now_ms());
+          addrman_.add_verified(*advertised, now_unix());
+        } else if (dialback_.recently_verified(key, *peer_instance, now_ms())) {
+          addrman_.add_verified(*advertised, now_unix());
+        } else {
+          // Same IP: accepted as before; the probe still checks the port and proves reachability to
+          // the announcer. Different IP (e.g. IPv6 behind carrier-grade NAT): only after the probe.
+          if (ip_matched) addrman_.add_or_update(*advertised, now_unix());
+          const bool routable = cfg_.dialback_allow_unroutable || !is_unroutable_ip_literal(advertised->ip);
+          if (routable && !endpoint_matches_local_listener(advertised->ip, advertised->port)) {
+            queued = dialback_.request(*advertised, *peer_instance, ip_matched, now_ms());
+          }
+          ignored = !ip_matched && !queued;
+        }
+      }
+      if (queued) {
+        log_line("dialback-queued peer_id=" + std::to_string(peer_id) + " endpoint=" + key +
+                 " reason=" + (ip_matched ? "verify" : "ip-mismatch"));
+      } else if (ignored) {
+        log_line("ignore-peer-external-endpoint peer_id=" + std::to_string(peer_id) + " advertised=" + key +
+                 " reason=ip-mismatch");
       }
     }
   }
@@ -2398,15 +2437,12 @@ void Node::try_connect_bootstrap_peers() {
     for (const auto& candidate : candidates) {
       if (outbound_dial_stop_.load()) return;
       const auto& peer = candidate.peer;
-      const auto pos = peer.find(':');
-      if (pos == std::string::npos) continue;
-      const std::string host = peer.substr(0, pos);
-      std::uint16_t port = 0;
-      try {
-        port = static_cast<std::uint16_t>(std::stoi(peer.substr(pos + 1)));
-      } catch (...) {
-        continue;
-      }
+      // The last ':' separates the port, so IPv6 entries ("2001:db8::1:19540", "[2001:db8::1]:19540")
+      // dial too; splitting at the first ':' silently dropped every IPv6 peer.
+      const auto parsed_peer = p2p::parse_endpoint(peer);
+      if (!parsed_peer.has_value() || parsed_peer->port == 0) continue;
+      const std::string host = parsed_peer->ip;
+      const std::uint16_t port = parsed_peer->port;
       std::vector<std::string> resolved_self_endpoints;
       if (endpoint_matches_local_listener(host, port, &resolved_self_endpoints)) {
         bool should_log = false;
@@ -2481,6 +2517,62 @@ void Node::request_outbound_dial() {
   outbound_dial_thread_ = std::thread([this]() {
     try_connect_bootstrap_peers();
     outbound_dial_active_.store(false);
+  });
+}
+
+void Node::handle_dialback_outcome_locked(const p2p::DialbackTracker::Outcome& outcome) {
+  const auto key = outcome.endpoint.key();
+  switch (outcome.result) {
+    case p2p::DialbackTracker::Result::Verified:
+      addrman_.add_verified(outcome.endpoint, now_unix());
+      log_line("dialback-verified endpoint=" + key);
+      break;
+    case p2p::DialbackTracker::Result::Mismatch:
+      log_line("dialback-mismatch endpoint=" + key + " reason=another-node-answers");
+      break;
+    case p2p::DialbackTracker::Result::Unreachable:
+      if (outcome.ip_matched) addrman_.mark_fail(outcome.endpoint, now_unix(), "dialback-unreachable");
+      log_line("dialback-unreachable endpoint=" + key);
+      break;
+  }
+}
+
+void Node::maybe_run_dialback(std::uint64_t now_ms) {
+  std::vector<int> to_close;
+  bool due = false;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = dialback_close_at_ms_.begin(); it != dialback_close_at_ms_.end();) {
+      if (now_ms >= it->second) {
+        to_close.push_back(it->first);
+        it = dialback_close_at_ms_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (const auto& outcome : dialback_.expire(now_ms)) handle_dialback_outcome_locked(outcome);
+    due = dialback_.has_due();
+  }
+  for (const int peer_id : to_close) p2p_.disconnect_peer(peer_id);
+  if (!due || dialback_active_.exchange(true)) return;
+  if (dialback_thread_.joinable()) dialback_thread_.join();
+  dialback_thread_ = std::thread([this]() {
+    std::vector<p2p::NetAddress> endpoints;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      endpoints = dialback_.take_due(this->now_ms());
+    }
+    for (const auto& ep : endpoints) {
+      if (outbound_dial_stop_.load()) break;
+      log_line("dialback-probe endpoint=" + ep.key());
+      if (!p2p_.connect_to(ep.ip, ep.port)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (const auto outcome = dialback_.on_connect_failed(ep.key(), this->now_ms())) {
+          handle_dialback_outcome_locked(*outcome);
+        }
+      }
+    }
+    dialback_active_.store(false);
   });
 }
 
@@ -2832,9 +2924,8 @@ bool Node::is_self_endpoint_suppressed_locked(const std::string& endpoint) const
 bool Node::is_bootstrap_peer_ip(const std::string& ip) const {
   if (ip.empty()) return false;
   auto matches_host = [&](const std::string& peer) {
-    const auto pos = peer.find(':');
-    const std::string host = (pos == std::string::npos) ? peer : peer.substr(0, pos);
-    return host == ip;
+    const auto parsed = p2p::parse_endpoint(peer);  // last ':' (IPv6), brackets stripped
+    return (parsed.has_value() ? parsed->ip : peer) == ip;
   };
   for (const auto& peer : cfg_.peers) {
     if (matches_host(peer)) return true;

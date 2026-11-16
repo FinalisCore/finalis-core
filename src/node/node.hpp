@@ -31,6 +31,7 @@
 #include "mempool/mempool.hpp"
 #include "p2p/messages.hpp"
 #include "p2p/addrman.hpp"
+#include "p2p/dialback.hpp"
 #include "p2p/endpoints.hpp"
 #include "p2p/peer_manager.hpp"
 #include "common/chain_id.hpp"
@@ -107,6 +108,9 @@ struct NodeConfig {
   // finalis-update-check.timer writes and logs it when an update is out. Local file only; empty = off.
   std::string update_notice_path{kDefaultUpdateNoticePath};
   std::uint64_t update_notice_interval_ms{6ULL * 3600 * 1000};
+  // Dial-back probes (p2p/dialback.hpp) and addrman normally take only public addresses. Tests on
+  // 127.0.0.1 and ::1, or a private network, allow the rest.
+  bool dialback_allow_unroutable{false};
   // Operator consent to run while the committee comes from the emergency prior-committee rule.
   bool acknowledge_emergency_fallback{false};
   // Restore the finalized state from the database when it matches the signed tip transition's
@@ -415,6 +419,8 @@ class Node {
   std::optional<p2p::NetAddress> advertised_endpoint_for_test() const;
   // Loopback peers count as public for the inbound reachability check (tests run on 127.0.0.1).
   void set_loopback_inbound_counts_for_test(bool on);
+  bool addrman_contains_for_test(const p2p::NetAddress& addr) const;
+  std::string instance_id_for_test() const;
   std::string inbound_reachability_for_test();
   std::optional<FrontierProposal> build_frontier_proposal_for_test(std::uint64_t height, std::uint32_t round);
   std::string last_test_hook_error_for_test() const;
@@ -908,6 +914,10 @@ class Node {
   void maybe_refresh_nat_pmp_external_endpoint(std::uint64_t now_ms);
   void maybe_refresh_upnp_igd_external_endpoint(std::uint64_t now_ms);
   void maybe_refresh_stun_external_endpoint(std::uint64_t now_ms);
+  // Dial-back verification of announced endpoints (p2p/dialback.hpp): closes finished probes,
+  // expires stuck ones and starts the probe thread when probes are due.
+  void maybe_run_dialback(std::uint64_t now_ms);
+  void handle_dialback_outcome_locked(const p2p::DialbackTracker::Outcome& outcome);
   void maybe_log_update_notice(std::uint64_t now_ms);
   storage::NodeRuntimeStatusSnapshot build_runtime_status_snapshot_locked(std::uint64_t now_ms);
   void score_peer_locked(int peer_id, p2p::MisbehaviorReason reason, const std::string& note);
@@ -1278,6 +1288,13 @@ class Node {
   std::uint64_t last_public_inbound_unix_ms_{0};
   std::string inbound_reachability_logged_;
   bool loopback_inbound_counts_for_test_{false};
+  // Dial-back (p2p/dialback.hpp). instance_id_ is random per process and sent as VERSION tag
+  // "instance": a probe of an announced endpoint verifies it when the node there shows the same id.
+  const std::string instance_id_{p2p::make_dialback_instance_id()};
+  p2p::DialbackTracker dialback_;
+  std::map<int, std::uint64_t> dialback_close_at_ms_;  // probe connections, closed shortly after VERSION
+  std::thread dialback_thread_;
+  std::atomic<bool> dialback_active_{false};
   std::optional<p2p::NetAddress> nat_pmp_external_endpoint_;
   bool nat_pmp_last_success_{false};
   std::string nat_pmp_last_error_code_;

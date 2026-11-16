@@ -303,7 +303,9 @@ bool same_epoch_committee_snapshot(const consensus::EpochCommitteeSnapshot& a,
 }
 
 std::string endpoint_to_ip(std::string endpoint) {
-  const auto pos = endpoint.find(':');
+  // host:port, where host may be IPv6 ("2001:db8::1:19540" or "[2001:db8::1]:19540").
+  if (const auto parsed = p2p::parse_endpoint(endpoint); parsed.has_value()) return parsed->ip;
+  const auto pos = endpoint.rfind(':');
   if (pos == std::string::npos) return endpoint;
   return endpoint.substr(0, pos);
 }

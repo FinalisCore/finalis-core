@@ -585,6 +585,16 @@ bool Node::self_endpoint_suppressed_for_test(const std::string& host, std::uint1
 
 std::optional<p2p::NetAddress> Node::advertised_endpoint_for_test() const { return current_advertised_endpoint(); }
 
+bool Node::addrman_contains_for_test(const p2p::NetAddress& addr) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  for (const auto& a : addrman_.all()) {
+    if (a.addr == addr) return true;
+  }
+  return false;
+}
+
+std::string Node::instance_id_for_test() const { return instance_id_; }
+
 void Node::set_loopback_inbound_counts_for_test(bool on) {
   std::lock_guard<std::mutex> lk(mu_);
   loopback_inbound_counts_for_test_ = on;

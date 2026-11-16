@@ -30,6 +30,9 @@ struct AddrEntry {
   std::uint32_t fail_count{0};
   std::string last_error;
   int score{0};
+  // Verified by a dial-back probe (p2p/dialback.hpp): the port was open and the announcing node
+  // answered there, so the network's default-port rule does not apply to this entry.
+  bool port_verified{false};
 };
 
 struct AddrPolicy {
@@ -51,10 +54,13 @@ class AddrMan {
 
   void set_policy(AddrPolicy policy);
   const AddrPolicy& policy() const { return policy_; }
-  AddrRejectReason validate(const NetAddress& addr) const;
+  // port_exempt: skip the required-port rule (dial-back verified entries); the other rules apply.
+  AddrRejectReason validate(const NetAddress& addr, bool port_exempt = false) const;
   bool accepts(const NetAddress& addr) const { return validate(addr) == AddrRejectReason::NONE; }
 
   void add_or_update(const NetAddress& addr, std::uint64_t last_seen);
+  // A dial-back verified endpoint: stored even on a non-default port (still not if unroutable).
+  void add_verified(const NetAddress& addr, std::uint64_t now);
   void mark_attempt(const NetAddress& addr, std::uint64_t now);
   void mark_success(const NetAddress& addr, std::uint64_t now);
   void mark_fail(const NetAddress& addr, std::uint64_t now, const std::string& err = {});
@@ -71,6 +77,8 @@ class AddrMan {
   void prune_invalid_locked();
   void enforce_limit();
   static std::uint64_t backoff_seconds(const AddrEntry& e);
+  // accepts(), but an existing port-verified entry is exempt from the port rule.
+  bool accepts_existing(const NetAddress& addr) const;
 
   std::size_t max_entries_{10'000};
   AddrPolicy policy_{};

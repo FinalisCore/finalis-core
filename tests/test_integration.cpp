@@ -45,6 +45,7 @@
 #include "common/keystore.hpp"
 #include "common/merkle.hpp"
 #include "node/node.hpp"
+#include "node/node_internal.hpp"
 #include "p2p/framing.hpp"
 #include "p2p/messages.hpp"
 #include "storage/db.hpp"
@@ -15942,3 +15943,148 @@ TEST(test_outbound_only_node_reconnects_after_home_ip_change) {
   seed.stop();
 }
 #endif
+
+// IPv6 (home nodes behind carrier-grade NAT often have IPv6 only for inbound). Two nodes over the
+// IPv6 loopback: the second dials the first by an IPv6 --peers entry, in both spellings a user
+// would write. Both must complete the handshake.
+namespace {
+bool ipv6_loopback_available() {
+  if (!finalis::net::ensure_sockets()) return false;
+  auto fd = ::socket(AF_INET6, SOCK_STREAM, 0);
+  if (!finalis::net::valid_socket(fd)) return false;
+  sockaddr_in6 a{};
+  a.sin6_family = AF_INET6;
+  a.sin6_addr = in6addr_loopback;
+  const bool ok = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+  finalis::net::close_socket(fd);
+  return ok;
+}
+
+bool ipv6_pair_connects(const std::string& base, const std::function<std::string(const std::string& port)>& entry) {
+  auto c = make_cluster(base, 2, 2, MAX_COMMITTEE, [&](node::NodeConfig& cfg) {
+    cfg.bind_ip = "::1";
+    for (auto& p : cfg.peers) p = entry(p.substr(p.rfind(':') + 1));  // "127.0.0.1:<port>" -> IPv6 form
+  });
+  const bool ok = wait_for(
+      [&]() { return c.nodes[0]->status().established_peers >= 1 && c.nodes[1]->status().established_peers >= 1; },
+      std::chrono::seconds(20));
+  for (auto& n : c.nodes) n->stop();
+  return ok;
+}
+}  // namespace
+
+TEST(test_ipv6_peer_entry_without_brackets_connects) {
+  if (!ipv6_loopback_available()) return;  // no IPv6 loopback in this environment
+  ASSERT_TRUE(ipv6_pair_connects(unique_test_base("/tmp/finalis_it_ipv6_plain"),
+                                 [](const std::string& port) { return "::1:" + port; }));
+}
+
+TEST(test_ipv6_peer_entry_with_brackets_connects) {
+  if (!ipv6_loopback_available()) return;
+  ASSERT_TRUE(ipv6_pair_connects(unique_test_base("/tmp/finalis_it_ipv6_brackets"),
+                                 [](const std::string& port) { return "[::1]:" + port; }));
+}
+
+// A home node with a public IPv6 address announces it with --external-endpoint, written the usual
+// way with brackets. It must be announced as a plain IPv6 address that counts as public; with the
+// brackets kept it failed every address check.
+TEST(test_ipv6_external_endpoint_with_brackets_is_announced) {
+  const std::string base = unique_test_base("/tmp/finalis_it_ipv6_external");
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  auto cfg = single_node_cfg(base, 1);
+  cfg.disable_p2p = false;
+  cfg.listen = true;
+  cfg.public_mode = true;
+  cfg.bind_ip = "127.0.0.1";
+  cfg.p2p_port = reserve_test_port();
+  cfg.dns_seeds = false;
+  cfg.network.default_seeds.clear();
+  cfg.nat_pmp_enabled = false;
+  cfg.upnp_igd_enabled = false;
+  cfg.stun_servers.clear();
+  cfg.external_endpoint = "[2001:db8::7]:19540";
+  ASSERT_TRUE(write_mainnet_genesis_file(cfg.genesis_path, 1));
+  keystore::ValidatorKey key;
+  std::string kerr;
+  ASSERT_TRUE(keystore::create_validator_keystore(cfg.validator_key_file, cfg.validator_passphrase, "mainnet", "sc",
+                                                  deterministic_seed_for_node_id(0), &key, &kerr));
+  node::Node n(cfg);
+  ASSERT_TRUE(n.init());
+  n.start();
+  std::optional<p2p::NetAddress> advertised;
+  (void)wait_for([&]() {
+    advertised = n.advertised_endpoint_for_test();
+    return advertised.has_value();
+  }, std::chrono::seconds(10));
+  n.stop();
+  ASSERT_TRUE(advertised.has_value());
+  ASSERT_EQ(advertised->ip, std::string("2001:db8::7"));
+  ASSERT_EQ(advertised->port, 19540);
+  ASSERT_TRUE(node::detail::advertised_endpoint_likely_public(*advertised));
+}
+
+// Dial-back (p2p/dialback.hpp). Node 1 connects to node 0 over IPv4 loopback and announces an IPv6
+// endpoint. Without dial-back node 0 ignored it (ip-mismatch); now node 0 probes the address and
+// accepts it only when the node there shows node 1's instance id.
+namespace {
+struct DialbackScenario {
+  bool in_addrman{false};
+  std::string announcer_reachability;
+};
+
+DialbackScenario run_dialback_scenario(const std::string& base, int node_count,
+                                       const std::function<std::string(const Cluster&)>& announced_by_node1) {
+  std::vector<std::uint16_t> ports;
+  auto c = make_cluster(base, node_count, node_count, MAX_COMMITTEE, [&](node::NodeConfig& cfg) {
+    cfg.dialback_allow_unroutable = true;
+    if (cfg.node_id >= 1) cfg.bind_ip = "::";  // dual-stack: reachable on 127.0.0.1 and ::1
+    if (cfg.node_id >= 2) cfg.peers.clear();   // extra nodes only listen
+  });
+  (void)ports;
+  DialbackScenario out;
+  // Restart node 1 with the announcement (its port is known only now).
+  c.nodes[1]->stop();
+  auto cfg1 = c.configs[1];
+  cfg1.external_endpoint = announced_by_node1(c);
+  c.nodes[1] = std::make_unique<node::Node>(cfg1);
+  if (!c.nodes[1]->init()) throw std::runtime_error("restart node 1 failed");
+  c.nodes[1]->set_loopback_inbound_counts_for_test(true);  // before any peer dials in
+  c.nodes[1]->start();
+  const auto announced = p2p::parse_endpoint(cfg1.external_endpoint).value();
+  out.in_addrman = wait_for([&]() { return c.nodes[0]->addrman_contains_for_test(announced); },
+                            std::chrono::seconds(20));
+  (void)wait_for([&]() { return c.nodes[1]->inbound_reachability_for_test() == "reachable"; },
+                 std::chrono::seconds(out.in_addrman ? 10 : 0));
+  out.announcer_reachability = c.nodes[1]->inbound_reachability_for_test();
+  for (auto& n : c.nodes) n->stop();
+  return out;
+}
+}  // namespace
+
+TEST(test_dialback_accepts_an_announced_address_that_differs_from_the_connection_ip) {
+  if (!ipv6_loopback_available()) return;
+  const auto r = run_dialback_scenario(unique_test_base("/tmp/finalis_it_dialback_ok"), 2, [](const Cluster& c) {
+    return "[::1]:" + std::to_string(c.ports[1]);  // node 1's own port, over IPv6
+  });
+  ASSERT_TRUE(r.in_addrman);
+  // Node 0 has no reason to dial node 1 except the probe: the probe alone proves node 1 reachable.
+  ASSERT_EQ(r.announcer_reachability, std::string("reachable"));
+}
+
+TEST(test_dialback_rejects_an_address_where_another_node_answers) {
+  if (!ipv6_loopback_available()) return;
+  const auto r = run_dialback_scenario(unique_test_base("/tmp/finalis_it_dialback_other"), 3, [](const Cluster& c) {
+    return "[::1]:" + std::to_string(c.ports[2]);  // node 2's port: node 1 claims someone else's address
+  });
+  ASSERT_TRUE(!r.in_addrman);
+}
+
+TEST(test_dialback_rejects_an_address_nobody_listens_on) {
+  if (!ipv6_loopback_available()) return;
+  const std::uint16_t dead = reserve_test_port();
+  const auto r = run_dialback_scenario(unique_test_base("/tmp/finalis_it_dialback_dead"), 2, [dead](const Cluster&) {
+    return "[::1]:" + std::to_string(dead);
+  });
+  ASSERT_TRUE(!r.in_addrman);
+}
