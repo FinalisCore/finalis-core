@@ -1,0 +1,5 @@
+# LeakSanitizer suppressions for finalis-wallet-widget-tests only.
+# Qt5's offscreen platform plugin (QT_QPA_PLATFORM=offscreen) allocates its screen, cursor and
+# platform objects in createPlatformIntegration() and never frees them at QApplication exit
+# (368 bytes, indirect only). Narrow on purpose: a leak from our widgets still reports.
+leak:QGuiApplicationPrivate::createPlatformIntegration
