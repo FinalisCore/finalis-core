@@ -9,6 +9,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 
 #include "common/release_manifest.hpp"
 #include "common/version.hpp"
@@ -19,6 +20,8 @@ namespace {
 
 constexpr const char* kDefaultTrustPath = finalis::kDefaultReleaseTrustPath;
 constexpr std::size_t kMaxManifestBytes = 1 << 20;
+constexpr int kFetchAttempts = 3;
+constexpr int kFetchRetrySeconds = 10;
 
 std::optional<std::string> read_text(const std::string& path, std::string* err) {
   std::ifstream in(path, std::ios::binary);
@@ -152,9 +155,14 @@ int main(int argc, char** argv) {
     while (!url.empty() && url.back() == '/') url.pop_back();
     std::optional<std::string> manifest_text, sigs_text;
     std::string fetch_err;
-    if (policy.has_value()) {
+    // A few tries: some hosts reach gitlab.com only intermittently (seen on a testnet VPS).
+    for (int attempt = 0; policy.has_value() && attempt < kFetchAttempts; ++attempt) {
+      if (attempt > 0) std::this_thread::sleep_for(std::chrono::seconds(kFetchRetrySeconds));
+      fetch_err.clear();
       manifest_text = finalis::lightserver::http_get(url + "/manifest.txt", kMaxManifestBytes, &fetch_err);
-      if (manifest_text) sigs_text = finalis::lightserver::http_get(url + "/manifest.sig", kMaxManifestBytes, &fetch_err);
+      sigs_text = manifest_text ? finalis::lightserver::http_get(url + "/manifest.sig", kMaxManifestBytes, &fetch_err)
+                                : std::nullopt;
+      if (manifest_text && sigs_text) break;
     }
     const auto now = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());

@@ -9,7 +9,10 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-DynamicUser=yes
+# A fixed system user, not DynamicUser: DynamicUser keeps the state under /var/lib/private (root
+# only), and the node and finalis-cli must be able to read the result. The installers create it.
+User=finalis-update
+Group=finalis-update
 StateDirectory=finalis-update
 StateDirectoryMode=0755
 ExecStart=/opt/finalis-core/bin/finalis-updater check --network mainnet --state-file /var/lib/finalis-update/status.txt

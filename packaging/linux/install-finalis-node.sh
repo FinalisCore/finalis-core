@@ -71,6 +71,7 @@ chmod 644 "/etc/systemd/system/finalis-node.service"
 
 # Notify-only release check (docs/operations/UPDATER.md): never installs anything. Keeps an existing
 # trust policy.
+id -u finalis-update > /dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin finalis-update
 install -d -m 0755 /etc/finalis
 [ -f /etc/finalis/release-trust.txt ] || install -m 0644 "$SCRIPT_DIR/release-trust.txt" /etc/finalis/release-trust.txt
 sed -e "s|/opt/finalis-core|$OPTDIR|g" "$SCRIPT_DIR/finalis-update-check.service" \
