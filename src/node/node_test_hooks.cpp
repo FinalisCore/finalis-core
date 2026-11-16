@@ -254,7 +254,7 @@ std::optional<TxOut> Node::find_utxo_by_pubkey_hash_for_test(const std::array<st
     if (!is_p2pkh_script_pubkey(txout->script_pubkey, &got)) continue;
     if (got != pkh) continue;
     if (outpoint) *outpoint = op;
-    return *txout;
+    return txout;
   }
   return std::nullopt;
 }

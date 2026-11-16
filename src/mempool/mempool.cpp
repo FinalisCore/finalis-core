@@ -86,7 +86,7 @@ int compare_entry_score(const MempoolEntry& a, const MempoolEntry& b) {
 
 bool meets_full_replacement_margin(const MempoolEntry& incoming, const MempoolEntry& worst, std::uint32_t margin_bps) {
   return wide::compare_mul3_u64(incoming.fee, 10'000ULL, worst.score_weight,
-                                worst.fee, static_cast<std::uint64_t>(10'000U + margin_bps),
+                                worst.fee, 10'000ULL + static_cast<std::uint64_t>(margin_bps),
                                 incoming.score_weight) >= 0;
 }
 

@@ -2863,7 +2863,7 @@ std::optional<p2p::NetAddress> Node::addrman_address_for_peer(const p2p::PeerInf
   if (info.inbound) return std::nullopt;
   if (!info.inbound) {
     auto parsed = p2p::parse_endpoint(info.endpoint);
-    if (parsed.has_value()) return *parsed;
+    if (parsed.has_value()) return parsed;
   }
   return std::nullopt;
 }

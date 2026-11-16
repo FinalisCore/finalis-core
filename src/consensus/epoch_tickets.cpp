@@ -58,7 +58,7 @@ std::uint32_t ticket_pow_bonus_bps(const EpochTicket& ticket, std::uint8_t diffi
   const auto zeros = leading_zero_bits(ticket.work_hash);
   if (zeros < difficulty_bits) return 0;
   const auto surplus = static_cast<std::uint32_t>(zeros - difficulty_bits);
-  const auto smooth = static_cast<std::uint32_t>(integer_sqrt(static_cast<std::uint64_t>(surplus + 1U)));
+  const auto smooth = static_cast<std::uint32_t>(integer_sqrt(static_cast<std::uint64_t>(surplus) + 1U));
   return std::min<std::uint32_t>(cap_bps, 500U + smooth * 400U);
 }
 

@@ -409,7 +409,8 @@ class WalletWindow final : public QMainWindow {
 
   std::optional<LoadedWallet> load_wallet_file(const QString& path, const QString& passphrase);
   std::optional<QString> prompt_passphrase(const QString& title, bool confirm) const;
-  bool ensure_wallet_loaded(const QString& action_name);
+  // The loaded wallet, or nullptr after telling the user to open one first.
+  LoadedWallet* ensure_wallet_loaded(const QString& action_name);
   std::optional<finalis::keystore::ValidatorKey> load_wallet_key(std::string* err) const;
   std::optional<std::string> inferred_local_db_path() const;
   std::optional<std::vector<std::pair<OutPoint, TxOut>>> send_available_prevs(std::size_t* reserved_excluded,

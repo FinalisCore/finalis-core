@@ -143,6 +143,20 @@ TEST(test_characterize_mainnet_defaults_fixed_epoch_committee_runtime) {
   ASSERT_EQ(economics_policies(net).size(), 1u);
 }
 
+TEST(test_active_economics_policy_needs_a_policy) {
+  // clang-tidy (2026-11-16): with no policy it returned a null reference. Built-in networks always
+  // have one; a hand-built NetworkConfig{} (CanonicalDerivationConfig's default) has none.
+  ASSERT_EQ(&active_economics_policy(mainnet_network(), 0), &economics_policies(mainnet_network()).front());
+  ASSERT_EQ(&active_economics_policy(testnet_network(), 1'000'000), &economics_policies(testnet_network()).back());
+  bool threw = false;
+  try {
+    (void)active_economics_policy(NetworkConfig{}, 0);
+  } catch (const std::logic_error&) {
+    threw = true;
+  }
+  ASSERT_TRUE(threw);
+}
+
 TEST(test_characterize_mainnet_default_node_routes_epoch_committee_paths) {
   auto n = make_node(unique_test_base("/tmp/finalis_characterize_routes"), 0, 4, 3);
 

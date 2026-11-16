@@ -143,6 +143,7 @@ void write_secret(codec::ByteWriter& w, const std::string& secret) {
 }
 
 std::string take_secret(std::optional<Bytes>& b) {
+  if (!b.has_value()) return {};
   std::string out = from_bytes(*b);
   crypto::secure_wipe(*b);
   return out;
@@ -336,7 +337,7 @@ std::optional<WalletStore::WalletSnapshot> parse_wallet_snapshot(const Bytes& va
         if (*has_finalized_lag != 0) {
           auto finalized_lag = r.u64le();
           if (!finalized_lag) return false;
-          out.finalized_lag = *finalized_lag;
+          out.finalized_lag = finalized_lag;
         }
         auto peer_height_disagreement = r.u8();
         auto bootstrap_sync_incomplete = r.u8();

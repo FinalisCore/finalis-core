@@ -147,9 +147,12 @@ std::optional<Document> parse_json(const std::string& json_text, std::string* er
     if (err) *err = "initial_validator_bls_pubkeys / _pops mismatch";
     return std::nullopt;
   }
-  for (std::size_t i = 0; bls_keys && i < bls_keys->size(); ++i) {
-    const auto k = hex_decode((*bls_keys)[i]);
-    const auto p = hex_decode((*bls_pops)[i]);
+  const std::vector<std::string> no_strings;
+  const auto& bls_key_hex = bls_keys.has_value() ? *bls_keys : no_strings;
+  const auto& bls_pop_hex = bls_pops.has_value() ? *bls_pops : no_strings;  // same size: checked above
+  for (std::size_t i = 0; i < bls_key_hex.size(); ++i) {
+    const auto k = hex_decode(bls_key_hex[i]);
+    const auto p = hex_decode(bls_pop_hex[i]);
     if (!k || k->size() != crypto::kBlsPublicKeyBytes || !p || p->size() != crypto::kBlsSignatureBytes) {
       if (err) *err = "invalid validator bls hex";
       return std::nullopt;

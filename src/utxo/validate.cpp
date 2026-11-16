@@ -440,6 +440,9 @@ bool script_spendable_by(const Bytes& script_pubkey, const std::array<std::uint8
   return lock->beneficiary_pkh == pkh && height >= lock->unlock_height;
 }
 
+static_assert(kDataOutputTopicBytes > 0 && kDataOutputTopicBytes <= kDataOutputMaxBytes,
+              "a topic prefix is itself a valid data output");
+
 std::vector<Hash32> script_index_hashes(const Bytes& script_pubkey) {
   std::vector<Hash32> out{crypto::sha256(script_pubkey)};
   if (const auto lock = parse_height_lock_script(script_pubkey); lock.has_value()) {
@@ -448,7 +451,7 @@ std::vector<Hash32> script_index_hashes(const Bytes& script_pubkey) {
   }
   if (Bytes data; is_data_output_script(script_pubkey, &data) && data.size() > kDataOutputTopicBytes) {
     data.resize(kDataOutputTopicBytes);
-    out.push_back(crypto::sha256(*data_output_script_pubkey(data)));
+    if (const auto topic = data_output_script_pubkey(data); topic.has_value()) out.push_back(crypto::sha256(*topic));
   }
   return out;
 }

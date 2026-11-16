@@ -85,6 +85,7 @@ void Node::maintain_endpoints() {
   const auto nms = now_ms();
   std::optional<p2p::EndpointAnnouncement> to_announce;
   std::optional<std::string> self_check_url;
+  std::string self_check_expected;
   std::optional<int> pull_peer;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -131,9 +132,10 @@ void Node::maintain_endpoints() {
         next_endpoint_self_check_ms_ = nms + kEndpointSelfCheckRetryMs;
         log_line("endpoint-self-check-failed url=" + own_endpoint_->url + " detail=" + endpoint_self_check_detail_ +
                  " (not announced; retry in 10 min)");
-      } else if (check == kCheckIdle && nms >= next_endpoint_self_check_ms_) {
+      } else if (check == kCheckIdle && nms >= next_endpoint_self_check_ms_ && endpoint_key_.has_value()) {
         endpoint_self_check_ = kCheckRunning;
         self_check_url = own_endpoint_->url;
+        self_check_expected = hex_encode(Bytes(endpoint_key_->public_key.begin(), endpoint_key_->public_key.end()));
       }
     }
     const auto before = endpoints_.size();
@@ -154,8 +156,7 @@ void Node::maintain_endpoints() {
   if (self_check_url.has_value()) {
     // The check is network I/O with a 15 s socket timeout: off the event loop.
     if (endpoint_self_check_thread_.joinable()) endpoint_self_check_thread_.join();
-    const std::string expected =
-        hex_encode(Bytes(endpoint_key_->public_key.begin(), endpoint_key_->public_key.end()));
+    const std::string expected = self_check_expected;
     endpoint_self_check_thread_ = std::thread([this, url = *self_check_url, expected]() {
       std::string err;
       const auto status = lightserver::rpc_get_status(url, &err);

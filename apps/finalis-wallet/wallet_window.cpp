@@ -1724,10 +1724,11 @@ void WalletWindow::reset_light_verifier() {
   if (!slot->verifier.has_value()) {
     slot->unavailable = error;
   } else {
+    auto& verifier = *slot->verifier;  // NOLINT(bugprone-unchecked-optional-access): checked above
     // Progress this wallet proved earlier; local and trusted, so no walk from genesis on every start.
     QSettings settings(kSettingsOrg, kSettingsApp);
     const QByteArray saved = QByteArray::fromBase64(settings.value(network_settings_key("light_verifier_state")).toByteArray());
-    if (!saved.isEmpty()) (void)slot->verifier->load(Bytes(saved.begin(), saved.end()));
+    if (!saved.isEmpty()) (void)verifier.load(Bytes(saved.begin(), saved.end()));
   }
   light_verifier_slot_ = std::move(slot);
   balance_verified_ = false;
@@ -2165,21 +2166,22 @@ void WalletWindow::update_wallet_views() {
   for (const auto& utxo : utxos_) total += utxo.value;
   std::uint64_t height_locked = 0;
   std::optional<std::uint64_t> next_unlock;
-  std::optional<std::array<std::uint8_t, 20>> own_pkh;
+  std::array<std::uint8_t, 20> own_pkh{};
+  bool own_pkh_known = false;
   if (wallet_) {
     if (const auto own = finalis::address::decode(wallet_->address); own.has_value()) {
-      own_pkh.emplace();
-      std::copy(own->pubkey_hash.begin(), own->pubkey_hash.end(), own_pkh->begin());
+      std::copy(own->pubkey_hash.begin(), own->pubkey_hash.end(), own_pkh.begin());
+      own_pkh_known = true;
     }
   }
   for (const auto& utxo : utxos_) {
     auto txid = decode_hex32_string(utxo.txid_hex);
     if (!txid) continue;
     if (reserved.find(OutPoint{*txid, utxo.vout}) != reserved.end()) pending_outgoing += utxo.value;
-    if (own_pkh && !finalis::script_spendable_by(utxo.script_pubkey, *own_pkh, tip_height_ + 1)) {
+    if (own_pkh_known && !finalis::script_spendable_by(utxo.script_pubkey, own_pkh, tip_height_ + 1)) {
       height_locked += utxo.value;
       if (const auto lock = finalis::parse_height_lock_script(utxo.script_pubkey); lock.has_value()) {
-        next_unlock = next_unlock ? std::min(*next_unlock, lock->unlock_height) : lock->unlock_height;
+        next_unlock = std::min(next_unlock.value_or(lock->unlock_height), lock->unlock_height);
       }
     }
   }
@@ -2192,7 +2194,7 @@ void WalletWindow::update_wallet_views() {
   QString pending_text = QString("Pending outgoing: %1").arg(format_coin_amount(pending_outgoing));
   if (height_locked > 0) {
     pending_text += QString(" · Height-locked: %1").arg(format_coin_amount(height_locked));
-    if (next_unlock) pending_text += QString(" (next spendable from block %1)").arg(*next_unlock);
+    if (next_unlock) pending_text += QString(" (next spendable from block %1)").arg(next_unlock.value_or(0));
   }
   pending_balance_label_->setText(pending_text);
   if (confidential_balance_label_) {
@@ -2905,7 +2907,8 @@ void WalletWindow::toggle_validator_details() {
 }
 
 void WalletWindow::start_onboarding_registration_clicked() {
-  if (!ensure_wallet_loaded("Register Onboarding Operator")) return;
+  LoadedWallet* const wallet = ensure_wallet_loaded("Register Onboarding Operator");
+  if (wallet == nullptr) return;
   refresh_validator_readiness_panel(false);
 
   const QString key_path = validator_key_path_edit_ ? validator_key_path_edit_->text().trimmed() : QString{};
@@ -2928,26 +2931,26 @@ void WalletWindow::start_onboarding_registration_clicked() {
 
   finalis::keystore::ValidatorKey validator_key;
   std::string validator_err;
-  if (!finalis::keystore::load_validator_keystore(key_path.toStdString(), wallet_->passphrase, &validator_key, &validator_err)) {
+  if (!finalis::keystore::load_validator_keystore(key_path.toStdString(), wallet->passphrase, &validator_key, &validator_err)) {
     QMessageBox::warning(
         this, "Register Onboarding Operator",
         QString("The selected validator key cannot be opened with the current wallet passphrase.\n\n%1")
             .arg(validator_err.empty() ? "Load failed." : QString::fromStdString(validator_err)));
     return;
   }
-  if (validator_key.network_name != wallet_->network_name) {
+  if (validator_key.network_name != wallet->network_name) {
     QMessageBox::warning(this, "Register Onboarding Operator",
                          QString("The selected validator key targets %1, but the wallet is on %2.")
                              .arg(QString::fromStdString(validator_key.network_name),
-                                  QString::fromStdString(wallet_->network_name)));
+                                  QString::fromStdString(wallet->network_name)));
     return;
   }
 
   finalis::onboarding::ValidatorOnboardingOptions options;
   options.key_file = key_path.toStdString();
-  options.passphrase = wallet_->passphrase;
+  options.passphrase = wallet->passphrase;
   options.rpc_url = rpc_url.toStdString();
-  options.network = finalis::network_by_name(wallet_->network_name);
+  options.network = finalis::network_by_name(wallet->network_name);
   options.fee = 10'000;
 
   std::string status_err;
@@ -2996,7 +2999,7 @@ void WalletWindow::start_onboarding_registration_clicked() {
     return;
   }
 
-  auto own_decoded = finalis::address::decode(wallet_->address);
+  auto own_decoded = finalis::address::decode(wallet->address);
   if (!own_decoded.has_value()) {
     QMessageBox::warning(this, "Register Onboarding Operator", "Wallet address is invalid.");
     return;
@@ -3011,7 +3014,7 @@ void WalletWindow::start_onboarding_registration_clicked() {
     QMessageBox::warning(this, "Register Onboarding Operator", "Failed to open the local node database for finalized anchor lookup.");
     return;
   }
-  const auto& network = finalis::network_by_name(wallet_->network_name);
+  const auto& network = finalis::network_by_name(wallet->network_name);
   const auto chain_id = finalis::ChainId::from_config_and_db(network, db);
   finalis::ValidatorJoinAdmissionPowBuildContext pow_ctx{
       .network = &network,
@@ -3071,7 +3074,8 @@ void WalletWindow::start_onboarding_registration_clicked() {
 }
 
 void WalletWindow::start_validator_onboarding_clicked() {
-  if (!ensure_wallet_loaded("Start Validator Onboarding")) return;
+  LoadedWallet* const wallet = ensure_wallet_loaded("Start Validator Onboarding");
+  if (wallet == nullptr) return;
   refresh_validator_readiness_panel(false);
 
   const QString db_path = validator_db_path_edit_ ? validator_db_path_edit_->text().trimmed() : QString{};
@@ -3087,18 +3091,18 @@ void WalletWindow::start_validator_onboarding_clicked() {
   }
   finalis::keystore::ValidatorKey validator_key;
   std::string key_err;
-  if (!finalis::keystore::load_validator_keystore(key_path.toStdString(), wallet_->passphrase, &validator_key, &key_err)) {
+  if (!finalis::keystore::load_validator_keystore(key_path.toStdString(), wallet->passphrase, &validator_key, &key_err)) {
     QMessageBox::warning(
         this, "Start Validator Onboarding",
         QString("The selected validator key cannot be opened with the current wallet passphrase.\n\n%1")
             .arg(key_err.empty() ? "Load failed." : QString::fromStdString(key_err)));
     return;
   }
-  if (validator_key.network_name != wallet_->network_name) {
+  if (validator_key.network_name != wallet->network_name) {
     QMessageBox::warning(this, "Start Validator Onboarding",
                          QString("The selected validator key targets %1, but the wallet is on %2.")
                              .arg(QString::fromStdString(validator_key.network_name),
-                                  QString::fromStdString(wallet_->network_name)));
+                                  QString::fromStdString(wallet->network_name)));
     return;
   }
   if (rpc_url.isEmpty()) {
@@ -3108,9 +3112,9 @@ void WalletWindow::start_validator_onboarding_clicked() {
 
   finalis::onboarding::ValidatorOnboardingOptions options;
   options.key_file = key_path.toStdString();
-  options.passphrase = wallet_->passphrase;
+  options.passphrase = wallet->passphrase;
   options.rpc_url = rpc_url.toStdString();
-  options.network = finalis::network_by_name(wallet_->network_name);
+  options.network = finalis::network_by_name(wallet->network_name);
   options.fee = 10'000;
   options.wait_for_sync = true;
 
@@ -3654,7 +3658,7 @@ void WalletWindow::load_wallet_local_state() {
             .memo = {},
         };
         receive_confidential_request_label_->setText(
-            QString::fromStdString(encode_confidential_request_uri(recipient, *memo_key)));
+            QString::fromStdString(encode_confidential_request_uri(recipient, memo_key)));
       }
     }
   } else if (wallet_ && wallet_->passphrase.empty()) {
@@ -3939,15 +3943,16 @@ void WalletWindow::cancel_timed_send() {
     QMessageBox::warning(this, "Cancel Time-Locked Send", "Broadcast rejected: " + QString::fromStdString(reason));
     return;
   }
+  const std::string cancel_txid_hex = result->txid_hex;
   // The cancelling spend now holds the transfer's coins.
   std::vector<OutPoint> body_inputs;
   for (const auto& [op, _] : record.body_inputs) body_inputs.push_back(op);
   pending_wallet_spends_.erase(record.body_txid_hex);
   (void)store_.remove_pending_spend(record.body_txid_hex);
-  local_sent_txids_.push_back(result->txid_hex);
-  pending_wallet_spends_[result->txid_hex] = body_inputs;
-  (void)store_.add_sent_txid(result->txid_hex);
-  (void)store_.upsert_pending_spend(result->txid_hex, body_inputs, tip_height_,
+  local_sent_txids_.push_back(cancel_txid_hex);
+  pending_wallet_spends_[cancel_txid_hex] = body_inputs;
+  (void)store_.add_sent_txid(cancel_txid_hex);
+  (void)store_.upsert_pending_spend(cancel_txid_hex, body_inputs, tip_height_,
                                     static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch()));
   QString fee_note;
   if (envelope_pending) {
@@ -3961,13 +3966,13 @@ void WalletWindow::cancel_timed_send() {
     }
   }
   auto updated = record;
-  updated.cancel_txid_hex = result->txid_hex;
+  updated.cancel_txid_hex = cancel_txid_hex;
   (void)store_.upsert_timed_send(updated);
   mark_refresh_state_changed();
   save_wallet_local_state();
   append_local_event(QString("[pending] cancelled time-locked send %1 (%2)")
                          .arg(elide_middle(QString::fromStdString(record.timed_txid_hex), 12))
-                         .arg(elide_middle(QString::fromStdString(result->txid_hex), 12)));
+                         .arg(elide_middle(QString::fromStdString(cancel_txid_hex), 12)));
   refresh_chain_state(false);
   show_send_inline_status("Cancelling spend submitted, not final." + fee_note);
 }
@@ -4006,6 +4011,10 @@ std::optional<std::vector<std::pair<OutPoint, TxOut>>> WalletWindow::send_availa
   }
   const auto wallet_reserved = pending_wallet_reserved_outpoints();
   std::optional<std::array<std::uint8_t, 20>> own_pkh;
+  if (!wallet_.has_value()) {  // never: refresh_finalized_send_state checked it
+    if (err) *err = "Wallet is not loaded.";
+    return std::nullopt;
+  }
   if (const auto own = finalis::address::decode(wallet_->address); own.has_value()) {
     own_pkh.emplace();
     std::copy(own->pubkey_hash.begin(), own->pubkey_hash.end(), own_pkh->begin());
@@ -4288,20 +4297,21 @@ bool find_confidential_history(const std::string& endpoint, const std::vector<Ha
     while (true) {
       auto page = lightserver::rpc_get_confidential_history_page(endpoint, chunk, 200, cursor, err);
       if (!page) return false;
+      const auto& history_page = *page;
       bool past_end = false;
-      for (const auto& item : page->items) {
+      for (const auto& item : history_page.items) {
         if (item.height > through_height) {
           past_end = true;
           break;
         }
         if (item.height >= from_height) found->emplace(item.height, item.txid);
       }
-      if (past_end || !page->has_more) break;
-      if (!page->next_start_after.has_value()) {
+      if (past_end || !history_page.has_more) break;
+      if (!history_page.next_start_after.has_value()) {
         if (err) *err = "confidential history pagination cursor was missing";
         return false;
       }
-      cursor = page->next_start_after;
+      cursor = history_page.next_start_after;
     }
   }
   return true;
@@ -4730,7 +4740,6 @@ WalletWindow::RefreshResult WalletWindow::build_refresh_result(const RefreshRequ
         result.finalized_history_cursor_txid.reset();
         result.update_history_cursor = true;
         if (!run_full_rebuild()) return result;
-        incremental_rebuilt = true;
         break;
       }
       for (const auto& entry : page->items) {
@@ -4964,7 +4973,7 @@ void WalletWindow::apply_refresh_result(std::uint64_t generation, std::uint64_t 
   snapshot.last_refresh_text = last_refresh_text_.toStdString();
   snapshot.last_successful_endpoint = last_successful_lightserver_endpoint_.toStdString();
   snapshot.tip_height = result.status->tip_height;
-  if (result.status->finalized_lag.has_value()) snapshot.finalized_lag = *result.status->finalized_lag;
+  if (result.status->finalized_lag.has_value()) snapshot.finalized_lag = result.status->finalized_lag;
   snapshot.peer_height_disagreement = result.status->peer_height_disagreement;
   snapshot.bootstrap_sync_incomplete = result.status->bootstrap_sync_incomplete;
   snapshot.utxos.reserve(utxos_.size());
@@ -5231,10 +5240,10 @@ std::optional<QString> WalletWindow::prompt_passphrase(const QString& title, boo
   return pass;
 }
 
-bool WalletWindow::ensure_wallet_loaded(const QString& action_name) {
-  if (wallet_) return true;
+WalletWindow::LoadedWallet* WalletWindow::ensure_wallet_loaded(const QString& action_name) {
+  if (wallet_.has_value()) return &*wallet_;
   QMessageBox::information(this, action_name, "Open, create, or import a wallet first.");
-  return false;
+  return nullptr;
 }
 
 std::optional<finalis::keystore::ValidatorKey> WalletWindow::load_wallet_key(std::string* err) const {
@@ -5320,7 +5329,7 @@ void WalletWindow::import_wallet() {
   finalis::keystore::ValidatorKey key;
   std::string err;
   if (!finalis::keystore::create_validator_keystore(path.toStdString(), passphrase->toStdString(), active_network_,
-                                                      finalis::keystore::hrp_for_network(active_network_), *seed, &key, &err)) {
+                                                      finalis::keystore::hrp_for_network(active_network_), seed, &key, &err)) {
     QMessageBox::warning(this, "Import Wallet", QString::fromStdString(err));
     return;
   }
@@ -5348,15 +5357,16 @@ void WalletWindow::import_wallet() {
 }
 
 void WalletWindow::unlock_confidential_state() {
-  if (!ensure_wallet_loaded("Unlock Confidential State")) return;
+  LoadedWallet* const wallet = ensure_wallet_loaded("Unlock Confidential State");
+  if (wallet == nullptr) return;
 
   const auto passphrase = prompt_passphrase("Unlock Confidential State", false);
   if (!passphrase.has_value()) return;
 
-  auto loaded = load_wallet_file(QString::fromStdString(wallet_->file_path), *passphrase);
+  auto loaded = load_wallet_file(QString::fromStdString(wallet->file_path), *passphrase);
   if (!loaded) return;
 
-  wallet_->passphrase = loaded->passphrase;
+  wallet->passphrase = loaded->passphrase;
   if (!open_wallet_store()) {
     QMessageBox::warning(this, "Unlock Confidential State", "Failed to reopen wallet local state.");
     return;
@@ -5364,7 +5374,7 @@ void WalletWindow::unlock_confidential_state() {
   load_wallet_local_state();
   update_wallet_views();
   render_history_view();
-  append_local_event("Unlocked confidential local state for " + QString::fromStdString(wallet_->file_path));
+  append_local_event("Unlocked confidential local state for " + QString::fromStdString(wallet->file_path));
   statusBar()->showMessage("Confidential local state unlocked.", 3000);
 }
 
@@ -5572,11 +5582,12 @@ std::size_t WalletWindow::import_confidential_outputs(const TxV2& tx, const Hash
     if (!store_.upsert_confidential_coin(match.coin)) continue;
     if (!match.request_id.empty()) (void)store_.set_confidential_request_consumed(match.request_id, true);
     if (match.derived_index) {
+      const std::uint32_t derived_index = *match.derived_index;
       // Matched a request this wallet holds no record of (a restore, or change of its own send):
       // never hand out that index again.
       for (auto& account : state.confidential_accounts) {
-        if (account.account_id != match.coin.account_id || account.next_request_index > *match.derived_index) continue;
-        account.next_request_index = *match.derived_index + 1;
+        if (account.account_id != match.coin.account_id || account.next_request_index > derived_index) continue;
+        account.next_request_index = derived_index + 1;
         (void)store_.upsert_confidential_account(account);
       }
     }
@@ -5685,11 +5696,12 @@ void WalletWindow::import_confidential_request() {
 }
 
 void WalletWindow::export_wallet_secret() {
-  if (!ensure_wallet_loaded("Export Backup")) return;
+  LoadedWallet* const wallet = ensure_wallet_loaded("Export Backup");
+  if (wallet == nullptr) return;
 
   finalis::keystore::ValidatorKey key;
   std::string err;
-  if (!finalis::keystore::load_validator_keystore(wallet_->file_path, wallet_->passphrase, &key, &err)) {
+  if (!finalis::keystore::load_validator_keystore(wallet->file_path, wallet->passphrase, &key, &err)) {
     QMessageBox::warning(this, "Export Backup", QString::fromStdString(err));
     return;
   }
@@ -5704,7 +5716,7 @@ void WalletWindow::export_wallet_secret() {
           "\n\nIt also restores the confidential accounts this wallet created. Accounts imported from a "
           "view + spend secret need that pair backed up separately."
           "\n\nThe wallet does not show it during normal use unless you explicitly export it.");
-  append_local_event("Exported backup material for " + QString::fromStdString(wallet_->file_path));
+  append_local_event("Exported backup material for " + QString::fromStdString(wallet->file_path));
 }
 
 void WalletWindow::save_connection_settings() {
@@ -6209,7 +6221,8 @@ void WalletWindow::populate_send_max_amount() {
 }
 
 void WalletWindow::submit_send() {
-  if (!ensure_wallet_loaded("Send")) return;
+  LoadedWallet* const wallet = ensure_wallet_loaded("Send");
+  if (wallet == nullptr) return;
   reset_send_review_panel();
   if (configured_lightserver_endpoints().isEmpty()) {
     QMessageBox::warning(this, "Send", "Configure at least one lightserver endpoint first.");
@@ -6224,6 +6237,8 @@ void WalletWindow::submit_send() {
     show_send_inline_status("Send blocked");
     return;
   }
+  // Positive in every mode but sealed data, which sends no amount.
+  const std::uint64_t amount = amount_units.value_or(0);
   std::string err;
   QString used_endpoint;
   std::vector<OutPoint> reserved_inputs;
@@ -6231,8 +6246,7 @@ void WalletWindow::submit_send() {
   Bytes tx_bytes;
   // Confidential -> confidential change: (account, request index) to retire once broadcast succeeds.
   std::optional<std::pair<std::string, std::uint32_t>> change_request_used;
-  bool auto_retry_allowed = false;
-  bool auto_retry_used = false;
+  bool auto_retry_allowed = false;  // one automatic retry, after a missing-input reject
   std::optional<finalis::keystore::ValidatorKey> cached_key;
   std::optional<finalis::address::DecodedAddress> cached_sender_address;
   // Time-locked: the sealed transfer and the record kept for showing and cancelling it.
@@ -6263,14 +6277,14 @@ void WalletWindow::submit_send() {
       return;
     }
     auto key = load_wallet_key(&err);
-    auto own_decoded = finalis::address::decode(wallet_->address);
+    auto own_decoded = finalis::address::decode(wallet->address);
     if (!key || !own_decoded) {
       QMessageBox::warning(this, "Send", key ? QString("Wallet address is invalid.") : QString::fromStdString(err));
       return;
     }
     auto plan = finalis::plan_wallet_p2pkh_send(*available_prevs, *lock_script,
                                                 finalis::address::p2pkh_script_pubkey(own_decoded->pubkey_hash),
-                                                *amount_units, send_fee_units(kSendSizeEstimateBytes),
+                                                amount, send_fee_units(kSendSizeEstimateBytes),
                                                 finalis::DEFAULT_WALLET_DUST_THRESHOLD_UNITS, &err);
     if (!plan) {
       QMessageBox::warning(this, "Send", QString::fromStdString(err));
@@ -6281,13 +6295,13 @@ void WalletWindow::submit_send() {
                   ? QString("Inheritance payment to heir %1\n\nAmount: %2\nFee: %3\n\nYou can spend it at any time. "
                             "The heir can claim it from block %4.")
                         .arg(elide_middle(destination))
-                        .arg(format_coin_amount(*amount_units))
+                        .arg(format_coin_amount(amount))
                         .arg(format_coin_amount(plan->applied_fee_units))
                         .arg(unlock)
                   : QString("Height-locked payment to %1\n\nAmount: %2\nFee: %3\n\nNobody, including you, can spend it "
                             "before block %4. This cannot be undone.")
                         .arg(elide_middle(destination))
-                        .arg(format_coin_amount(*amount_units))
+                        .arg(format_coin_amount(amount))
                         .arg(format_coin_amount(plan->applied_fee_units))
                         .arg(unlock);
     if (QMessageBox::question(this, "Confirm Height-Locked Send", confirm, QMessageBox::Yes | QMessageBox::No,
@@ -6315,14 +6329,14 @@ void WalletWindow::submit_send() {
       return;
     }
     QString prep_err;
-    const auto prepared = prepare_timed_send(destination, *amount_units, &prep_err);
+    const auto prepared = prepare_timed_send(destination, amount, &prep_err);
     if (!prepared) {
       show_send_inline_warning(prep_err);
       show_send_inline_status("Send blocked");
       return;
     }
     auto key = load_wallet_key(&err);
-    auto own_decoded = finalis::address::decode(wallet_->address);
+    auto own_decoded = finalis::address::decode(wallet->address);
     if (!key || !own_decoded) {
       QMessageBox::warning(this, "Send", key ? QString("Wallet address is invalid.") : QString::fromStdString(err));
       return;
@@ -6334,7 +6348,7 @@ void WalletWindow::submit_send() {
                       "Nobody, including the validators, can read the transfer before then. If it cannot apply when it "
                       "opens, for example because its coins were spent first, the bond is forfeited.")
                   .arg(elide_middle(destination))
-                  .arg(format_coin_amount(*amount_units))
+                  .arg(format_coin_amount(amount))
                   .arg(prepared->unlock_height + 1)
                   .arg(prepared->unlock_height)
                   .arg(format_coin_amount(plan.body.applied_fee_units + prepared->terms.prepaid_fee))
@@ -6391,7 +6405,7 @@ void WalletWindow::submit_send() {
     timed_record->body_txid_hex = hex_encode32(body->txid());
     timed_record->unlock_height = prepared->unlock_height;
     timed_record->forfeit_bond = bond;
-    timed_record->amount = *amount_units;
+    timed_record->amount = amount;
     timed_record->recipient = destination.toStdString();
     timed_record->fee_coin = plan.fee_coin;
     timed_record->body_inputs = plan.body.selected_prevs;
@@ -6406,7 +6420,7 @@ void WalletWindow::submit_send() {
       return;
     }
     auto key = load_wallet_key(&err);
-    auto own_decoded = finalis::address::decode(wallet_->address);
+    auto own_decoded = finalis::address::decode(wallet->address);
     if (!key || !own_decoded) {
       QMessageBox::warning(this, "Send", key ? QString("Wallet address is invalid.") : QString::fromStdString(err));
       return;
@@ -6479,14 +6493,14 @@ void WalletWindow::submit_send() {
       QMessageBox::warning(this, "Send", QString::fromStdString(err));
       return;
     }
-    auto own_decoded = finalis::address::decode(wallet_->address);
+    auto own_decoded = finalis::address::decode(wallet->address);
     if (!own_decoded) {
       QMessageBox::warning(this, "Send", "Wallet address is invalid.");
       return;
     }
     auto plan = finalis::plan_wallet_p2pkh_send(
         *available_prevs, finalis::address::p2pkh_script_pubkey(decoded_to->pubkey_hash),
-        finalis::address::p2pkh_script_pubkey(own_decoded->pubkey_hash), *amount_units,
+        finalis::address::p2pkh_script_pubkey(own_decoded->pubkey_hash), amount,
         send_fee_units(kSendSizeEstimateBytes), finalis::DEFAULT_WALLET_DUST_THRESHOLD_UNITS, &err);
     if (!plan) {
       QMessageBox::warning(this, "Send", QString::fromStdString(err));
@@ -6497,12 +6511,12 @@ void WalletWindow::submit_send() {
         plan->change_units > 0
             ? QString("%1 back to %2")
                   .arg(format_coin_amount(plan->change_units))
-                  .arg(elide_middle(QString::fromStdString(wallet_->address)))
+                  .arg(elide_middle(QString::fromStdString(wallet->address)))
             : QString("Folded into fee (dust <= %1 units)").arg(finalis::DEFAULT_WALLET_DUST_THRESHOLD_UNITS);
     send_review_recipient_label_->setText(destination);
-    send_review_amount_label_->setText(format_coin_amount(*amount_units));
+    send_review_amount_label_->setText(format_coin_amount(amount));
     send_review_fee_label_->setText(format_coin_amount(plan->applied_fee_units));
-    send_review_total_label_->setText(format_coin_amount(*amount_units + plan->applied_fee_units));
+    send_review_total_label_->setText(format_coin_amount(amount + plan->applied_fee_units));
     send_review_change_label_->setText(change_text);
     send_review_inputs_label_->setText(QString::number(plan->selected_prevs.size()));
     QString note =
@@ -6518,9 +6532,9 @@ void WalletWindow::submit_send() {
 
     confirm = QString("Send to %1\n\nAmount: %2\nFee: %3\nTotal spend: %4\nChange: %5\nInputs selected: %6")
                   .arg(elide_middle(destination))
-                  .arg(format_coin_amount(*amount_units))
+                  .arg(format_coin_amount(amount))
                   .arg(format_coin_amount(plan->applied_fee_units))
-                  .arg(format_coin_amount(*amount_units + plan->applied_fee_units))
+                  .arg(format_coin_amount(amount + plan->applied_fee_units))
                   .arg(change_text)
                   .arg(plan->selected_prevs.size());
     if (reserved_excluded > 0) {
@@ -6575,7 +6589,7 @@ void WalletWindow::submit_send() {
       QMessageBox::warning(this, "Send", QString::fromStdString(err));
       return;
     }
-    const std::uint64_t base_required = *amount_units + send_fee_units(kSendSizeEstimateBytes);
+    const std::uint64_t base_required = amount + send_fee_units(kSendSizeEstimateBytes);
     auto selected_prev = select_single_covering_prev(*available_prevs, base_required);
     if (!selected_prev) {
       QMessageBox::warning(
@@ -6593,7 +6607,7 @@ void WalletWindow::submit_send() {
         applied_fee_units += leftover;
         change_text = QString("No change output. Dust %1 folded into fee.").arg(format_coin_amount(leftover));
       } else {
-        auto own_decoded = finalis::address::decode(wallet_->address);
+        auto own_decoded = finalis::address::decode(wallet->address);
         if (!own_decoded) {
           QMessageBox::warning(this, "Send", "Wallet change address is invalid.");
           return;
@@ -6604,13 +6618,13 @@ void WalletWindow::submit_send() {
         };
         change_text = QString("%1 transparent change back to %2")
                           .arg(format_coin_amount(leftover))
-                          .arg(elide_middle(QString::fromStdString(wallet_->address)));
+                          .arg(elide_middle(QString::fromStdString(wallet->address)));
       }
     }
     auto recipient = parsed_recipient->recipient;
     Hash32 blind_seed = random_hash32();
     Hash32 rangeproof_nonce = random_hash32();
-    crypto::ConfidentialOutputSecrets secrets{.amount = *amount_units};
+    crypto::ConfidentialOutputSecrets secrets{.amount = amount};
     crypto::ScopedWipe<Hash32, Hash32, Hash32> wipe_secrets(blind_seed, secrets.value_blind.bytes, rangeproof_nonce);
     if (auto blind = finalis::wallet::derive_output_value_blind(blind_seed, recipient.one_time_pubkey)) {
       secrets.value_blind = *blind;
@@ -6621,7 +6635,7 @@ void WalletWindow::submit_send() {
     }
     if (parsed_recipient->memo_key.has_value()) {
       auto recovery_memo =
-          encrypt_confidential_recovery_memo(*amount_units, blind_seed, *parsed_recipient->memo_key,
+          encrypt_confidential_recovery_memo(amount, blind_seed, *parsed_recipient->memo_key,
                                              recipient.one_time_pubkey, recipient.ephemeral_pubkey);
       if (!recovery_memo) {
         QMessageBox::warning(this, "Send", "Failed to encrypt confidential recovery memo.");
@@ -6641,14 +6655,14 @@ void WalletWindow::submit_send() {
     }
     auto tx = build_txv2_transparent_to_confidential(
         *chain_domain, selected_prev->first, selected_prev->second, key_bytes(key->privkey).bytes,
-        selected_prev->second.value, change_output, *confidential_out, secrets.value_blind, *amount_units,
+        selected_prev->second.value, change_output, *confidential_out, secrets.value_blind, amount,
         applied_fee_units, &err);
     if (!tx) {
       QMessageBox::warning(this, "Send", QString::fromStdString(err));
       return;
     }
     send_review_recipient_label_->setText(elide_middle(destination, 18));
-    send_review_amount_label_->setText(format_coin_amount(*amount_units));
+    send_review_amount_label_->setText(format_coin_amount(amount));
     send_review_fee_label_->setText(format_coin_amount(applied_fee_units));
     send_review_total_label_->setText(format_coin_amount(selected_prev->second.value));
     send_review_change_label_->setText(change_text);
@@ -6659,7 +6673,7 @@ void WalletWindow::submit_send() {
     if (send_review_warning_label_) send_review_warning_label_->hide();
     confirm = QString("Send confidential TxV2\n\nDescriptor: %1\nAmount: %2\nFee: %3\nTotal spend: %4\nChange: %5\nInputs selected: 1")
                   .arg(elide_middle(destination, 18))
-                  .arg(format_coin_amount(*amount_units))
+                  .arg(format_coin_amount(amount))
                   .arg(format_coin_amount(applied_fee_units))
                   .arg(format_coin_amount(selected_prev->second.value))
                   .arg(change_text);
@@ -6671,7 +6685,7 @@ void WalletWindow::submit_send() {
     tx_bytes = tx->serialize();
     reserved_inputs.push_back(selected_prev->first);
     cached_key = *key;
-    cached_sender_address = finalis::address::decode(wallet_->address);
+    cached_sender_address = finalis::address::decode(wallet->address);
   } else if (mode == WalletSendMode::ConfidentialToConfidential) {
     if (confidential_storage_locked_) {
       QMessageBox::warning(this, "Send", "Unlock confidential state first.");
@@ -6688,7 +6702,7 @@ void WalletWindow::submit_send() {
       return;
     }
     QString plan_err;
-    auto plan = plan_confidential_send(*chain_domain, state, pending_wallet_reserved_outpoints(), destination, *amount_units, send_fee_units(kSendSizeEstimateBytes), &plan_err);
+    auto plan = plan_confidential_send(*chain_domain, state, pending_wallet_reserved_outpoints(), destination, amount, send_fee_units(kSendSizeEstimateBytes), &plan_err);
     if (!plan) {
       QMessageBox::warning(this, "Send", plan_err);
       return;
@@ -6698,7 +6712,7 @@ void WalletWindow::submit_send() {
                                     : QString("none");
     confirm = QString("Send confidential TxV2 (amounts hidden)\n\nRequest: %1\nAmount: %2\nFee: %3\nInputs total: %4\nChange: %5\nInputs selected: %6")
                   .arg(elide_middle(destination, 18))
-                  .arg(format_coin_amount(*amount_units))
+                  .arg(format_coin_amount(amount))
                   .arg(format_coin_amount(send_fee_units(kSendSizeEstimateBytes)))
                   .arg(format_coin_amount(plan->input_total))
                   .arg(change_text)
@@ -6733,7 +6747,7 @@ void WalletWindow::submit_send() {
       return;
     }
     const auto reserved = pending_wallet_reserved_outpoints();
-    const std::uint64_t total_units = *amount_units + send_fee_units(kSendSizeEstimateBytes);
+    const std::uint64_t total_units = amount + send_fee_units(kSendSizeEstimateBytes);
     QString selection_err;
     auto coin = select_exact_confidential_coin(state, reserved, total_units, &selection_err);
     if (!coin) {
@@ -6751,7 +6765,7 @@ void WalletWindow::submit_send() {
     auto tx = build_txv2_confidential_to_transparent(
         *chain_domain, *coin,
         TransparentTxOutV2{
-            *amount_units,
+            amount,
             finalis::address::p2pkh_script_pubkey(decoded_to->pubkey_hash),
         },
         send_fee_units(kSendSizeEstimateBytes), spend_auth_nonce, excess_auth_nonce, &err);
@@ -6760,7 +6774,7 @@ void WalletWindow::submit_send() {
       return;
     }
     send_review_recipient_label_->setText(destination);
-    send_review_amount_label_->setText(format_coin_amount(*amount_units));
+    send_review_amount_label_->setText(format_coin_amount(amount));
     send_review_fee_label_->setText(format_coin_amount(send_fee_units(kSendSizeEstimateBytes)));
     send_review_total_label_->setText(format_coin_amount(total_units));
     send_review_change_label_->setText("No change. Exact confidential coin spend only.");
@@ -6771,7 +6785,7 @@ void WalletWindow::submit_send() {
     if (send_review_warning_label_) send_review_warning_label_->hide();
     confirm = QString("Send confidential spend TxV2\n\nTo: %1\nAmount: %2\nFee: %3\nTotal spend: %4\nChange: none\nInputs selected: 1")
                   .arg(elide_middle(destination))
-                  .arg(format_coin_amount(*amount_units))
+                  .arg(format_coin_amount(amount))
                   .arg(format_coin_amount(send_fee_units(kSendSizeEstimateBytes)))
                   .arg(format_coin_amount(total_units));
     if (QMessageBox::question(this, "Confirm Send", confirm, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
@@ -6801,8 +6815,7 @@ void WalletWindow::submit_send() {
     } else if (result->error == "missing utxo" || result->error_code == "tx_missing_or_unconfirmed_input") {
       QString refresh_err;
       (void)refresh_finalized_send_state(&refresh_err);
-      if (auto_retry_allowed && !auto_retry_used && cached_key.has_value() && cached_sender_address.has_value()) {
-        auto_retry_used = true;
+      if (auto_retry_allowed && cached_key.has_value() && cached_sender_address.has_value()) {
         std::size_t reserved_excluded = 0;
         std::size_t pending_reserved_excluded = 0;
         std::size_t onboarding_reserved_excluded = 0;
@@ -6814,7 +6827,7 @@ void WalletWindow::submit_send() {
           if (decoded_to) {
             auto retry_plan = finalis::plan_wallet_p2pkh_send(
                 *available_prevs, finalis::address::p2pkh_script_pubkey(decoded_to->pubkey_hash),
-                finalis::address::p2pkh_script_pubkey(cached_sender_address->pubkey_hash), *amount_units,
+                finalis::address::p2pkh_script_pubkey(cached_sender_address->pubkey_hash), amount,
                 send_fee_units(kSendSizeEstimateBytes), finalis::DEFAULT_WALLET_DUST_THRESHOLD_UNITS, &err);
             const auto retry_domain = signing_chain_domain();
             if (retry_plan && retry_domain) {
@@ -6838,7 +6851,7 @@ void WalletWindow::submit_send() {
                                                     static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch()));
                   save_wallet_local_state();
                   append_local_event(QString("[pending] sent %1 -> %2 (%3) [auto-refreshed]")
-                                         .arg(format_coin_amount(*amount_units))
+                                         .arg(format_coin_amount(amount))
                                          .arg(elide_middle(destination))
                                          .arg(elide_middle(QString::fromStdString(retry_result->txid_hex), 12)));
                   refresh_chain_state(false);
@@ -6901,7 +6914,7 @@ void WalletWindow::submit_send() {
   save_wallet_local_state();
   append_local_event(QString("[pending] sent %1 -> %2 (%3)")
                          .arg(mode == WalletSendMode::TimedReveal ? QString("sealed data")
-                                                                   : format_coin_amount(*amount_units))
+                                                                   : format_coin_amount(amount))
                          .arg(mode == WalletSendMode::TimedReveal ? QString("reveal") : elide_middle(destination))
                          .arg(elide_middle(QString::fromStdString(result->txid_hex), 12)));
   refresh_chain_state(false);

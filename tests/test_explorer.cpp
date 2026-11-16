@@ -2178,6 +2178,43 @@ TEST(test_explorer_tx_and_transition_pages_surface_cached_data_source) {
   std::filesystem::remove(temp_path, ec);
 }
 
+TEST(test_explorer_cached_pages_without_a_refresh_time_say_unknown) {
+  // X3 (fixed 2026-11-16, tests/KNOWN_DEFECTS.md): a cached tx or transition from a snapshot without
+  // stored_unix_ms has no refresh time, yet the page formatted *data_refreshed_unix_ms (an empty optional).
+  ExplorerFixture fx;
+  Config cfg = test_config();
+  const auto temp_path = unique_test_cache_path("finalis-explorer-no-refresh-time-test");
+  cfg.cache_path = temp_path.string();
+  std::error_code ec;
+  std::filesystem::remove(temp_path, ec);
+  {
+    ScopedRpcHook rpc([&](const std::string& body) { return default_rpc_handler(fx, body); });
+    ASSERT_TRUE(fetch_tx_result(cfg, fx.txid).value.has_value());
+    ASSERT_TRUE(fetch_transition_result(cfg, fx.transition_hash).value.has_value());
+  }
+  clear_runtime_caches();
+  {
+    ScopedRpcHook rpc([&](const std::string&) { return rpc_error(-32000, "rpc should not be used"); });
+    load_persisted_explorer_snapshot(cfg);
+    {
+      std::lock_guard<std::mutex> guard(g_persisted_snapshot_mu);
+      g_persisted_snapshot.stored_unix_ms = 0;  // a cache file without stored_unix_ms
+      for (auto& entry : g_persisted_snapshot.tx_index) entry.object_value.erase("data_refreshed_unix_ms");
+      for (auto& entry : g_persisted_snapshot.transition_index) entry.object_value.erase("data_refreshed_unix_ms");
+    }
+    const auto tx = fetch_tx_result(cfg, fx.txid);
+    ASSERT_TRUE(tx.value.has_value());
+    ASSERT_EQ(tx.value->data_source, std::string("cache_finalized_snapshot"));
+    ASSERT_TRUE(!tx.value->data_refreshed_unix_ms.has_value());
+    const auto tx_page = render_tx(cfg, fx.txid);
+    ASSERT_TRUE(tx_page.find("<div>Snapshot Refreshed</div><div>unknown</div>") != std::string::npos);
+    const auto transition_page = render_transition(cfg, fx.transition_hash);
+    ASSERT_TRUE(transition_page.find("<div>Data Source</div><div>cached finalized snapshot</div>") != std::string::npos);
+    ASSERT_TRUE(transition_page.find("<div>Snapshot Refreshed</div><div>unknown</div>") != std::string::npos);
+  }
+  std::filesystem::remove(temp_path, ec);
+}
+
 TEST(test_explorer_tx_page_and_json_surface_decoded_onboarding_registration_fields) {
   Config cfg = test_config();
   const auto funding = node::Node::deterministic_test_keypairs()[0];

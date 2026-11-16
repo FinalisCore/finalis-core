@@ -4993,7 +4993,7 @@ int run_cli(int argc, char** argv) {
     }
     finalis::keystore::ValidatorKey vk;
     std::string err;
-    const std::optional<std::array<std::uint8_t, 32>> seed_override = *priv;
+    const std::optional<std::array<std::uint8_t, 32>> seed_override = priv;
     if (!finalis::keystore::create_validator_keystore(out_path, passphrase, network_name,
                                                         finalis::keystore::hrp_for_network(network_name),
                                                         seed_override, &vk, &err)) {
@@ -5448,6 +5448,10 @@ int main(int argc, char** argv) {
     std::cerr << "error: an option that takes a number got a non-numeric value\n";
   } catch (const std::out_of_range&) {
     std::cerr << "error: a numeric option value is out of range\n";
+  } catch (const std::exception& e) {
+    std::cerr << "error: " << e.what() << "\n";
+  } catch (...) {
+    std::cerr << "error: unexpected exception\n";
   }
   return 1;
 }

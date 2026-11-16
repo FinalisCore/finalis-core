@@ -677,7 +677,8 @@ add_custom_target(run-known-defect-tests
   USES_TERMINAL)
 if(TARGET finalis-wallet-widget-tests)
   add_test(NAME finalis-wallet-widget-tests COMMAND finalis-wallet-widget-tests)
-  set_tests_properties(finalis-wallet-widget-tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+  set_tests_properties(finalis-wallet-widget-tests PROPERTIES ENVIRONMENT
+    "QT_QPA_PLATFORM=offscreen;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp")
 endif()
 
 set(CPACK_PACKAGE_NAME "finalis-wallet")

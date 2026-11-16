@@ -314,13 +314,14 @@ bool validate_certified_lane_records(const FrontierVector& prev_vector, const Fr
                             " actual=" + std::to_string(record.certificate.seq);
         return false;
       }
-      const auto identity = ingress_record_identity(record.tx_bytes);
-      if (!identity.has_value()) {
+      const auto parsed_identity = ingress_record_identity(record.tx_bytes);
+      if (!parsed_identity.has_value()) {
         if (error) *error = "frontier-certified-ingress-parse-failed lane=" + std::to_string(lane) +
                             " seq=" + std::to_string(expected_seq);
         return false;
       }
-      if (identity->txid != record.certificate.txid) {
+      const auto& identity = *parsed_identity;
+      if (identity.txid != record.certificate.txid) {
         if (error) *error = "frontier-certified-ingress-txid-mismatch lane=" + std::to_string(lane) +
                             " seq=" + std::to_string(expected_seq);
         return false;
@@ -358,7 +359,7 @@ bool validate_certified_lane_records(const FrontierVector& prev_vector, const Fr
           }
         }
       }
-      if (identity->lane != lane) {
+      if (identity.lane != lane) {
         if (error) *error = "frontier-certified-ingress-lane-assignment-mismatch lane=" + std::to_string(lane) +
                             " seq=" + std::to_string(expected_seq);
         return false;

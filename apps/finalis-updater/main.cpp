@@ -62,7 +62,13 @@ int report_verification(const std::string& manifest_text, const std::string& sig
     std::cout << "trusted=no\nerror=" << v.error << "\n";
     return 1;
   }
-  *out = *finalis::parse_release_manifest(manifest_text, &err);
+  // verify_release_manifest parsed this text already; parse again for the fields.
+  const auto manifest = finalis::parse_release_manifest(manifest_text, &err);
+  if (!manifest) {
+    std::cout << "trusted=no\nerror=" << err << "\n";
+    return 1;
+  }
+  *out = *manifest;
   std::cout << "trusted=yes\nversion=" << out->version << "\nnetwork=" << out->network
             << "\nrules_fingerprint=" << out->rules_fingerprint << "\n";
   for (const auto& u : out->upgrades) std::cout << "upgrade=" << finalis::hex_encode32(u) << "\n";
@@ -113,7 +119,7 @@ int main(int argc, char** argv) {
     }
     const auto manifest_text = read_text(manifest_path, &err);
     const auto sigs_text = manifest_text ? read_text(sigs_path, &err) : std::nullopt;
-    if (!sigs_text) {
+    if (!manifest_text || !sigs_text) {
       std::cerr << err << "\n";
       return 2;
     }
@@ -141,12 +147,12 @@ int main(int argc, char** argv) {
     const auto manifest_text = finalis::lightserver::http_get(url + "/manifest.txt", kMaxManifestBytes, &err);
     const auto sigs_text =
         manifest_text ? finalis::lightserver::http_get(url + "/manifest.sig", kMaxManifestBytes, &err) : std::nullopt;
-    if (!sigs_text) {
+    if (!manifest_text || !sigs_text) {
       std::cout << "status=fetch-failed\nerror=" << err << "\n";
       return 1;
     }
     finalis::ReleaseManifest m;
-    if (report_verification(*manifest_text, *sigs_text, *policy, &m) != 0) {
+    if (report_verification(*manifest_text, *sigs_text, *policy, &m) != 0) {  // NOLINT(bugprone-unchecked-optional-access): checked above
       std::cout << "status=untrusted\n";
       return 1;
     }

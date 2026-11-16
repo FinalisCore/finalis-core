@@ -2742,7 +2742,8 @@ bool apply_emergency_fallback_committee(const ValidatorRegistry& validators,
   checkpoint->ordered_ticket_hashes.clear();
   checkpoint->ordered_ticket_nonces.clear();
   for (const auto& pub : members) {
-    const auto info = validators.get(pub);  // present: filtered above
+    const auto info = validators.get(pub);
+    if (!info.has_value()) continue;  // never: emergency_fallback_committee_members keeps registered ones only
     checkpoint->ordered_members.push_back(pub);
     checkpoint->ordered_operator_ids.push_back(canonical_operator_id(pub, *info));
     checkpoint->ordered_base_weights.push_back(info->bonded_amount);

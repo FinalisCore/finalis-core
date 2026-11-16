@@ -360,7 +360,7 @@ bool load_validator_keystore(const std::string& path, const std::string& passphr
   auto cipher_opt = hex_decode(*cipher_hex);
   auto pub = hex_decode(*pub_hex);
   if (cipher_opt) {
-    cipher = std::move(*cipher_opt);
+    cipher.swap(*cipher_opt);  // cipher_opt keeps cipher's old (empty) buffer; both are wiped
     crypto::secure_wipe(*cipher_opt);
   }
   if (!salt || !nonce || !cipher_opt || !pub || pub->size() != 32) {

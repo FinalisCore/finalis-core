@@ -3256,11 +3256,21 @@ TEST(test_lightserver_rate_limits_clients_behind_trusted_proxy) {
     return resp.has_value() && resp->find("-32029") != std::string::npos;
   };
 
+  // The bucket refills one token per 600 ms while the burst runs; a slow build (ASan) refills a
+  // few, so allow a small number of extra requests before the limit must hit.
+  constexpr std::uint32_t kRefillSlack = 10;
+  auto limited_within_slack = [&](const std::string& header) {
+    for (std::uint32_t i = 0; i <= kRefillSlack; ++i) {
+      if (limited(http_post_rpc("127.0.0.1", port, body, header))) return true;
+    }
+    return false;
+  };
+
   const std::string client_a = "X-Real-IP: 198.51.100.7\r\n";
   for (std::uint32_t i = 0; i < lightserver::kPublicReadRequestsPerMinutePerIp; ++i) {
     ASSERT_TRUE(!limited(http_post_rpc("127.0.0.1", port, body, client_a)));
   }
-  ASSERT_TRUE(limited(http_post_rpc("127.0.0.1", port, body, client_a)));
+  ASSERT_TRUE(limited_within_slack(client_a));
   // Another client behind the proxy has its own bucket.
   ASSERT_TRUE(!limited(http_post_rpc("127.0.0.1", port, body, "X-Real-IP: 198.51.100.8\r\n")));
   // A forwarded loopback address is still a forwarded client: no exemption.
@@ -3268,7 +3278,7 @@ TEST(test_lightserver_rate_limits_clients_behind_trusted_proxy) {
   for (std::uint32_t i = 0; i < lightserver::kPublicReadRequestsPerMinutePerIp; ++i) {
     (void)http_post_rpc("127.0.0.1", port, body, fake_local);
   }
-  ASSERT_TRUE(limited(http_post_rpc("127.0.0.1", port, body, fake_local)));
+  ASSERT_TRUE(limited_within_slack(fake_local));
   // A direct local caller (no X-Real-IP) keeps the loopback exemption.
   const auto direct = http_post_rpc("127.0.0.1", port, body);
   ASSERT_TRUE(direct.has_value() && direct->find("\"height\"") != std::string::npos);

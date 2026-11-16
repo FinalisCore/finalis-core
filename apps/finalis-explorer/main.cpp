@@ -767,6 +767,11 @@ Response json_response(int status, std::string body) {
 
 Response json_error_response(const ApiError& err) { return json_response(err.http_status, error_json(err)); }
 
+// A lookup without a value carries its error; one with neither is answered as an internal error.
+Response json_error_response(const std::optional<ApiError>& err) {
+  return json_error_response(err.value_or(ApiError{500, "internal_error", "lookup returned no result"}));
+}
+
 std::string append_api_v1(const std::string& json) {
   if (!json.empty() && json.back() == '}') {
     return json.substr(0, json.size() - 1) + ",\"api_version\":\"v1\"}";
@@ -1044,11 +1049,12 @@ TransitionSummary compute_transition_summary(const Config& cfg, const Transition
   for (const auto& txid : transition.txids) {
     auto it = summaries.find(txid);
     if (it != summaries.end()) {
-      if (it->second.total_out.has_value() && !flow_amount_hidden(it->second.flow_kind.value_or(""))) {
-        summary.finalized_out += *it->second.total_out;
+      const auto& tx_summary = it->second;
+      if (tx_summary.total_out.has_value() && !flow_amount_hidden(tx_summary.flow_kind.value_or(""))) {
+        summary.finalized_out += *tx_summary.total_out;
       }
-      if (it->second.flow_kind.has_value()) ++summary.flow_mix[*it->second.flow_kind];
-      for (const auto& recipient : it->second.recipients) {
+      if (tx_summary.flow_kind.has_value()) ++summary.flow_mix[*tx_summary.flow_kind];
+      for (const auto& recipient : tx_summary.recipients) {
         if (!recipient.empty()) distinct_recipients.insert(recipient);
       }
       continue;
@@ -1863,7 +1869,7 @@ RpcCallResult rpc_call(const std::string& rpc_url, const std::string& method, co
     if (const auto* code = error->get("code"); code && code->is_number()) {
       try {
         out.error_code = std::stoll(code->string_value);
-      } catch (...) {
+      } catch (...) {  // NOLINT(bugprone-empty-catch): out of range leaves it unset
       }
     }
     if (const auto* msg = error->get("message")) {
@@ -3117,7 +3123,7 @@ std::string render_root(const Config& cfg) {
       }
       body << "</td><td class=\"num\">"
            << (flow_amount_hidden(item.flow_kind.value_or(""))
-                   ? "<span class=\"muted\">" + hidden_amount_label(*item.flow_kind) + "</span>"
+                   ? "<span class=\"muted\">" + hidden_amount_label(item.flow_kind.value_or("")) + "</span>"
                : item.total_out.has_value() ? html_escape(format_amount(*item.total_out)) : std::string("<span class=\"muted\">n/a</span>"))
            << "</td></tr>";
     }
@@ -3143,7 +3149,8 @@ std::string render_root(const Config& cfg) {
          << "<div>Wallet API</div><div>" << html_escape(status.value->wallet_api_version) << "</div>"
          << "<div>Sync Detail</div><div>" << html_escape(sync_summary_text(*status.value)) << "</div>";
   } else {
-    body << "<div>Status</div><div class=\"muted\">Unavailable: " << html_escape(status.error->message) << "</div>";
+    body << "<div>Status</div><div class=\"muted\">Unavailable: "
+         << html_escape(status.error ? status.error->message : "unknown error") << "</div>";
   }
   body << "</div><div class=\"summary-actions\">"
        << "<a class=\"copy-button\" href=\"/committee\">Open Committee View</a>"
@@ -3756,7 +3763,7 @@ LookupResult<TxResult> fetch_tx_result(const Config& cfg, const std::string& txi
   const auto* tx_v2 = tx.has_value() ? std::get_if<finalis::TxV2>(&*tx) : nullptr;
   if (timed.has_value()) {
     add_transparent_input(timed->fee_input.prev_txid, timed->fee_input.prev_index);
-    if (timed->fee_change.has_value()) add_output(*timed->fee_change);
+    if (timed->fee_change.has_value()) add_output(timed->fee_change);
     TimedResult view;
     view.unlock_height = timed->unlock_height;
     view.forfeit_bond = timed->forfeit_bond;
@@ -3867,7 +3874,7 @@ LookupResult<AddressResult> fetch_address_result(const Config& cfg, const std::s
     result.utxos.push_back(AddressUtxoResult{finalis::hex_encode32(u.txid), u.vout, u.value, u.height});
   }
 
-  std::optional<std::uint64_t> cursor_height = std::move(start_after_height);
+  std::optional<std::uint64_t> cursor_height = start_after_height;
   std::optional<std::string> cursor_txid = std::move(start_after_txid);
   for (int page = 0; page < 5; ++page) {
     std::ostringstream params;
@@ -3912,7 +3919,7 @@ LookupResult<AddressResult> fetch_address_result(const Config& cfg, const std::s
       }
     }
     result.history.has_more = object_bool(&*res.result, "has_more").value_or(false);
-    result.history.loaded_pages = static_cast<std::size_t>(page + 1);
+    result.history.loaded_pages = static_cast<std::size_t>(page) + 1;
     result.history.next_cursor.reset();
     result.history.next_cursor_height.reset();
     result.history.next_cursor_txid.reset();
@@ -4667,7 +4674,7 @@ std::string render_tx(const Config& cfg, const std::string& txid_hex) {
        << "<div>Snapshot Refreshed</div><div>"
        << html_escape(explorer_data_freshness_note(tx.data_source, tx.data_refreshed_unix_ms).empty()
                           ? std::string("fresh live RPC")
-                          : format_timestamp_ms(*tx.data_refreshed_unix_ms))
+                          : explorer_snapshot_freshness_text(tx.data_refreshed_unix_ms))
        << "</div></div><div class=\"summary-actions\">"
        << copy_action("Copy Page Path", tx_path)
        << copy_action("Copy API Path", tx_api_path)
@@ -4806,7 +4813,7 @@ std::string render_transition(const Config& cfg, const std::string& ident) {
        << "<div>Snapshot Refreshed</div><div>"
        << html_escape(explorer_data_freshness_note(transition.data_source, transition.data_refreshed_unix_ms).empty()
                           ? std::string("fresh live RPC")
-                          : format_timestamp_ms(*transition.data_refreshed_unix_ms))
+                          : explorer_snapshot_freshness_text(transition.data_refreshed_unix_ms))
        << "</div></div><div class=\"summary-actions\">"
        << copy_action("Copy Page Path", transition_path)
        << copy_action("Copy API Path", transition_api_path)
@@ -4829,7 +4836,7 @@ std::string render_address(const Config& cfg, const std::string& addr, const std
   if (auto it = query.find("after_height"); it != query.end() && !it->second.empty() && is_digits(it->second)) {
     try {
       start_after_height = static_cast<std::uint64_t>(std::stoull(it->second));
-    } catch (...) {
+    } catch (...) {  // NOLINT(bugprone-empty-catch): out of range leaves it unset
     }
   }
   if (auto it = query.find("after_txid"); it != query.end() && is_hex64(it->second)) {
@@ -5563,11 +5570,14 @@ void upsert_partner_withdrawal(const Config& cfg, const PartnerWithdrawal& withd
     push_partner_event(withdrawal.partner_id, "withdrawal_state_changed", withdrawal.client_withdrawal_id, withdrawal.state);
   }
   if (state_changed && withdrawal.state == "finalized") {
-    auto pit = g_partner_by_id.find(withdrawal.partner_id);
-    if (pit != g_partner_by_id.end() && pit->second.webhook_url.has_value() && pit->second.webhook_secret.has_value()) {
+    const auto pit = g_partner_by_id.find(withdrawal.partner_id);
+    const auto* partner = pit != g_partner_by_id.end() ? &pit->second : nullptr;
+    if (partner != nullptr && partner->webhook_url.has_value() && partner->webhook_secret.has_value()) {
+      const std::string webhook_url = *partner->webhook_url;
+      const std::string& webhook_secret = *partner->webhook_secret;
       const PartnerEvent& evt = g_partner_events.back();
       const std::string evt_json = partner_event_json(evt);
-      const auto sig = hmac_sha256_hex(*pit->second.webhook_secret, evt_json);
+      const auto sig = hmac_sha256_hex(webhook_secret, evt_json);
       if (sig.has_value()) {
         const std::string delivery_id = partner_webhook_delivery_id(withdrawal.partner_id, evt.sequence);
         std::ostringstream payload;
@@ -5577,7 +5587,7 @@ void upsert_partner_withdrawal(const Config& cfg, const PartnerWithdrawal& withd
         d.partner_id = withdrawal.partner_id;
         d.sequence = evt.sequence;
         d.delivery_id = delivery_id;
-        d.url = *pit->second.webhook_url;
+        d.url = webhook_url;
         d.payload_json = payload.str();
         d.attempt = 0;
         d.replay_attempts = 0;
@@ -6059,15 +6069,15 @@ Response handle_request(const Config& cfg, const std::string& req, const std::st
   if (path == "/api/v1/status") {
     auto result = fetch_status_result(cfg);
     return result.value.has_value() ? json_response(200, append_api_v1(render_status_json(*result.value, persisted_status_refreshed_unix_ms())))
-                                    : json_error_response(*result.error);
+                                    : json_error_response(result.error);
   }
   if (path == "/api/v1/committee") {
     auto status = fetch_status_result(cfg);
-    if (!status.value.has_value()) return json_error_response(*status.error);
+    if (!status.value.has_value()) return json_error_response(status.error);
     auto result = fetch_committee_result(cfg, status.value->finalized_height);
     return result.value.has_value()
                ? json_response(200, append_api_v1(render_committee_json(*result.value, persisted_committee_refreshed_unix_ms())))
-               : json_error_response(*result.error);
+               : json_error_response(result.error);
   }
   if (path == "/api/v1/recent-tx") {
     return json_response(200, append_api_v1(render_recent_tx_json(fetch_recent_tx_results(cfg, 8), persisted_recent_refreshed_unix_ms())));
@@ -6453,14 +6463,14 @@ Response handle_request(const Config& cfg, const std::string& req, const std::st
   if (path == "/api/status") {
     auto result = fetch_status_result(cfg);
     return result.value.has_value() ? json_response(200, render_status_json(*result.value, persisted_status_refreshed_unix_ms()))
-                                    : json_error_response(*result.error);
+                                    : json_error_response(result.error);
   }
   if (path == "/api/committee") {
     auto status = fetch_status_result(cfg);
-    if (!status.value.has_value()) return json_error_response(*status.error);
+    if (!status.value.has_value()) return json_error_response(status.error);
     auto result = fetch_committee_result(cfg, status.value->finalized_height);
     return result.value.has_value() ? json_response(200, render_committee_json(*result.value, persisted_committee_refreshed_unix_ms()))
-                                    : json_error_response(*result.error);
+                                    : json_error_response(result.error);
   }
   if (path == "/api/recent-tx") {
     return json_response(200, render_recent_tx_json(fetch_recent_tx_results(cfg, 8), persisted_recent_refreshed_unix_ms()));
@@ -6481,13 +6491,13 @@ Response handle_request(const Config& cfg, const std::string& req, const std::st
     return result.value.has_value()
                ? json_response(200, path == "/api/v1/search" ? append_api_v1(render_search_json(*result.value))
                                                              : render_search_json(*result.value))
-               : json_error_response(*result.error);
+               : json_error_response(result.error);
   }
   if (path.rfind(api_tx_prefix, 0) == 0 || path.rfind(api_v1_tx_prefix, 0) == 0) {
     const bool v1 = path.rfind(api_v1_tx_prefix, 0) == 0;
     auto result = fetch_tx_result(cfg, path.substr(v1 ? api_v1_tx_prefix.size() : api_tx_prefix.size()));
     return result.value.has_value() ? json_response(200, v1 ? append_api_v1(render_tx_json(*result.value)) : render_tx_json(*result.value))
-                                    : json_error_response(*result.error);
+                                    : json_error_response(result.error);
   }
   if (path.rfind(api_transition_prefix, 0) == 0 || path.rfind(api_v1_transition_prefix, 0) == 0) {
     const bool v1 = path.rfind(api_v1_transition_prefix, 0) == 0;
@@ -6495,7 +6505,7 @@ Response handle_request(const Config& cfg, const std::string& req, const std::st
     return result.value.has_value()
                ? json_response(200, v1 ? append_api_v1(render_transition_json(cfg, *result.value))
                                        : render_transition_json(cfg, *result.value))
-               : json_error_response(*result.error);
+               : json_error_response(result.error);
   }
   if (path.rfind(api_address_prefix, 0) == 0 || path.rfind(api_v1_address_prefix, 0) == 0) {
     const bool v1 = path.rfind(api_v1_address_prefix, 0) == 0;
@@ -6504,7 +6514,7 @@ Response handle_request(const Config& cfg, const std::string& req, const std::st
     if (auto it = query.find("after_height"); it != query.end() && !it->second.empty() && is_digits(it->second)) {
       try {
         start_after_height = static_cast<std::uint64_t>(std::stoull(it->second));
-      } catch (...) {
+      } catch (...) {  // NOLINT(bugprone-empty-catch): out of range leaves it unset
       }
     }
     if (auto it = query.find("after_txid"); it != query.end() && is_hex64(it->second)) start_after_txid = it->second;
@@ -6512,7 +6522,7 @@ Response handle_request(const Config& cfg, const std::string& req, const std::st
                                        start_after_txid);
     return result.value.has_value()
                ? json_response(200, v1 ? append_api_v1(render_address_json(*result.value)) : render_address_json(*result.value))
-               : json_error_response(*result.error);
+               : json_error_response(result.error);
   }
   if (path == tx_prefix || path == transition_prefix || path == address_prefix) return redirect_response("/");
   if (path.rfind(transition_prefix, 0) == 0) {

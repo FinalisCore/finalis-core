@@ -239,8 +239,8 @@ std::optional<Frame> read_frame_fd_timed(net::SocketHandle fd, std::size_t max_p
     return std::nullopt;
   }
   if (fail_info) {
-    fail_info->received_magic = *magic;
-    fail_info->payload_len = *len;
+    fail_info->received_magic = magic;
+    fail_info->payload_len = len;
   }
   if (*magic != expected_magic) {
     if (err) *err = FrameReadError::MAGIC_MISMATCH;
