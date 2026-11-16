@@ -3,6 +3,7 @@
 #include "test_framework.hpp"
 
 #include <atomic>
+#include <filesystem>
 #include <chrono>
 #include <cerrno>
 #include <condition_variable>
@@ -15,6 +16,8 @@
 #endif
 
 #include "common/network.hpp"
+#include "p2p/addrman.hpp"
+#include "p2p/dialback.hpp"
 #include "common/socket_compat.hpp"
 #include "codec/bytes.hpp"
 #include "p2p/peer_manager.hpp"
@@ -503,4 +506,147 @@ TEST(test_read_frame_body_budget_scales_with_size_and_detects_stalls) {
   ASSERT_TRUE(!stall_ok);
   ASSERT_TRUE(stall_ms < 1400);  // per-chunk stall limit (kBaseMs + 0.5 s), not the full 2.2 s budget
 #endif
+}
+
+// IPv6 endpoints: the plain form (what NetAddress::key() writes and older nodes parse) and the
+// bracketed form people write ([addr]:port) must give the same address, without brackets, so the
+// routability checks, dialing and the self-endpoint comparison all see a real IPv6 literal.
+TEST(test_parse_endpoint_accepts_ipv6_with_and_without_brackets) {
+  const auto plain = p2p::parse_endpoint("2001:db8::7:19540");
+  ASSERT_TRUE(plain.has_value());
+  ASSERT_EQ(plain->ip, std::string("2001:db8::7"));
+  ASSERT_EQ(plain->port, 19540);
+
+  const auto bracketed = p2p::parse_endpoint("[2001:db8::7]:19540");
+  ASSERT_TRUE(bracketed.has_value());
+  ASSERT_EQ(bracketed->ip, std::string("2001:db8::7"));
+  ASSERT_EQ(bracketed->port, 19540);
+  ASSERT_TRUE(*bracketed == *plain);
+  // key() keeps the plain form: it is what VERSION carries to older nodes, and parses back.
+  ASSERT_EQ(bracketed->key(), std::string("2001:db8::7:19540"));
+  ASSERT_TRUE(p2p::parse_endpoint(bracketed->key()).value() == *plain);
+
+  ASSERT_TRUE(!p2p::parse_endpoint("[2001:db8::7]").has_value());
+  ASSERT_TRUE(!p2p::parse_endpoint("[2001:db8::7]19540").has_value());
+  ASSERT_TRUE(!p2p::parse_endpoint("[not-an-ip]:19540").has_value());
+  ASSERT_TRUE(!p2p::parse_endpoint("[]:19540").has_value());
+
+  const auto v4 = p2p::parse_endpoint("203.0.113.7:19540");
+  ASSERT_TRUE(v4.has_value());
+  ASSERT_EQ(v4->ip, std::string("203.0.113.7"));
+}
+
+// Dial-back bookkeeping: a probe of an announced endpoint verifies it only when the node there
+// shows the announcer's instance id; probes are bounded per endpoint and overall.
+TEST(test_dialback_verifies_only_the_announcing_instance) {
+  using p2p::DialbackTracker;
+  DialbackTracker t;
+  const p2p::NetAddress ep{"2001:db8::7", 19540};
+  const std::string me = "0123456789abcdef";
+  const std::string other = "fedcba9876543210";
+  std::uint64_t now = 1'000'000;
+
+  ASSERT_TRUE(t.request(ep, me, false, now));
+  ASSERT_TRUE(!t.request(ep, me, false, now));  // already queued
+  auto due = t.take_due(now);
+  ASSERT_EQ(due.size(), 1u);
+  ASSERT_TRUE(due[0] == ep);
+  ASSERT_TRUE(!t.has_due());
+  // A VERSION on an unrelated outbound connection is not a probe result.
+  ASSERT_TRUE(!t.on_version("203.0.113.9:19540", me, now).has_value());
+  auto r = t.on_version(ep.key(), me, now + 100);
+  ASSERT_TRUE(r.has_value());
+  ASSERT_TRUE(r->result == DialbackTracker::Result::Verified);
+  ASSERT_TRUE(!r->ip_matched);
+  ASSERT_TRUE(t.recently_verified(ep.key(), me, now + 200));
+  ASSERT_TRUE(!t.recently_verified(ep.key(), other, now + 200));
+  ASSERT_TRUE(!t.request(ep, me, false, now + 1000));  // verified: no new probe
+  ASSERT_TRUE(!t.recently_verified(ep.key(), me, now + DialbackTracker::kVerifiedTtlMs + 101));
+
+  // Someone announces this address with a different instance: the node there is not them.
+  const p2p::NetAddress victim{"198.51.100.20", 19540};
+  ASSERT_TRUE(t.request(victim, other, true, now));
+  ASSERT_EQ(t.take_due(now).size(), 1u);
+  r = t.on_version(victim.key(), me, now + 50);
+  ASSERT_TRUE(r.has_value());
+  ASSERT_TRUE(r->result == DialbackTracker::Result::Mismatch);
+  ASSERT_TRUE(r->ip_matched);
+  // ... and it is not dialed again for kRetryMs, however often it is announced.
+  for (int i = 0; i < 100; ++i) ASSERT_TRUE(!t.request(victim, other, true, now + 1000 + i));
+  ASSERT_TRUE(t.request(victim, other, true, now + DialbackTracker::kRetryMs + 1));
+}
+
+TEST(test_dialback_is_rate_limited_and_times_out) {
+  using p2p::DialbackTracker;
+  DialbackTracker t;
+  const std::string inst = "00000000000000aa";
+  std::uint64_t now = 5'000'000;
+  for (int i = 0; i < 20; ++i) ASSERT_TRUE(t.request(p2p::NetAddress{"203.0.113." + std::to_string(i + 1), 19540}, inst, false, now));
+  ASSERT_EQ(t.take_due(now).size(), DialbackTracker::kProbesPerMinute);
+  ASSERT_EQ(t.take_due(now + 30'000).size(), 0u);  // same minute
+  ASSERT_EQ(t.take_due(now + 60'000).size(), DialbackTracker::kProbesPerMinute);
+  // Probes that never got a VERSION are reported unreachable after the timeout.
+  const auto expired = t.expire(now + DialbackTracker::kProbeTimeoutMs);
+  ASSERT_EQ(expired.size(), DialbackTracker::kProbesPerMinute);
+  for (const auto& o : expired) ASSERT_TRUE(o.result == DialbackTracker::Result::Unreachable);
+  // A failed connect is reported once.
+  const auto in_flight = t.take_due(now + 120'000);
+  ASSERT_TRUE(!in_flight.empty());
+  ASSERT_TRUE(t.on_connect_failed(in_flight[0].key(), now + 120'001).has_value());
+  ASSERT_TRUE(!t.on_connect_failed(in_flight[0].key(), now + 120'002).has_value());
+  // Bad input is refused.
+  ASSERT_TRUE(!t.request(p2p::NetAddress{"203.0.113.99", 0}, inst, false, now));
+  ASSERT_TRUE(!t.request(p2p::NetAddress{"203.0.113.99", 19540}, "not-hex", false, now));
+  ASSERT_TRUE(!t.request(p2p::NetAddress{"203.0.113.99", 19540}, "", false, now));
+  // The queue is bounded.
+  DialbackTracker full;
+  std::size_t accepted = 0;
+  for (std::size_t i = 0; i < DialbackTracker::kMaxPending + 50; ++i) {
+    accepted += full.request(p2p::NetAddress{"10.0." + std::to_string(i / 250) + "." + std::to_string(i % 250), 19540},
+                             inst, false, now) ? 1 : 0;
+  }
+  ASSERT_EQ(accepted, DialbackTracker::kMaxPending);
+}
+
+TEST(test_dialback_instance_ids_are_random_hex) {
+  const auto a = p2p::make_dialback_instance_id();
+  const auto b = p2p::make_dialback_instance_id();
+  ASSERT_TRUE(p2p::valid_dialback_instance_id(a));
+  ASSERT_TRUE(p2p::valid_dialback_instance_id(b));
+  ASSERT_TRUE(a != b);
+  ASSERT_TRUE(!p2p::valid_dialback_instance_id("0123456789ABCDEF"));
+  ASSERT_TRUE(!p2p::valid_dialback_instance_id("0123456789abcde"));
+}
+
+// A dial-back verified endpoint is kept even on a non-default port (a home node forwarding another
+// outside port, or a second node behind one router); unverified ones on that port are not.
+TEST(test_addrman_keeps_dialback_verified_endpoints_on_other_ports) {
+  const std::string path = "/tmp/finalis_addrman_port_verified_" + std::to_string(::getpid()) + ".jsonl";
+  p2p::AddrMan am(100);
+  p2p::AddrPolicy policy;
+  policy.required_port = 19540;
+  policy.reject_unroutable = true;
+  am.set_policy(policy);
+  const p2p::NetAddress other_port{"2001:db8::7", 20540};
+  const p2p::NetAddress unroutable{"192.168.1.10", 20540};
+
+  am.add_or_update(other_port, 100);
+  ASSERT_TRUE(am.all().empty());  // the default-port rule, as before
+  am.add_verified(other_port, 100);
+  am.add_verified(unroutable, 100);  // verification does not make a private address public
+  ASSERT_EQ(am.all().size(), 1u);
+  ASSERT_TRUE(am.all()[0].addr == other_port);
+  ASSERT_TRUE(am.all()[0].port_verified);
+  // Failures count, so a dead verified endpoint backs off instead of being dialed forever.
+  am.mark_fail(other_port, 200, "tcp-connect-failed");
+  ASSERT_EQ(am.all()[0].fail_count, 1u);
+  ASSERT_TRUE(am.select_candidates(10, 201).empty());
+  // It survives a restart.
+  ASSERT_TRUE(am.save(path));
+  p2p::AddrMan loaded(100);
+  loaded.set_policy(policy);
+  ASSERT_TRUE(loaded.load(path));
+  ASSERT_EQ(loaded.all().size(), 1u);
+  ASSERT_TRUE(loaded.all()[0].port_verified);
+  std::filesystem::remove(path);
 }

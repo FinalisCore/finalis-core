@@ -41,8 +41,9 @@ inbound-reachability state=not_seen endpoint=203.0.113.7:19540 minutes=30 hint=.
 Validators also see it in `finalis-cli validator_doctor`: `inbound_reachability=` and, when nobody
 connected in, the warning code `inbound_not_seen`.
 
-`not_seen` can also mean that no other node happened to try your address yet. If you know the port is
-open (step 3, "Check from another machine"), you can ignore it.
+Other v2.3.2 nodes check an announced address by dialing it once when your node connects to them
+(at most once every 6 hours per address), so a reachable node turns `reachable` within minutes. Before v2.3.2, `not_seen`
+could also mean that no other node happened to try your address yet.
 
 ## 3. Let other nodes connect in
 
@@ -106,7 +107,8 @@ EXTERNAL_ENDPOINT=203.0.113.7:20540 FINALIS_NETWORK=testnet bash scripts/start.s
 ```
 
 This fixes the address: if your IP changes, you must update it. Use it only when the automatic
-address is wrong.
+address is wrong. Other nodes store an address on a non-default port only after they have dialed it
+and found your node there (v2.3.2 and later).
 
 **Two nodes behind one router.** Each needs its own port. Run the second one with its own settings,
 for example `P2P_PORT=19550 LIGHTSERVER_PORT=19554 DB_DIR=~/.finalis/testnet-2 SERVICE_NAME=finalis-2
@@ -128,10 +130,26 @@ So for a home validator:
 - after a power cut, the node starts again with the computer (`systemctl` service, enabled by the
   installer).
 
-## 7. IPv6
+## 7. IPv6, and carrier-grade NAT
 
-Whether home nodes can be reached over IPv6 is not checked yet. For now, set up IPv4 as above. This
-page will say more once IPv6 is tested.
+From v2.3.2 nodes dial and accept IPv6 peers (earlier versions accepted IPv6 connections but
+never dialed an IPv6 address). Write IPv6 endpoints with brackets: `--peers [2001:db8::1]:19540`,
+`EXTERNAL_ENDPOINT=[2001:db8::1]:19540`.
+
+This is the way out of carrier-grade NAT for many homes: the ISP shares the IPv4 address, but
+gives every customer a public IPv6 address. Check: `curl -6 https://ifconfig.co` prints an
+address starting with `2` or `3`. Then:
+
+1. Allow TCP 19540 for IPv6 in the computer's firewall (`ufw allow 19540/tcp` covers both with ufw's default settings), and in
+   the router's IPv6 firewall ("IPv6 firewall", "allow incoming", or "pinhole" for this computer).
+   There is no port forwarding for IPv6: the computer's address is public, the router only filters.
+2. Start the node with that address:
+   `EXTERNAL_ENDPOINT=[<your IPv6 address>]:19540 FINALIS_NETWORK=testnet bash scripts/start.sh`.
+
+Other nodes then check the address before they use it: they dial it once and look for your node
+there (log line `dialback-verified` on their side). Your node keeps connecting out over IPv4 as
+before. Only nodes that have IPv6 themselves can dial you; the rest still reach you through the
+connections you open.
 
 ## Log lines
 
@@ -142,3 +160,6 @@ page will say more once IPv6 is tested.
 | `upnp-igd-refresh status=ok` / `nat-pmp-refresh status=ok` | the router forwarded the port for you |
 | `upnp-igd-refresh status=failed` / `nat-pmp-refresh status=failed` | the router did not: turn UPnP on, or forward by hand (3b) |
 | `peer-connect-failed ... reason=tcp-connect-failed` | an outgoing connection failed; normal for some peers, a problem only if all fail |
+| `dialback-verified endpoint=...` | this node dialed a peer's announced address and found that peer there |
+| `dialback-unreachable endpoint=...` | a peer announced an address nobody answers on (closed port or wrong address) |
+| `dialback-mismatch endpoint=...` | a different node answers at an announced address; the address is not used |

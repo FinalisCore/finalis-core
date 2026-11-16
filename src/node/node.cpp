@@ -248,7 +248,7 @@ bool Node::init() {
   // Tighten addrman to the network's canonical P2P port to reduce noisy
   // endpoint gossip and keep outbound discovery focused on reachable peers.
   addr_policy.required_port = cfg_.network.p2p_default_port;
-  addr_policy.reject_unroutable = true;
+  addr_policy.reject_unroutable = !cfg_.dialback_allow_unroutable;
   addrman_.set_policy(addr_policy);
   {
     std::string db_open_error;
@@ -521,6 +521,7 @@ void Node::stop() {
   if (freeze_watchdog_thread_.joinable()) freeze_watchdog_thread_.join();
   outbound_dial_stop_.store(true);
   if (outbound_dial_thread_.joinable()) outbound_dial_thread_.join();
+  if (dialback_thread_.joinable()) dialback_thread_.join();
   if (restart_debug_) log_line("restart-debug event-loop-joined");
   if (endpoint_self_check_thread_.joinable()) endpoint_self_check_thread_.join();
   if (restart_debug_) log_line("restart-debug round-timer-cancelled");
@@ -1905,6 +1906,7 @@ void Node::event_loop() {
       maybe_refresh_upnp_igd_external_endpoint(now_ms);
       maybe_refresh_nat_pmp_external_endpoint(now_ms);
       maybe_refresh_stun_external_endpoint(now_ms);
+      maybe_run_dialback(now_ms);
       if (outbound_peer_count() < cfg_.outbound_target && now_ms > last_seed_attempt_ms_ + 3000) {
         request_outbound_dial();
         last_seed_attempt_ms_ = now_ms;

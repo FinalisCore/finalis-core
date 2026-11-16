@@ -45,8 +45,18 @@ std::string NetAddress::key() const { return ip + ":" + std::to_string(port); }
 std::optional<NetAddress> parse_endpoint(const std::string& endpoint) {
   const auto pos = endpoint.rfind(':');
   if (pos == std::string::npos) return std::nullopt;
-  const std::string host = endpoint.substr(0, pos);
+  std::string host = endpoint.substr(0, pos);
   const std::string port_s = endpoint.substr(pos + 1);
+  // "[2001:db8::1]:19540" is how people write IPv6 endpoints. Store the address without brackets,
+  // the same as the plain "2001:db8::1:19540" that key() writes and older nodes parse.
+  if (!host.empty() && host.front() == '[') {
+    if (host.size() < 3 || host.back() != ']') return std::nullopt;
+    host = host.substr(1, host.size() - 2);
+    in6_addr v6{};
+    if (inet_pton(AF_INET6, host.c_str(), &v6) != 1) return std::nullopt;
+  } else if (host.find_first_of("[]") != std::string::npos) {
+    return std::nullopt;
+  }
   if (host.empty() || port_s.empty()) return std::nullopt;
   try {
     const auto p = static_cast<std::uint16_t>(std::stoul(port_s));
@@ -62,10 +72,12 @@ void AddrMan::set_policy(AddrPolicy policy) {
   enforce_limit();
 }
 
-AddrRejectReason AddrMan::validate(const NetAddress& addr) const {
+AddrRejectReason AddrMan::validate(const NetAddress& addr, bool port_exempt) const {
   if (addr.ip.empty()) return AddrRejectReason::EMPTY_IP;
   if (addr.port == 0) return AddrRejectReason::ZERO_PORT;
-  if (policy_.required_port.has_value() && addr.port != *policy_.required_port) return AddrRejectReason::PORT_MISMATCH;
+  if (!port_exempt && policy_.required_port.has_value() && addr.port != *policy_.required_port) {
+    return AddrRejectReason::PORT_MISMATCH;
+  }
   if (policy_.reject_unroutable && is_unroutable_ip(addr.ip)) return AddrRejectReason::UNROUTABLE_IP;
   return AddrRejectReason::NONE;
 }
@@ -78,15 +90,30 @@ void AddrMan::add_or_update(const NetAddress& addr, std::uint64_t last_seen) {
   enforce_limit();
 }
 
+bool AddrMan::accepts_existing(const NetAddress& addr) const {
+  const auto it = entries_.find(addr.key());
+  const bool exempt = it != entries_.end() && it->second.port_verified;
+  return validate(addr, exempt) == AddrRejectReason::NONE;
+}
+
+void AddrMan::add_verified(const NetAddress& addr, std::uint64_t now) {
+  if (validate(addr, true) != AddrRejectReason::NONE) return;
+  auto& e = entries_[addr.key()];
+  if (e.addr.ip.empty()) e.addr = addr;
+  e.port_verified = true;
+  e.last_seen = std::max(e.last_seen, now);
+  enforce_limit();
+}
+
 void AddrMan::mark_attempt(const NetAddress& addr, std::uint64_t now) {
-  if (!accepts(addr)) return;
+  if (!accepts_existing(addr)) return;
   auto& e = entries_[addr.key()];
   e.addr = addr;
   e.last_attempt = now;
 }
 
 void AddrMan::mark_success(const NetAddress& addr, std::uint64_t now) {
-  if (!accepts(addr)) return;
+  if (!accepts_existing(addr)) return;
   auto& e = entries_[addr.key()];
   e.addr = addr;
   e.last_seen = std::max(e.last_seen, now);
@@ -97,7 +124,7 @@ void AddrMan::mark_success(const NetAddress& addr, std::uint64_t now) {
 }
 
 void AddrMan::mark_fail(const NetAddress& addr, std::uint64_t now, const std::string& err) {
-  if (!accepts(addr)) return;
+  if (!accepts_existing(addr)) return;
   auto& e = entries_[addr.key()];
   e.addr = addr;
   e.last_attempt = now;
@@ -116,7 +143,7 @@ std::vector<NetAddress> AddrMan::select_candidates(std::size_t n, std::uint64_t 
   std::vector<const AddrEntry*> all;
   all.reserve(entries_.size());
   for (const auto& [_, e] : entries_) {
-    if (!accepts(e.addr)) continue;
+    if (validate(e.addr, e.port_verified) != AddrRejectReason::NONE) continue;
     const auto bo = backoff_seconds(e);
     if (e.last_attempt > 0 && now < e.last_attempt + bo) continue;
     all.push_back(&e);
@@ -136,7 +163,7 @@ std::vector<NetAddress> AddrMan::select_candidates(std::size_t n, std::uint64_t 
 
 void AddrMan::prune_invalid_locked() {
   for (auto it = entries_.begin(); it != entries_.end();) {
-    if (accepts(it->second.addr)) {
+    if (validate(it->second.addr, it->second.port_verified) == AddrRejectReason::NONE) {
       ++it;
     } else {
       it = entries_.erase(it);
@@ -169,7 +196,8 @@ bool AddrMan::save(const std::string& path) const {
     // relying on ambiguous TSV escaping rules.
     nlohmann::json line{{"ip", e.addr.ip}, {"port", e.addr.port}, {"last_seen", e.last_seen},
                         {"last_attempt", e.last_attempt}, {"success_count", e.success_count},
-                        {"fail_count", e.fail_count}, {"score", e.score}, {"last_error", e.last_error}};
+                        {"fail_count", e.fail_count}, {"score", e.score}, {"last_error", e.last_error},
+                        {"port_verified", e.port_verified}};
     out << line.dump() << '\n';
   }
   return out.good();
@@ -194,10 +222,11 @@ bool AddrMan::load(const std::string& path) {
       e.fail_count = parsed.at("fail_count").get<std::uint32_t>();
       e.score = parsed.at("score").get<int>();
       e.last_error = parsed.at("last_error").get<std::string>();
+      e.port_verified = parsed.value("port_verified", false);  // absent in files before dial-back
     } catch (const nlohmann::json::exception&) {
       continue;
     }
-    if (!accepts(e.addr)) continue;
+    if (validate(e.addr, e.port_verified) != AddrRejectReason::NONE) continue;
     entries_[e.addr.key()] = std::move(e);
   }
   prune_invalid_locked();

@@ -315,6 +315,7 @@ add_library(finalis_core
   src/storage/snapshot.cpp
   src/p2p/framing.cpp
   src/p2p/addrman.cpp
+  src/p2p/dialback.cpp
   src/p2p/endpoints.cpp
   src/p2p/hardening.cpp
   src/p2p/messages.cpp
