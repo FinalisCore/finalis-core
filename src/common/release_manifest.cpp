@@ -417,6 +417,16 @@ std::string update_notice_line(const UpdateNotice& n, std::uint64_t now_unix) {
   return line;
 }
 
+UpdateNotice update_notice_for_running_version(UpdateNotice n, const std::string& running_version) {
+  if (n.status != "update-available") return n;
+  const auto cmp = compare_release_versions(n.available, running_version);
+  if (cmp.has_value() && *cmp <= 0) {
+    n.status = "up-to-date";
+    n.current = running_version;
+  }
+  return n;
+}
+
 std::optional<std::string> update_notice_node_log_line(const std::optional<UpdateNotice>& n, std::uint64_t now_unix) {
   if (!n.has_value()) return std::nullopt;
   const bool stale = n->checked_unix != 0 && now_unix > n->checked_unix + kUpdateNoticeStaleSeconds;

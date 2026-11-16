@@ -94,6 +94,7 @@ echo "Enabling and starting finalis-node service..."
 systemctl daemon-reload
 systemctl enable finalis-node
 systemctl enable --now finalis-update-check.timer
+systemctl start --no-block finalis-update-check.service || true
 
 echo ""
 echo "=== Installation Complete ==="

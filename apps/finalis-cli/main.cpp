@@ -1247,7 +1247,9 @@ std::optional<finalis::UpdateNotice> read_update_notice(const std::string& path)
   if (!in) return std::nullopt;
   std::ostringstream ss;
   ss << in.rdbuf();
-  return finalis::parse_update_notice(ss.str());
+  const auto n = finalis::parse_update_notice(ss.str());
+  if (!n) return std::nullopt;
+  return finalis::update_notice_for_running_version(*n, finalis::kReleaseVersion);
 }
 
 std::uint64_t unix_now_seconds() {

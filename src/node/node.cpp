@@ -2101,6 +2101,7 @@ void Node::maybe_log_update_notice(std::uint64_t now_ms) {
     std::ostringstream ss;
     ss << in.rdbuf();
     notice = parse_update_notice(ss.str());
+    if (notice) notice = update_notice_for_running_version(*notice, kReleaseVersion);
   }
   if (const auto line = update_notice_node_log_line(notice, now_unix()); line.has_value()) log_line(*line);
 }
