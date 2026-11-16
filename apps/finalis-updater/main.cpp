@@ -3,6 +3,7 @@
 // finalis-updater (docs/operations/UPDATER.md, SIGNALED_ACTIVATION §9): verifies signed release
 // manifests against the operator's trust policy. Notify mode only: it never installs anything.
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -16,7 +17,7 @@
 
 namespace {
 
-constexpr const char* kDefaultTrustPath = "/etc/finalis/release-trust.txt";
+constexpr const char* kDefaultTrustPath = finalis::kDefaultReleaseTrustPath;
 constexpr std::size_t kMaxManifestBytes = 1 << 20;
 
 std::optional<std::string> read_text(const std::string& path, std::string* err) {
@@ -41,10 +42,13 @@ void usage() {
   std::cerr << "usage:\n"
             << "  finalis-updater verify --manifest <file> --sigs <file> [--trust " << kDefaultTrustPath
             << "] [--artifacts-dir <dir>]\n"
-            << "  finalis-updater check --url <https://.../release-dir> [--trust " << kDefaultTrustPath
-            << "] [--network mainnet] [--current <version>]\n"
+            << "  finalis-updater check [--url <https://.../release-dir>] [--trust " << kDefaultTrustPath
+            << "] [--network mainnet] [--current <version>] [--state-file <path>]\n"
             << "    fetches <url>/manifest.txt and <url>/manifest.sig, verifies them and reports whether a newer\n"
-            << "    trusted release exists. Notify only: nothing is installed.\n";
+            << "    trusted release exists. Notify only: nothing is installed.\n"
+            << "    --url defaults to " << finalis::kDefaultReleaseCheckUrl << "\n"
+            << "    --state-file writes the result for `finalis-cli update-status` (timer: "
+            << finalis::kDefaultUpdateNoticePath << ")\n";
 }
 
 // Prints the verification result; 0 when trusted.
@@ -83,7 +87,8 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::string cmd = argv[1];
-  std::string trust_path = kDefaultTrustPath, manifest_path, sigs_path, artifacts_dir, url, network = "mainnet";
+  std::string trust_path = kDefaultTrustPath, manifest_path, sigs_path, artifacts_dir, network = "mainnet", state_file;
+  std::string url = finalis::kDefaultReleaseCheckUrl;
   std::string current = finalis::kReleaseVersion;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -95,25 +100,26 @@ int main(int argc, char** argv) {
     else if (a == "--url") url = next();
     else if (a == "--network") network = next();
     else if (a == "--current") current = next();
+    else if (a == "--state-file") state_file = next();
     else {
       usage();
       return 2;
     }
   }
-  std::string err;
-  const auto trust_text = read_text(trust_path, &err);
-  if (!trust_text) {
-    std::cerr << err << " (trust policy: threshold and release keys, see docs/operations/UPDATER.md)\n";
-    return 2;
+  std::string err, policy_err;
+  std::optional<finalis::ReleaseTrustPolicy> policy;
+  if (const auto trust_text = read_text(trust_path, &policy_err); trust_text.has_value()) {
+    policy = finalis::parse_release_trust_policy(*trust_text, &policy_err);
+    if (!policy) policy_err = "invalid trust policy " + trust_path + ": " + policy_err;
   }
-  const auto policy = finalis::parse_release_trust_policy(*trust_text, &err);
-  if (!policy) {
-    std::cerr << "invalid trust policy " << trust_path << ": " << err << "\n";
+  // check records a missing policy as status=not-configured; verify needs one.
+  if (!policy && cmd != "check") {
+    std::cerr << policy_err << " (trust policy: threshold and release keys, see docs/operations/UPDATER.md)\n";
     return 2;
   }
 
   if (cmd == "verify") {
-    if (manifest_path.empty() || sigs_path.empty()) {
+    if (manifest_path.empty() || sigs_path.empty() || !policy.has_value()) {
       usage();
       return 2;
     }
@@ -144,29 +150,40 @@ int main(int argc, char** argv) {
       return 2;
     }
     while (!url.empty() && url.back() == '/') url.pop_back();
-    const auto manifest_text = finalis::lightserver::http_get(url + "/manifest.txt", kMaxManifestBytes, &err);
-    const auto sigs_text =
-        manifest_text ? finalis::lightserver::http_get(url + "/manifest.sig", kMaxManifestBytes, &err) : std::nullopt;
-    if (!manifest_text || !sigs_text) {
-      std::cout << "status=fetch-failed\nerror=" << err << "\n";
-      return 1;
+    std::optional<std::string> manifest_text, sigs_text;
+    std::string fetch_err;
+    if (policy.has_value()) {
+      manifest_text = finalis::lightserver::http_get(url + "/manifest.txt", kMaxManifestBytes, &fetch_err);
+      if (manifest_text) sigs_text = finalis::lightserver::http_get(url + "/manifest.sig", kMaxManifestBytes, &fetch_err);
     }
-    finalis::ReleaseManifest m;
-    if (report_verification(*manifest_text, *sigs_text, *policy, &m) != 0) {  // NOLINT(bugprone-unchecked-optional-access): checked above
-      std::cout << "status=untrusted\n";
-      return 1;
+    const auto now = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    const auto notice = finalis::evaluate_update_check(policy, policy_err, manifest_text, sigs_text, fetch_err, network,
+                                                       current, url, now);
+    std::cout << finalis::update_notice_line(notice, now) << "\n" << finalis::serialize_update_notice(notice);
+    if (!state_file.empty()) {
+      // Write next to the target and rename, so a reader never sees a half-written file.
+      const std::string tmp = state_file + ".tmp";
+      {
+        std::ofstream out(tmp, std::ios::trunc);
+        out << finalis::serialize_update_notice(notice);
+        if (!out.good()) {
+          std::cerr << "cannot write " << tmp << "\n";
+          return 2;
+        }
+      }
+      std::error_code ec;
+      std::filesystem::permissions(tmp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+                                            std::filesystem::perms::group_read | std::filesystem::perms::others_read,
+                                   ec);
+      std::filesystem::rename(tmp, state_file, ec);
+      if (ec) {
+        std::cerr << "cannot write " << state_file << ": " << ec.message() << "\n";
+        return 2;
+      }
     }
-    if (m.network != network) {
-      std::cout << "status=other-network\n";
-      return 1;
-    }
-    const auto cmp = finalis::compare_release_versions(m.version, current);
-    if (!cmp) {
-      std::cout << "status=error\nerror=current version not MAJOR.MINOR.PATCH: " << current << "\n";
-      return 2;
-    }
-    std::cout << "current=" << current << "\nstatus=" << (*cmp > 0 ? "update-available" : "up-to-date") << "\n";
-    return 0;
+    if (notice.status == "update-available" || notice.status == "up-to-date") return 0;
+    return notice.status == "not-configured" ? 2 : 1;
   }
 
   usage();

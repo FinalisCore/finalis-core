@@ -1899,6 +1899,7 @@ void Node::event_loop() {
     if (cfg_.disable_p2p) join_local_bus_tasks();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     (void)reap_lightserver_child(true);
+    maybe_log_update_notice(this->now_ms());
     if (!cfg_.disable_p2p) {
       const std::uint64_t now_ms = this->now_ms();
       maybe_refresh_upnp_igd_external_endpoint(now_ms);
@@ -2086,6 +2087,22 @@ void Node::join_local_bus_tasks() {
       log_line(std::string("shutdown-join-exception source=local-bus error=\"") + e.what() + "\"");
     }
   }
+}
+
+// Notify only: reads the local result of `finalis-updater check` (finalis-update-check.timer) and logs
+// it when the operator has something to do. First check one minute after start, then every interval.
+void Node::maybe_log_update_notice(std::uint64_t now_ms) {
+  if (cfg_.update_notice_path.empty()) return;
+  if (next_update_notice_check_ms_ == 0) next_update_notice_check_ms_ = now_ms + 60'000;
+  if (now_ms < next_update_notice_check_ms_) return;
+  next_update_notice_check_ms_ = now_ms + cfg_.update_notice_interval_ms;
+  std::optional<UpdateNotice> notice;
+  if (std::ifstream in(cfg_.update_notice_path); in) {
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    notice = parse_update_notice(ss.str());
+  }
+  if (const auto line = update_notice_node_log_line(notice, now_unix()); line.has_value()) log_line(*line);
 }
 
 }  // namespace finalis::node

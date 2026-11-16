@@ -36,6 +36,7 @@
 #include "common/chain_id.hpp"
 #include "common/network.hpp"
 #include "common/paths.hpp"
+#include "common/release_manifest.hpp"
 #include "p2p/hardening.hpp"
 #include "storage/db.hpp"
 #include "utxo/validate.hpp"
@@ -102,6 +103,10 @@ struct NodeConfig {
   std::string db_path{"~/.finalis/mainnet"};
   std::string genesis_path;
   bool disable_p2p{false};
+  // Notify-only update notice (docs/operations/UPDATER.md): the node re-reads the file that
+  // finalis-update-check.timer writes and logs it when an update is out. Local file only; empty = off.
+  std::string update_notice_path{kDefaultUpdateNoticePath};
+  std::uint64_t update_notice_interval_ms{6ULL * 3600 * 1000};
   // Operator consent to run while the committee comes from the emergency prior-committee rule.
   bool acknowledge_emergency_fallback{false};
   // Restore the finalized state from the database when it matches the signed tip transition's
@@ -903,6 +908,7 @@ class Node {
   void maybe_refresh_nat_pmp_external_endpoint(std::uint64_t now_ms);
   void maybe_refresh_upnp_igd_external_endpoint(std::uint64_t now_ms);
   void maybe_refresh_stun_external_endpoint(std::uint64_t now_ms);
+  void maybe_log_update_notice(std::uint64_t now_ms);
   storage::NodeRuntimeStatusSnapshot build_runtime_status_snapshot_locked(std::uint64_t now_ms);
   void score_peer_locked(int peer_id, p2p::MisbehaviorReason reason, const std::string& note);
   void score_peer(int peer_id, p2p::MisbehaviorReason reason, const std::string& note);
@@ -1202,6 +1208,7 @@ class Node {
   mutable std::atomic<std::uint64_t> last_log_flush_ms_{0};
   std::uint64_t last_seed_attempt_ms_{0};
   std::uint64_t last_addrman_save_ms_{0};
+  std::uint64_t next_update_notice_check_ms_{0};
   std::uint64_t last_summary_log_ms_{0};
   std::uint64_t last_liveness_log_ms_{0};
   std::uint64_t last_tc_no_qc_log_ms_{0};

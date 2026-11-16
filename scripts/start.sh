@@ -529,7 +529,7 @@ configure_and_build() {
   log "Configure command: cmake ${args[*]}"
   configure_cmake "${args[@]}"
 
-  local -a targets=(finalis-node finalis-lightserver finalis-explorer finalis-cli finalis-nodetest)
+  local -a targets=(finalis-node finalis-lightserver finalis-explorer finalis-cli finalis-nodetest finalis-updater)
   if [[ "${RUN_TESTS}" == "1" ]]; then
     targets+=(finalis-tests)
   fi
@@ -1220,6 +1220,24 @@ EOF
   return 0
 }
 
+# Notify-only release check (docs/operations/UPDATER.md): a timer runs finalis-updater check every 6 h;
+# the node logs the result when a newer signed release is out. Nothing is ever installed automatically.
+install_update_check_timer() {
+  local updater="${BUILD_DIR}/finalis-updater"
+  [[ -x "${updater}" ]] || return 0
+  local s; s="$(need_sudo)"
+  ${s} install -d -m 0755 /etc/finalis
+  if [[ ! -f /etc/finalis/release-trust.txt ]]; then
+    ${s} install -m 0644 "${ROOT_DIR}/packaging/linux/release-trust.txt" /etc/finalis/release-trust.txt
+  fi
+  sed -e "s|/opt/finalis-core/bin/finalis-updater|${updater}|" -e "s|--network mainnet|--network ${FINALIS_NETWORK}|" \
+    "${ROOT_DIR}/packaging/linux/finalis-update-check.service" | ${s} tee /etc/systemd/system/finalis-update-check.service >/dev/null
+  ${s} install -m 0644 "${ROOT_DIR}/packaging/linux/finalis-update-check.timer" /etc/systemd/system/finalis-update-check.timer
+  ${s} systemctl daemon-reload
+  ${s} systemctl enable --now finalis-update-check.timer >/dev/null || true
+  log "Installed finalis-update-check.timer (notify only; see: finalis-cli update-status)"
+}
+
 install_and_restart_explorer_service() {
   local command_line="$1"
   if [[ "${WITH_EXPLORER}" != "1" ]]; then
@@ -1317,6 +1335,7 @@ main() {
   open_firewall_ports "${mode}"
   setup_public_https
   if install_and_restart_service "${command_line}"; then
+    install_update_check_timer || true
     if [[ -n "${explorer_command_line}" ]]; then
       install_and_restart_explorer_service "${explorer_command_line}" || true
     fi

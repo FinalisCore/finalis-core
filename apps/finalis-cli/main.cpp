@@ -1241,6 +1241,20 @@ std::string join_csv(const std::vector<std::string>& items) {
   return oss.str();
 }
 
+// The last `finalis-updater check` result (finalis-update-check.timer), if this machine has one.
+std::optional<finalis::UpdateNotice> read_update_notice(const std::string& path) {
+  std::ifstream in(path);
+  if (!in) return std::nullopt;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return finalis::parse_update_notice(ss.str());
+}
+
+std::uint64_t unix_now_seconds() {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
 bool append_unique_code(std::vector<std::string>* out, const std::string& code) {
   if (!out || code.empty()) return false;
   if (std::find(out->begin(), out->end(), code) != out->end()) return false;
@@ -1374,6 +1388,13 @@ int run_validator_doctor_command(const std::string& db_path, const std::string& 
     }
   }
 
+  // Notify only (docs/operations/UPDATER.md): the operator updates by hand.
+  const auto update_notice = read_update_notice(finalis::kDefaultUpdateNoticePath);
+  const std::string update_line =
+      update_notice ? finalis::update_notice_line(*update_notice, unix_now_seconds())
+                    : "finalis-update: no check result (install finalis-update-check.timer, see docs/operations/UPDATER.md)";
+  if (update_notice && update_notice->status == "update-available") append_unique_code(&warning_codes, "update_available");
+  if (update_notice && update_notice->status == "untrusted") append_unique_code(&warning_codes, "untrusted_release_published");
   const std::string overall = !critical_codes.empty() ? "critical" : (!warning_codes.empty() ? "warning" : "ok");
   const int exit_code = !critical_codes.empty() ? 3 : (!warning_codes.empty() ? 2 : 0);
 
@@ -1413,6 +1434,8 @@ int run_validator_doctor_command(const std::string& db_path, const std::string& 
       j << ",\"registration_ready\":" << (runtime->registration_ready ? "true" : "false");
       j << ",\"readiness_failure_codes_csv\":\"" << finalis::minijson::escape(runtime->readiness_failure_codes_csv) << "\"";
     }
+    j << ",\"update_status\":\"" << finalis::minijson::escape(update_notice ? update_notice->status : "not-checked") << "\"";
+    j << ",\"update_notice\":\"" << finalis::minijson::escape(update_line) << "\"";
     j << ",\"local_validator_key_loaded\":" << (local_validator_key_loaded ? "true" : "false");
     j << ",\"local_validator_registered\":" << (local_validator_registered ? "true" : "false");
     j << ",\"local_validator_status\":\"" << finalis::minijson::escape(local_validator_status) << "\"";
@@ -1470,6 +1493,8 @@ int run_validator_doctor_command(const std::string& db_path, const std::string& 
     std::cout << "registration_ready=" << (runtime->registration_ready ? "yes" : "no") << "\n";
     std::cout << "readiness_failure_codes_csv=" << runtime->readiness_failure_codes_csv << "\n";
   }
+  std::cout << "update_status=" << (update_notice ? update_notice->status : "not-checked") << "\n";
+  std::cout << "update_notice=" << update_line << "\n";
   std::cout << "local_validator_key_loaded=" << (local_validator_key_loaded ? "yes" : "no") << "\n";
   std::cout << "local_validator_registered=" << (local_validator_registered ? "yes" : "no") << "\n";
   std::cout << "local_validator_status=" << local_validator_status << "\n";
@@ -1505,6 +1530,7 @@ void print_user_cli_help(std::ostream& os) {
      << "  finalis-cli send --to <addr> (--amount <coins> | --amount-units <u64> | --max) [--fee <u64>] [--rpc <url>] [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--pass <pass>]\n"
      << "  finalis-cli onboarding-register [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--validator-file <path>] [--rpc <url>] [--pass <pass>] [--fee <u64>]\n"
      << "  finalis-cli upgrade-status [--rpc <url>]\n"
+     << "  finalis-cli update-status [--state-file " << finalis::kDefaultUpdateNoticePath << "]  # is a newer signed release out? (notify only; exit 10 = update available)\n"
      << "  finalis-cli release-keygen --out <file> --pass-prompt\n"
      << "  finalis-cli release-manifest --version X.Y.Z --network <name> [--rules-fingerprint <fp>] [--upgrade-id <hex32>]... --out manifest.txt <artifact files...>\n"
      << "  finalis-cli release-sign --manifest manifest.txt --key <release key file> [--sigs manifest.sig] --pass-prompt\n"
@@ -4591,6 +4617,28 @@ int run_cli(int argc, char** argv) {
 
   // Signaled activation (docs/spec/SIGNALED_ACTIVATION.md): the UPG: records, and a manual readiness
   // signal for an upgrade (the node's binary signals the upgrades it implements on its own once step 6 lands).
+  if (cmd == "update-status") {
+    std::string path = finalis::kDefaultUpdateNoticePath;
+    for (int i = 2; i < argc; ++i) {
+      std::string a = argv[i];
+      if (a == "--state-file" && i + 1 < argc) path = argv[++i];
+    }
+    const auto notice = read_update_notice(path);
+    if (!notice.has_value()) {
+      std::cout << "update_status=not-checked\n"
+                << "finalis-update: no check result in " << path
+                << " (install finalis-update-check.timer, or run: finalis-updater check --network "
+                << cli_network().name << ")\n";
+      return 1;
+    }
+    std::cout << "update_status=" << notice->status << "\n";
+    if (!notice->available.empty()) std::cout << "available=" << notice->available << "\n";
+    std::cout << "current=" << notice->current << "\n";
+    std::cout << "checked_unix=" << notice->checked_unix << "\n";
+    std::cout << finalis::update_notice_line(*notice, unix_now_seconds()) << "\n";
+    return notice->status == "update-available" ? 10 : 0;
+  }
+
   if (cmd == "upgrade-status") {
     std::string rpc_url = default_rpc_url();
     for (int i = 2; i < argc; ++i) {
