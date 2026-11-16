@@ -119,7 +119,9 @@ connect in, which makes the network sturdier.
 - **Cloud VPS:** also add an inbound rule for TCP 19540 in the provider's console (security group /
   firewall).
 - **Home connection:** the node asks your router to forward the port by itself. If the log shows
-  `upnp-igd-refresh status=failed`, forward 19540 in your router by hand.
+  `upnp-igd-refresh status=failed`, forward 19540 in your router by hand. Running at home (checking
+  that you are reachable, two routers, carrier-grade NAT, a changing IP, uptime):
+  [docs/operations/HOME_NODE.md](../docs/operations/HOME_NODE.md).
 
 Step-by-step instructions for Oracle Cloud, AWS, Google Cloud, Azure, home routers and testing the
 port: [README.md → Open ports](README.md#open-ports).
