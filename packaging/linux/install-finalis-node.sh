@@ -69,6 +69,15 @@ sed -e "s|/opt/finalis-core|$OPTDIR|g" \
 
 chmod 644 "/etc/systemd/system/finalis-node.service"
 
+# Notify-only release check (docs/operations/UPDATER.md): never installs anything. Keeps an existing
+# trust policy.
+install -d -m 0755 /etc/finalis
+[ -f /etc/finalis/release-trust.txt ] || install -m 0644 "$SCRIPT_DIR/release-trust.txt" /etc/finalis/release-trust.txt
+sed -e "s|/opt/finalis-core|$OPTDIR|g" "$SCRIPT_DIR/finalis-update-check.service" \
+    > /etc/systemd/system/finalis-update-check.service
+install -m 0644 "$SCRIPT_DIR/finalis-update-check.timer" /etc/systemd/system/finalis-update-check.timer
+chmod 644 /etc/systemd/system/finalis-update-check.service
+
 # Create finalis user and group if not exists
 if ! id -u finalis > /dev/null 2>&1; then
     echo "Creating finalis system user..."
@@ -83,6 +92,7 @@ chown -R finalis:finalis "$OPTDIR"
 echo "Enabling and starting finalis-node service..."
 systemctl daemon-reload
 systemctl enable finalis-node
+systemctl enable --now finalis-update-check.timer
 
 echo ""
 echo "=== Installation Complete ==="

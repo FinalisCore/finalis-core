@@ -34,7 +34,7 @@ finalis-cli release-keygen --out ~/finalis-release-key.json --pass-prompt
 finalis-cli release-manifest --version 2.3.0 --network mainnet \
   --out manifest.txt finalis-node finalis-cli finalis-lightserver
 finalis-cli release-sign --manifest manifest.txt --key ~/finalis-release-key.json --pass-prompt
-# publish manifest.txt and manifest.sig next to the artifacts
+# publish manifest.txt and manifest.sig next to the artifacts AND under latest/ (RELEASE_CHECKLIST.md)
 ```
 
 Pass `--upgrade-id <hex>` (repeatable) for the signaled-activation upgrades the release implements, and
@@ -42,6 +42,39 @@ Pass `--upgrade-id <hex>` (repeatable) for the signaled-activation upgrades the 
 
 Co-signers (later): each runs `release-sign` on the same `manifest.txt`. Lines are appended to
 `manifest.sig`, and running it again with the same key replaces that key's line.
+
+## Maintainer release key
+
+```text
+e59b1b523a2497214caa38c6356e6aa3d41e1b1e8496409db872e18995bcfaf6  founder (since 2026-11-16)
+```
+
+This is the key in `packaging/linux/release-trust.txt`. Compare it with the key the maintainer
+posted on Discord and the website before you trust it. A different key in your
+`/etc/finalis/release-trust.txt` means you trust someone else.
+
+## Operator: update notices (notify only)
+
+Nothing is ever installed automatically. When the maintainer publishes a newer signed release,
+the node says so in its own log and the operator updates by hand.
+
+`install.sh`, `scripts/start.sh` and `packaging/linux/install-finalis-node.sh` install
+`finalis-update-check.timer` (every 6 h, randomized). It runs
+`finalis-updater check --network <net> --state-file /var/lib/finalis-update/status.txt`
+against `latest/` of the GitLab release packages, as an unprivileged dynamic user. The result:
+
+- **node log** (`journalctl -u <node service>`), re-read every 6 h, local file only:
+  `finalis-update: 2.3.0 is available (signed release), this node runs 2.2.16. Update by hand ...`.
+  Also logged: a published manifest that your trusted keys did not sign ("do not install it"),
+  and a check result older than 2 days (timer stopped). Up to date: nothing is logged.
+- **`finalis-cli update-status`**: the last result (exit 10 = update available).
+  `finalis-cli validator_doctor` shows it as `update_status=`/`update_notice=` and warning codes
+  `update_available` / `untrusted_release_published`.
+- **timer log**: `journalctl -u finalis-update-check`.
+
+The installers put `packaging/linux/release-trust.txt` at `/etc/finalis/release-trust.txt` only
+if that file does not exist yet. Until it holds the maintainer's key the status is `not-configured`.
+Docker and Windows nodes have no timer: run `finalis-updater check` there yourself.
 
 ## Operator: trust policy and checks
 

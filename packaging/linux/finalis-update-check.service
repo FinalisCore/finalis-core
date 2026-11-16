@@ -1,0 +1,29 @@
+# Notify-only release check (docs/operations/UPDATER.md). Fetches the signed release manifest,
+# verifies it against /etc/finalis/release-trust.txt and writes the result for the node log and
+# `finalis-cli update-status`. It never installs anything: the operator updates by hand.
+[Unit]
+Description=Finalis release check (notify only)
+Documentation=https://gitlab.com/FinalisCore/finalis-core/-/blob/main/docs/operations/UPDATER.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=finalis-update
+StateDirectoryMode=0755
+ExecStart=/opt/finalis-core/bin/finalis-updater check --network mainnet --state-file /var/lib/finalis-update/status.txt
+# 1 = checked but nothing trusted to report (fetch failed, untrusted, other network); 2 = not configured.
+SuccessExitStatus=1 2
+SyslogIdentifier=finalis-update
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native

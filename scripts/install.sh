@@ -150,7 +150,19 @@ for want in "--testnet" "--port 19540" "--lightserver-port 19544" "RuntimeDirect
 done
 ! grep -qE "mainnet|19440|19444" "${WORK}/unit" || die "generated unit still references mainnet; please report this."
 ${SUDO} install -m 0644 "${WORK}/unit" "${UNIT_PATH}"
+
+# Notify-only release check (docs/operations/UPDATER.md): logs when a newer signed release is out.
+# Nothing is ever installed automatically. An existing trust policy is kept.
+if [[ -f "${PKG}/packaging/finalis-update-check.service" ]]; then
+  ${SUDO} install -d -m 0755 /etc/finalis
+  [[ -f /etc/finalis/release-trust.txt ]] || ${SUDO} install -m 0644 "${PKG}/packaging/release-trust.txt" /etc/finalis/release-trust.txt
+  sed -e "s|--network mainnet|--network testnet|" "${PKG}/packaging/finalis-update-check.service" > "${WORK}/update-unit"
+  ${SUDO} install -m 0644 "${WORK}/update-unit" /etc/systemd/system/finalis-update-check.service
+  ${SUDO} install -m 0644 "${PKG}/packaging/finalis-update-check.timer" /etc/systemd/system/finalis-update-check.timer
+  UPDATE_TIMER=1
+fi
 ${SUDO} systemctl daemon-reload
+[[ "${UPDATE_TIMER:-0}" == "1" ]] && ${SUDO} systemctl enable --now finalis-update-check.timer >/dev/null
 
 if [[ "${FINALIS_NO_START:-0}" == "1" ]]; then
   log "Installed. Start with: sudo systemctl enable --now ${SERVICE}"
@@ -170,6 +182,7 @@ Finalis testnet node is running (service: ${SERVICE}).
   Logs:        journalctl -u ${SERVICE} -f
   Status:      curl -s http://127.0.0.1:19544/rpc -d '{"jsonrpc":"2.0","id":1,"method":"get_status","params":{}}'
   CLI:         sudo -u finalis -H finalis-cli --testnet getBalance
+  Updates:     finalis-cli update-status   (the node log also says when a signed release is out)
   Upgrade:     re-run this installer
 
 Help the network: open TCP port 19540 in your firewall so other nodes can connect.

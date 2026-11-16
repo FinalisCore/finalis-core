@@ -280,4 +280,148 @@ std::optional<int> compare_release_versions(const std::string& a, const std::str
   return 0;
 }
 
+UpdateNotice evaluate_update_check(const std::optional<ReleaseTrustPolicy>& policy, const std::string& policy_err,
+                                   const std::optional<std::string>& manifest_text,
+                                   const std::optional<std::string>& sigs_text, const std::string& fetch_err,
+                                   const std::string& network, const std::string& current, const std::string& url,
+                                   std::uint64_t now_unix) {
+  UpdateNotice n;
+  n.current = current;
+  n.network = network;
+  n.url = url;
+  n.checked_unix = now_unix;
+  if (!policy.has_value()) {
+    n.status = "not-configured";
+    n.error = policy_err;
+    return n;
+  }
+  if (!manifest_text.has_value() || !sigs_text.has_value()) {
+    n.status = "fetch-failed";
+    n.error = fetch_err;
+    return n;
+  }
+  std::string err;
+  const auto sigs = parse_release_signatures(*sigs_text, &err);
+  if (!sigs.has_value()) {
+    n.status = "untrusted";
+    n.error = err;
+    return n;
+  }
+  const auto v = verify_release_manifest(*manifest_text, *sigs, *policy);
+  if (!v.ok) {
+    n.status = "untrusted";
+    n.error = v.error;
+    return n;
+  }
+  const auto manifest = parse_release_manifest(*manifest_text, &err);
+  if (!manifest.has_value()) {  // verify_release_manifest parsed it already
+    n.status = "untrusted";
+    n.error = err;
+    return n;
+  }
+  n.available = manifest->version;
+  if (manifest->network != network) {
+    n.status = "other-network";
+    n.error = "manifest is for " + manifest->network;
+    return n;
+  }
+  const auto cmp = compare_release_versions(manifest->version, current);
+  if (!cmp.has_value()) {
+    n.status = "error";
+    n.error = "local version is not MAJOR.MINOR.PATCH: " + current;
+    return n;
+  }
+  n.status = *cmp > 0 ? "update-available" : "up-to-date";
+  return n;
+}
+
+namespace {
+
+std::string one_line(std::string s) {
+  for (auto& c : s) {
+    if (c == '\n' || c == '\r') c = ' ';
+  }
+  return s;
+}
+
+}  // namespace
+
+std::string serialize_update_notice(const UpdateNotice& n) {
+  std::ostringstream o;
+  o << "status=" << one_line(n.status) << "\n"
+    << "current=" << one_line(n.current) << "\n"
+    << "available=" << one_line(n.available) << "\n"
+    << "network=" << one_line(n.network) << "\n"
+    << "url=" << one_line(n.url) << "\n"
+    << "error=" << one_line(n.error) << "\n"
+    << "checked_unix=" << n.checked_unix << "\n";
+  return o.str();
+}
+
+std::optional<UpdateNotice> parse_update_notice(const std::string& text) {
+  UpdateNotice n;
+  bool have_status = false;
+  std::istringstream in(text);
+  std::string line;
+  while (std::getline(in, line)) {
+    const auto eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    const auto key = line.substr(0, eq);
+    const auto value = line.substr(eq + 1);
+    if (key == "status") {
+      n.status = value;
+      have_status = !value.empty();
+    } else if (key == "current") {
+      n.current = value;
+    } else if (key == "available") {
+      n.available = value;
+    } else if (key == "network") {
+      n.network = value;
+    } else if (key == "url") {
+      n.url = value;
+    } else if (key == "error") {
+      n.error = value;
+    } else if (key == "checked_unix") {
+      if (value.empty() || value.size() > 19 || !std::all_of(value.begin(), value.end(), ::isdigit)) return std::nullopt;
+      n.checked_unix = std::stoull(value);
+    }
+  }
+  if (!have_status) return std::nullopt;
+  return n;
+}
+
+std::string update_notice_line(const UpdateNotice& n, std::uint64_t now_unix) {
+  std::string line = "finalis-update: ";
+  if (n.status == "update-available") {
+    line += n.available + " is available (signed release), this node runs " + n.current +
+            ". Update by hand: see docs/operations/UPDATER.md and the release notes. Nothing is installed automatically.";
+  } else if (n.status == "up-to-date") {
+    line += "up to date (" + n.current + ")";
+  } else if (n.status == "untrusted") {
+    line += "a release manifest is published but NOT signed by your trusted release keys: do not install it (" +
+            n.error + ")";
+  } else if (n.status == "other-network") {
+    line += "the published release is for another network (" + n.error + ")";
+  } else if (n.status == "fetch-failed") {
+    line += "could not check for updates (" + n.error + ")";
+  } else if (n.status == "not-configured") {
+    line += "update check not configured: " + n.error +
+            " (put the maintainer's release key in /etc/finalis/release-trust.txt, see docs/operations/UPDATER.md)";
+  } else {
+    line += n.status + (n.error.empty() ? "" : " (" + n.error + ")");
+  }
+  if (n.checked_unix != 0 && now_unix > n.checked_unix + kUpdateNoticeStaleSeconds) {
+    line += "; last check " + std::to_string((now_unix - n.checked_unix) / 86400) +
+            " days ago, is finalis-update-check.timer running?";
+  }
+  return line;
+}
+
+std::optional<std::string> update_notice_node_log_line(const std::optional<UpdateNotice>& n, std::uint64_t now_unix) {
+  if (!n.has_value()) return std::nullopt;
+  const bool stale = n->checked_unix != 0 && now_unix > n->checked_unix + kUpdateNoticeStaleSeconds;
+  if (n->status == "update-available" || n->status == "untrusted" || stale) return update_notice_line(*n, now_unix);
+  return std::nullopt;
+}
+
 }  // namespace finalis

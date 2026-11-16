@@ -1,0 +1,5 @@
+# Finalis release trust policy (docs/operations/UPDATER.md), installed to /etc/finalis/release-trust.txt.
+# A release is reported as available only when at least `threshold` of these keys signed it.
+# Check the key against the one the maintainer published (README, website, Discord) before trusting it.
+threshold 1
+key e59b1b523a2497214caa38c6356e6aa3d41e1b1e8496409db872e18995bcfaf6 founder

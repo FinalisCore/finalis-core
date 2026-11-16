@@ -153,3 +153,87 @@ TEST(test_release_versions_compare_numerically) {
     ASSERT_TRUE(!parse_release_version(bad).has_value());
   }
 }
+
+// Update notice (notify only): every outcome of `finalis-updater check`, decided from what was
+// fetched. Only a release signed by the trust policy may say "update available".
+TEST(test_update_check_notifies_only_for_a_trusted_newer_release) {
+  const auto text = sample_manifest_text();  // 2.3.0, mainnet
+  const auto founder = release_key(0x01);
+  const auto stranger = release_key(0x09);
+  const auto policy = std::optional<ReleaseTrustPolicy>(policy_of(1, {&founder}));
+  const auto sigs = serialize_release_signatures({sign(text, founder)});
+  const std::string url = "https://example.invalid/latest";
+  const std::uint64_t now = 1'800'000'000;
+
+  auto n = evaluate_update_check(policy, "", text, sigs, "", "mainnet", "2.2.16", url, now);
+  ASSERT_EQ(n.status, std::string("update-available"));
+  ASSERT_EQ(n.available, std::string("2.3.0"));
+  ASSERT_EQ(n.current, std::string("2.2.16"));
+  ASSERT_TRUE(update_notice_line(n, now).find("2.3.0 is available") != std::string::npos);
+  ASSERT_TRUE(update_notice_line(n, now).find("Nothing is installed automatically") != std::string::npos);
+
+  ASSERT_EQ(evaluate_update_check(policy, "", text, sigs, "", "mainnet", "2.3.0", url, now).status,
+            std::string("up-to-date"));
+  ASSERT_EQ(evaluate_update_check(policy, "", text, sigs, "", "mainnet", "2.4.0", url, now).status,
+            std::string("up-to-date"));
+  // Signed by a key outside the policy, unsigned, or a bad signature file: never "available".
+  const auto stranger_sigs = serialize_release_signatures({sign(text, stranger)});
+  n = evaluate_update_check(policy, "", text, stranger_sigs, "", "mainnet", "2.2.16", url, now);
+  ASSERT_EQ(n.status, std::string("untrusted"));
+  ASSERT_TRUE(n.available.empty());
+  ASSERT_TRUE(update_notice_line(n, now).find("do not install") != std::string::npos);
+  ASSERT_EQ(evaluate_update_check(policy, "", text, std::string(""), "", "mainnet", "2.2.16", url, now).status,
+            std::string("untrusted"));
+  ASSERT_EQ(evaluate_update_check(policy, "", text, std::string("garbage"), "", "mainnet", "2.2.16", url, now).status,
+            std::string("untrusted"));
+  ASSERT_EQ(evaluate_update_check(policy, "", text, sigs, "", "testnet", "2.2.16", url, now).status,
+            std::string("other-network"));
+  n = evaluate_update_check(policy, "", std::nullopt, std::nullopt, "http 404", "mainnet", "2.2.16", url, now);
+  ASSERT_EQ(n.status, std::string("fetch-failed"));
+  ASSERT_EQ(n.error, std::string("http 404"));
+  n = evaluate_update_check(std::nullopt, "cannot read /etc/finalis/release-trust.txt", text, sigs, "", "mainnet",
+                            "2.2.16", url, now);
+  ASSERT_EQ(n.status, std::string("not-configured"));
+  ASSERT_EQ(evaluate_update_check(policy, "", text, sigs, "", "mainnet", "dev", url, now).status, std::string("error"));
+}
+
+TEST(test_update_notice_file_roundtrip_and_node_log_choice) {
+  UpdateNotice n;
+  n.status = "update-available";
+  n.current = "2.2.16";
+  n.available = "2.3.0";
+  n.network = "testnet";
+  n.url = "https://example.invalid/latest";
+  n.error = "line one\nline two";  // newlines must not break the file format
+  n.checked_unix = 1'800'000'000;
+  const auto parsed = parse_update_notice(serialize_update_notice(n));
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->status, n.status);
+  ASSERT_EQ(parsed->available, n.available);
+  ASSERT_EQ(parsed->current, n.current);
+  ASSERT_EQ(parsed->network, n.network);
+  ASSERT_EQ(parsed->url, n.url);
+  ASSERT_EQ(parsed->error, std::string("line one line two"));
+  ASSERT_EQ(parsed->checked_unix, n.checked_unix);
+  ASSERT_TRUE(!parse_update_notice("").has_value());
+  ASSERT_TRUE(!parse_update_notice("current=2.2.16\n").has_value());
+  ASSERT_TRUE(!parse_update_notice("status=up-to-date\nchecked_unix=12x\n").has_value());
+
+  const std::uint64_t now = n.checked_unix + 3600;
+  // The node logs only what needs the operator.
+  ASSERT_TRUE(update_notice_node_log_line(n, now).has_value());
+  auto quiet = n;
+  quiet.status = "up-to-date";
+  ASSERT_TRUE(!update_notice_node_log_line(quiet, now).has_value());
+  quiet.status = "not-configured";
+  ASSERT_TRUE(!update_notice_node_log_line(quiet, now).has_value());
+  ASSERT_TRUE(!update_notice_node_log_line(std::nullopt, now).has_value());
+  auto bad = n;
+  bad.status = "untrusted";
+  ASSERT_TRUE(update_notice_node_log_line(bad, now).has_value());
+  // A check result older than two days means the timer stopped: say so even when it was up to date.
+  quiet.status = "up-to-date";
+  const auto stale = update_notice_node_log_line(quiet, n.checked_unix + kUpdateNoticeStaleSeconds + 86400);
+  ASSERT_TRUE(stale.has_value());
+  ASSERT_TRUE(stale->find("finalis-update-check.timer") != std::string::npos);
+}

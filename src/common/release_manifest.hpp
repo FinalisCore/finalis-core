@@ -84,4 +84,46 @@ std::optional<std::array<std::uint64_t, 3>> parse_release_version(const std::str
 // <0, 0, >0 like strcmp; nullopt if either is not a version.
 std::optional<int> compare_release_versions(const std::string& a, const std::string& b);
 
+// Update notice (docs/operations/UPDATER.md): the result of `finalis-updater check`, kept in a small
+// key=value file so `finalis-cli update-status` / `validator_doctor` can show it. Notify only: nothing
+// is ever installed. Status values:
+//   update-available | up-to-date   trusted manifest for this network
+//   untrusted       a manifest is published but not signed by the trust policy: do NOT install it
+//   other-network   trusted manifest for another network
+//   fetch-failed    manifest.txt / manifest.sig not reachable
+//   not-configured  no usable trust policy (/etc/finalis/release-trust.txt)
+//   error           local version is not MAJOR.MINOR.PATCH
+inline constexpr const char* kDefaultReleaseTrustPath = "/etc/finalis/release-trust.txt";
+inline constexpr const char* kDefaultUpdateNoticePath = "/var/lib/finalis-update/status.txt";
+inline constexpr const char* kDefaultReleaseCheckUrl =
+    "https://gitlab.com/api/v4/projects/88858648/packages/generic/finalis-core/latest";
+// A notice older than this is reported as stale (the check timer runs every 6 h).
+inline constexpr std::uint64_t kUpdateNoticeStaleSeconds = 2 * 24 * 3600;
+
+struct UpdateNotice {
+  std::string status;
+  std::string current;
+  std::string available;  // version in the trusted manifest, if any
+  std::string network;
+  std::string url;
+  std::string error;
+  std::uint64_t checked_unix{0};
+};
+
+// Decides the notice from what was fetched. policy is nullopt when the trust policy is missing or
+// invalid (policy_err says why); manifest_text/sigs_text are nullopt when the fetch failed (fetch_err).
+UpdateNotice evaluate_update_check(const std::optional<ReleaseTrustPolicy>& policy, const std::string& policy_err,
+                                   const std::optional<std::string>& manifest_text,
+                                   const std::optional<std::string>& sigs_text, const std::string& fetch_err,
+                                   const std::string& network, const std::string& current, const std::string& url,
+                                   std::uint64_t now_unix);
+std::string serialize_update_notice(const UpdateNotice& n);
+// Lenient about unknown keys; nullopt without a status line.
+std::optional<UpdateNotice> parse_update_notice(const std::string& text);
+// One line for logs and the CLI, e.g. "finalis-update: 2.2.17 is available (signed release) ...".
+std::string update_notice_line(const UpdateNotice& n, std::uint64_t now_unix);
+// What the node logs from the notice file: only what the operator must act on (an update, an
+// untrusted manifest, a stale check). nullopt for up to date, not configured, or no file.
+std::optional<std::string> update_notice_node_log_line(const std::optional<UpdateNotice>& n, std::uint64_t now_unix);
+
 }  // namespace finalis

@@ -50,7 +50,8 @@ RUN set -eu; d=/dist; mkdir -p "$d/bin" "$d/lib" "$d/testnet" "$d/packaging"; \
     for b in "$d"/bin/*; do patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$b"; done; \
     for l in "$d"/lib/*; do patchelf --force-rpath --set-rpath '$ORIGIN' "$l"; done; \
     cp testnet/SEEDS.json testnet/genesis.json "$d/testnet/"; \
-    cp packaging/linux/finalis-node.service "$d/packaging/"; \
+    cp packaging/linux/finalis-node.service packaging/linux/finalis-update-check.service \
+       packaging/linux/finalis-update-check.timer packaging/linux/release-trust.txt "$d/packaging/"; \
     cp LICENSE README.md "$d/"
 
 FROM scratch AS dist
