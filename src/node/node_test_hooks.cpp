@@ -583,6 +583,20 @@ bool Node::self_endpoint_suppressed_for_test(const std::string& host, std::uint1
   return is_self_endpoint_suppressed_locked(host + ":" + std::to_string(port));
 }
 
+std::optional<p2p::NetAddress> Node::advertised_endpoint_for_test() const { return current_advertised_endpoint(); }
+
+void Node::set_loopback_inbound_counts_for_test(bool on) {
+  std::lock_guard<std::mutex> lk(mu_);
+  loopback_inbound_counts_for_test_ = on;
+}
+
+std::string Node::inbound_reachability_for_test() {
+  std::lock_guard<std::mutex> lk(mu_);
+  storage::NodeRuntimeStatusSnapshot snapshot;
+  update_inbound_reachability_locked(&snapshot);
+  return snapshot.inbound_reachability;
+}
+
 std::optional<FrontierProposal> Node::build_frontier_proposal_for_test(std::uint64_t height, std::uint32_t round) {
   std::lock_guard<std::mutex> lk(mu_);
   last_test_hook_error_.clear();

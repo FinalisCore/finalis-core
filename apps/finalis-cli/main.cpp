@@ -1029,6 +1029,9 @@ int run_sync_doctor_command(const std::string& db_path, std::size_t tail_lines, 
       j << ",\"stun_endpoint_change_hits\":" << runtime->stun_endpoint_change_hits;
       j << ",\"stun_endpoint_change_required_hits\":" << runtime->stun_endpoint_change_required_hits;
       j << ",\"stun_endpoint_candidate\":\"" << finalis::minijson::escape(runtime->stun_endpoint_candidate) << "\"";
+      j << ",\"inbound_reachability\":\"" << finalis::minijson::escape(runtime->inbound_reachability) << "\"";
+      j << ",\"public_inbound_connected\":" << runtime->public_inbound_connected;
+      j << ",\"last_public_inbound_unix_ms\":" << runtime->last_public_inbound_unix_ms;
       j << ",\"observed_network_height_known\":" << (runtime->observed_network_height_known ? "true" : "false");
       j << ",\"observed_network_finalized_height\":" << runtime->observed_network_finalized_height;
       j << ",\"finalized_lag\":" << runtime->finalized_lag;
@@ -1085,6 +1088,9 @@ int run_sync_doctor_command(const std::string& db_path, std::size_t tail_lines, 
     std::cout << "stun_endpoint_change_hits=" << runtime->stun_endpoint_change_hits << "\n";
     std::cout << "stun_endpoint_change_required_hits=" << runtime->stun_endpoint_change_required_hits << "\n";
     std::cout << "stun_endpoint_candidate=" << runtime->stun_endpoint_candidate << "\n";
+    std::cout << "inbound_reachability=" << runtime->inbound_reachability << "\n";
+    std::cout << "public_inbound_connected=" << runtime->public_inbound_connected << "\n";
+    std::cout << "last_public_inbound_unix_ms=" << runtime->last_public_inbound_unix_ms << "\n";
     std::cout << "observed_network_height_known=" << (runtime->observed_network_height_known ? "yes" : "no") << "\n";
     std::cout << "observed_network_finalized_height=" << runtime->observed_network_finalized_height << "\n";
     std::cout << "finalized_lag=" << runtime->finalized_lag << "\n";
@@ -1288,6 +1294,7 @@ int run_validator_doctor_command(const std::string& db_path, const std::string& 
     if (runtime->stun_endpoint_change_pending) {
       append_unique_code(&warning_codes, "stun_endpoint_change_pending");
     }
+    if (runtime->inbound_reachability == "not_seen") append_unique_code(&warning_codes, "inbound_not_seen");
     if (runtime->availability_local_operator_known) {
       if (runtime->availability_local_invalid_audits > 0) append_unique_code(&warning_codes, "operator_invalid_audits_nonzero");
       if (runtime->availability_local_missed_audits > runtime->availability_local_successful_audits) {
@@ -1398,6 +1405,9 @@ int run_validator_doctor_command(const std::string& db_path, const std::string& 
       j << ",\"stun_endpoint_change_hits\":" << runtime->stun_endpoint_change_hits;
       j << ",\"stun_endpoint_change_required_hits\":" << runtime->stun_endpoint_change_required_hits;
       j << ",\"stun_endpoint_candidate\":\"" << finalis::minijson::escape(runtime->stun_endpoint_candidate) << "\"";
+      j << ",\"inbound_reachability\":\"" << finalis::minijson::escape(runtime->inbound_reachability) << "\"";
+      j << ",\"public_inbound_connected\":" << runtime->public_inbound_connected;
+      j << ",\"last_public_inbound_unix_ms\":" << runtime->last_public_inbound_unix_ms;
       j << ",\"finalized_lag\":" << runtime->finalized_lag;
       j << ",\"bootstrap_sync_incomplete\":" << (runtime->bootstrap_sync_incomplete ? "true" : "false");
       j << ",\"registration_ready\":" << (runtime->registration_ready ? "true" : "false");
@@ -1452,6 +1462,9 @@ int run_validator_doctor_command(const std::string& db_path, const std::string& 
     std::cout << "stun_endpoint_change_hits=" << runtime->stun_endpoint_change_hits << "\n";
     std::cout << "stun_endpoint_change_required_hits=" << runtime->stun_endpoint_change_required_hits << "\n";
     std::cout << "stun_endpoint_candidate=" << runtime->stun_endpoint_candidate << "\n";
+    std::cout << "inbound_reachability=" << runtime->inbound_reachability << "\n";
+    std::cout << "public_inbound_connected=" << runtime->public_inbound_connected << "\n";
+    std::cout << "last_public_inbound_unix_ms=" << runtime->last_public_inbound_unix_ms << "\n";
     std::cout << "finalized_lag=" << runtime->finalized_lag << "\n";
     std::cout << "bootstrap_sync_incomplete=" << (runtime->bootstrap_sync_incomplete ? "yes" : "no") << "\n";
     std::cout << "registration_ready=" << (runtime->registration_ready ? "yes" : "no") << "\n";

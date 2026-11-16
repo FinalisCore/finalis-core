@@ -602,6 +602,9 @@ std::optional<onboarding::ValidatorOnboardingRecord> parse_onboarding_record_res
     record.readiness.stun_endpoint_change_required_hits =
         static_cast<std::uint32_t>(object_u64(readiness, "stun_endpoint_change_required_hits").value_or(0));
     record.readiness.stun_endpoint_candidate = object_string(readiness, "stun_endpoint_candidate").value_or("");
+    record.readiness.inbound_reachability = object_string(readiness, "inbound_reachability").value_or("");
+    record.readiness.public_inbound_connected = object_u64(readiness, "public_inbound_connected").value_or(0);
+    record.readiness.last_public_inbound_unix_ms = object_u64(readiness, "last_public_inbound_unix_ms").value_or(0);
     record.readiness.finalized_lag = object_u64(readiness, "finalized_lag").value_or(0);
     record.readiness.peer_height_disagreement = object_bool(readiness, "peer_height_disagreement").value_or(false);
     record.readiness.next_height_committee_available = object_bool(readiness, "next_height_committee_available").value_or(false);

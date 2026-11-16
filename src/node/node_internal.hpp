@@ -100,6 +100,12 @@ bool is_local_only_bind(const std::string& host);
 bool is_unroutable_ip_literal(const std::string& ip);
 bool endpoint_fingerprint_safe(const std::string& endpoint);
 bool advertised_endpoint_likely_public(const p2p::NetAddress& addr);
+// "none" (nothing announced), "reachable" (a public peer is connected in, or completed an inbound
+// handshake since the endpoint was announced), "waiting" (announced less than grace_ms ago) or
+// "not_seen" (announced at least grace_ms ago and no peer has dialed in since).
+std::string inbound_reachability_state(bool endpoint_announced, std::uint64_t announced_since_ms,
+                                       std::uint64_t last_public_inbound_ms, std::size_t public_inbound_connected,
+                                       std::uint64_t now_ms, std::uint64_t grace_ms);
 std::optional<std::pair<std::uint32_t, std::uint64_t>> parse_lane_seq_from_error(const std::string& error);
 bool same_epoch_committee_snapshot(const consensus::EpochCommitteeSnapshot& a,
                                    const consensus::EpochCommitteeSnapshot& b);

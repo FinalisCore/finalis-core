@@ -370,13 +370,25 @@ TEST(test_node_runtime_status_snapshot_roundtrip_preserves_availability_fallback
   ASSERT_TRUE(with->upgrade_required_id == snapshot.upgrade_required_id);
   const auto bytes = db.get(storage::key_node_runtime_status_snapshot());
   ASSERT_TRUE(bytes.has_value());
-  ASSERT_TRUE(db.put(storage::key_node_runtime_status_snapshot(), Bytes(bytes->begin(), bytes->end() - 40)));
+  // Trailing inbound reachability fields (empty string: 1 + 8 + 8 bytes), then the upgrade (40).
+  ASSERT_TRUE(db.put(storage::key_node_runtime_status_snapshot(), Bytes(bytes->begin(), bytes->end() - 17 - 40)));
   const auto old = db.get_node_runtime_status_snapshot();
   ASSERT_TRUE(old.has_value());
   ASSERT_EQ(old->upgrade_required_height, 0u);
   ASSERT_EQ(old->rejected_consensus_rules, snapshot.rejected_consensus_rules);
   ASSERT_TRUE(db.put(storage::key_node_runtime_status_snapshot(), Bytes(bytes->begin(), bytes->end() - 1)));
   ASSERT_TRUE(!db.get_node_runtime_status_snapshot().has_value());
+
+  snapshot.inbound_reachability = "not_seen";
+  snapshot.public_inbound_connected = 3;
+  snapshot.last_public_inbound_unix_ms = 1'763'000'000'000ULL;
+  ASSERT_TRUE(db.put_node_runtime_status_snapshot(snapshot));
+  const auto reach = db.get_node_runtime_status_snapshot();
+  ASSERT_TRUE(reach.has_value());
+  ASSERT_EQ(reach->inbound_reachability, std::string("not_seen"));
+  ASSERT_EQ(reach->public_inbound_connected, 3u);
+  ASSERT_EQ(reach->last_public_inbound_unix_ms, 1'763'000'000'000ULL);
+  ASSERT_EQ(reach->upgrade_required_height, 4097u);
 }
 
 TEST(test_adaptive_epoch_telemetry_db_roundtrip_and_summary) {

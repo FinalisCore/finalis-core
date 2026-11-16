@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# clang-tidy checks for the nightly CI job (scripts/ci/clang_tidy.sh): bug patterns, concurrency, the
+# Clang static analyzer and a few CERT rules. Style checks are left out on purpose.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-branch-clone,
+  -bugprone-implicit-widening-of-multiplication-result,
+  concurrency-*,
+  -concurrency-mt-unsafe,
+  clang-analyzer-*,
+  -clang-analyzer-optin.performance.Padding,
+  cert-err34-c,
+  cert-flp30-c,
+  cert-msc50-cpp,
+  cert-msc51-cpp,
+  cert-oop58-cpp,
+  cert-str34-c,
+  performance-move-const-arg,
+  performance-use-after-move
+HeaderFilterRegex: '(^|/)(src|apps)/'
+WarningsAsErrors: ''

@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: MIT
 #
-# GitLab mirror pipeline (gitlab.com/FinalisCore/finalis-core). GitHub Actions stays the main CI;
-# this one lets a release go out when GitHub is unavailable.
+# CI and releases for gitlab.com/FinalisCore/finalis-core (GitHub is gone since 2026-11-12; the
+# .github/workflows files are kept only as history).
 #
-# - Tag v*: build the portable Linux tarball (amd64) with scripts/build_linux_release.sh, upload it to
-#   the generic package registry and publish a GitLab release that links it. scripts/install.sh falls
-#   back to these downloads (releases/<tag>/downloads, releases/permalink/latest/downloads).
-# - Tag v*: also the Docker image registry.gitlab.com/finaliscore/finalis-core (amd64 + arm64,
-#   see docker-image-* below).
-# - Build and test runs on a GitLab shared runner (saas-linux-medium-amd64; the group has the GitLab
-#   for Open Source minutes): on every push to main, on merge requests, and when started by hand.
-# - Started by hand (Build > Pipelines > New pipeline): also a tarball dry run that builds and
-#   smoke-tests the tarball without publishing it.
-# - Other branch pushes start no pipeline.
+# Every merge request, push to main and hand-started pipeline (shared runners, GitLab for Open Source
+# minutes):
+# - build-and-test: Release build with strict warnings, the full ctest gate, the fuzz smoke runs and the
+#   seed corpus replay, and a report of the known-defect tests (tests/KNOWN_DEFECTS.md).
+# - spdx-headers, partner-api: quick source checks.
+# - tla-check, simulator-conformance: only when the files they cover change.
+# - asan-ubsan (with LeakSanitizer), tsan, clang-tidy, coverage: manual buttons on merge requests,
+#   automatic nightly.
+# Nightly (a pipeline schedule, Build > Pipeline schedules, see docs/operations/GITLAB.md): asan-ubsan
+# and tsan (4 shards each), clang-tidy, the coverage report and the TLC suite.
+# CI runs no node network: no chaos devnet, no history replay, nothing that connects to testnet or
+# mainnet, and nothing that mines (GitLab's acceptable use policy forbids proof-of-work for a
+# blockchain on its runners). The tests' own nodes run in-process on 127.0.0.1.
+# Tag v*: the portable Linux tarball, the GitLab release and the Docker image (amd64 + arm64).
+# Started by hand: also a tarball dry run and a Docker test build (see the inputs).
 #
 # Inputs are set on Build > Pipelines > New pipeline; pushes, tags and merge requests use the
 # defaults. They are inputs, not pipeline variables, because GitLab.com blocks pipeline variables in
@@ -35,6 +40,7 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "web"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
 
 variables:
   IMAGE_REF: "$[[ inputs.image_ref ]]"
@@ -47,24 +53,235 @@ stages:
   - build
   - publish
 
-build-and-test:
-  stage: test
+.ubuntu-build:
   image: ubuntu:24.04
   # GitLab shared runner, 4 vCPU / 16 GB (the full suite needs about 4 cores and 8 GB).
   tags: [saas-linux-medium-amd64]
-  rules:
-    - if: $CI_COMMIT_TAG
-      when: never
-    - when: on_success
-  timeout: 3h
-  script:
+  before_script:
     - apt-get update
     - DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake ninja-build git pkg-config
-      libssl-dev libsodium-dev librocksdb-dev nlohmann-json3-dev python3
+      libssl-dev libsodium-dev librocksdb-dev nlohmann-json3-dev python3 curl unzip
+
+# Jobs of merge requests, pushes to main and hand-started pipelines (not tags, not the nightly).
+.on-change:
+  rules:
+    - if: $CI_COMMIT_TAG || $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - when: on_success
+
+.nightly:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+# Nightly, and a manual button on merge requests and hand-started pipelines (not blocking).
+.nightly-or-manual:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: manual
+      allow_failure: true
+
+build-and-test:
+  extends: [.ubuntu-build, .on-change]
+  stage: test
+  timeout: 3h
+  script:
     - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFINALIS_STRICT_WARNINGS=ON
       -DFINALIS_BUILD_NGINX=OFF -DFINALIS_GENERATE_NGINX_CONFIG=OFF
     - cmake --build build -j"$(nproc)"
     - ctest --test-dir build --output-on-failure --timeout 5400 -LE known-defect
+    - scripts/ci/fuzz_smoke.sh build
+    # Known defects are expected to fail; the report shows whether any is still open or now passes.
+    - |
+      if ctest --test-dir build --output-on-failure --timeout 5400 -L known-defect; then
+        echo "known-defect tests: all pass (drop their known-defect tags)"
+      else
+        echo "known-defect tests: OPEN DEFECTS REPRODUCED (tests/KNOWN_DEFECTS.md)"
+      fi
+    - 'fuzz/replay_known_defects.sh build || echo "known-defect fuzz reproducers: OPEN DEFECTS REPRODUCED"'
+
+# Diff base for the checks of changed files: the merge request base, else the previous push.
+.changed-files:
+  variables:
+    GIT_DEPTH: "0"
+  before_script:
+    - apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git python3
+    - |
+      base="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}"
+      if [ -z "${base}" ] || [ "${base}" = "0000000000000000000000000000000000000000" ] ||
+         ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+        base="$(git rev-parse HEAD~1 2>/dev/null || git rev-list --max-parents=0 HEAD | tail -n 1)"
+      fi
+      echo "diff base ${base}"
+      export DIFF_BASE="${base}"
+
+spdx-headers:
+  extends: [.changed-files, .on-change]
+  stage: test
+  image: ubuntu:24.04
+  tags: [saas-linux-small-amd64]
+  needs: []
+  script:
+    - git diff --name-only --diff-filter=d "${DIFF_BASE}" HEAD > changed_files.txt
+    - '[ -s changed_files.txt ] || { echo "no changed files"; exit 0; }'
+    - xargs -r scripts/check_spdx_headers.sh < changed_files.txt
+
+partner-api:
+  extends: [.changed-files, .on-change]
+  stage: test
+  image: ubuntu:24.04
+  tags: [saas-linux-small-amd64]
+  needs: []
+  script:
+    - python3 scripts/check_partner_api_governance.py --base-ref "${DIFF_BASE}" --head-ref HEAD
+    - python3 scripts/generate_partner_api_reference.py --check
+
+# TLC model checking (formal/README.md, scripts/ci/formal_suite.sh).
+.tla:
+  stage: test
+  image: ubuntu:24.04
+  tags: [saas-linux-medium-amd64]
+  needs: []
+  timeout: 2h
+  variables:
+    TLA_VERSION: v1.7.4
+    TLA_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+    TLA_JAR: "${CI_PROJECT_DIR}/.tla/tla2tools.jar"
+  script:
+    - apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y default-jre-headless curl
+    - mkdir -p .tla
+    - curl -fsSL --retry 5 -o "${TLA_JAR}" "https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
+    - echo "${TLA_SHA256}  ${TLA_JAR}" | sha256sum -c -
+    - scripts/ci/formal_suite.sh
+  artifacts:
+    when: always
+    paths:
+      - formal/tlc_runs/
+    expire_in: 14 days
+
+tla-check:
+  extends: .tla
+  rules:
+    - if: $CI_COMMIT_TAG || $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - changes:
+        - formal/**/*
+        - scripts/run_tlc.sh
+        - scripts/ci/formal_suite.sh
+        - .gitlab-ci.yml
+
+tla-nightly:
+  extends: [.tla, .nightly]
+
+simulator-conformance:
+  extends: .ubuntu-build
+  stage: test
+  needs: []
+  rules:
+    - if: $CI_COMMIT_TAG || $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - changes:
+        - src/consensus/finalized_committee.*
+        - src/consensus/canonical_derivation.*
+        - src/consensus/availability_retention.*
+        - tools/checkpoint_fixture_export.cpp
+        - scripts/generate_checkpoint_fixtures.sh
+        - scripts/check_checkpoint_fixtures.sh
+        - scripts/protocol_attack_sim.py
+        - scripts/tests/*.py
+        - tests/fixtures/**/*
+        - CMakeLists.txt
+  script:
+    - ./scripts/check_checkpoint_fixtures.sh
+    - python3 -m unittest scripts.tests.test_cpp_fixture_conformance
+    - python3 -m unittest scripts.tests.test_protocol_attack_sim
+
+asan-ubsan:
+  extends: [.ubuntu-build, .nightly-or-manual]
+  stage: test
+  needs: []
+  timeout: 3h
+  parallel:
+    matrix:
+      - FINALIS_TEST_SHARD_INDEX: ["0", "1", "2", "3"]
+  variables:
+    FINALIS_TEST_SHARD_COUNT: "4"
+    FINALIS_CI_TIMEOUT_SCALE: "3"
+    ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1
+    UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+  script:
+    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFINALIS_SANITIZE=ON
+      -DFINALIS_BUILD_NGINX=OFF -DFINALIS_GENERATE_NGINX_CONFIG=OFF
+    - cmake --build build -j"$(nproc)" --target finalis-tests fuzz_p2p_frame fuzz_tx_parse fuzz_consensus_msgs
+      fuzz_consensus_node fuzz_smt fuzz_confidential fuzz_wire_codecs fuzz_sync fuzz_timed_execution
+    - ./build/finalis-tests
+    - '[ "${FINALIS_TEST_SHARD_INDEX}" != "0" ] || scripts/ci/fuzz_smoke.sh build'
+
+tsan:
+  extends: [.ubuntu-build, .nightly-or-manual]
+  stage: test
+  needs: []
+  timeout: 3h
+  parallel:
+    matrix:
+      - FINALIS_TEST_SHARD_INDEX: ["0", "1", "2", "3"]
+  variables:
+    FINALIS_TEST_SHARD_COUNT: "4"
+    FINALIS_CI_TIMEOUT_SCALE: "5"
+    TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1:history_size=4:suppressions=${CI_PROJECT_DIR}/tests/tsan.supp
+  script:
+    # TSan's shadow memory does not fit the default mmap ASLR entropy of newer kernels.
+    - sysctl -w vm.mmap_rnd_bits=28 || echo "could not lower vm.mmap_rnd_bits; TSan may fail to start"
+    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFINALIS_SANITIZE_THREAD=ON
+      -DFINALIS_BUILD_FUZZ=OFF -DFINALIS_BUILD_NGINX=OFF -DFINALIS_GENERATE_NGINX_CONFIG=OFF
+    - cmake --build build -j"$(nproc)" --target finalis-tests
+    - ./build/finalis-tests
+
+# clang-tidy (.clang-tidy: bug patterns, concurrency, the Clang static analyzer, a few CERT rules) over
+# src/ and apps/. Reports only for now: allow_failure until the existing findings are worked off.
+clang-tidy:
+  extends: [.ubuntu-build, .nightly-or-manual]
+  stage: test
+  needs: []
+  timeout: 2h
+  allow_failure: true
+  script:
+    - DEBIAN_FRONTEND=noninteractive apt-get install -y clang-tidy-18
+    - cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DFINALIS_BUILD_NGINX=OFF -DFINALIS_GENERATE_NGINX_CONFIG=OFF
+    # Generated and fetched headers (blst, secp256k1-zkp) must exist before clang-tidy parses sources.
+    - cmake --build build -j"$(nproc)" --target finalis_core
+    - scripts/ci/clang_tidy.sh build clang-tidy.txt
+  artifacts:
+    when: always
+    paths:
+      - clang-tidy.txt
+      - clang-tidy.txt.findings
+      - clang-tidy.txt.summary
+    expire_in: 30 days
+
+# Line and branch coverage of src/ and apps/ by the test suite (scripts/ci/coverage.sh). The HTML
+# report is in the job artifacts (coverage/index.html); merge requests show covered lines in the diff.
+coverage:
+  extends: [.ubuntu-build, .nightly-or-manual]
+  stage: test
+  needs: []
+  timeout: 3h
+  script:
+    - DEBIAN_FRONTEND=noninteractive apt-get install -y gcovr
+    - scripts/ci/coverage.sh build-cov
+  coverage: '/^lines: (\d+(?:\.\d+)?)%/'
+  artifacts:
+    when: always
+    paths:
+      - coverage/
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    expire_in: 30 days
 
 linux-tarball:
   stage: build

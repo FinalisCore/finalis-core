@@ -6535,6 +6535,241 @@ TEST(test_tx_final_within_epoch_when_designated_certifier_online) {
   ASSERT_TRUE(certifier_scenario_tx_final_in_time(false));
 }
 
+// Censorship bound: honest validators accept a leader's proposal that leaves out an already certified
+// transaction (no rule forces inclusion), so the protection is leader rotation. The left-out
+// transaction must still finalize within a few heights once other leaders propose.
+TEST(test_tx_left_out_by_censoring_leader_finalizes_under_later_leaders) {
+  constexpr std::uint64_t kEpochBlocks = 64;
+  constexpr std::uint64_t kFinalWithinBlocks = 6;
+  const auto keys = node::Node::deterministic_test_keypairs();
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_censoring_leader"), 4, 4, MAX_COMMITTEE,
+                              [](node::NodeConfig& cfg) { cfg.network.committee_epoch_blocks = kEpochBlocks; });
+  auto& nodes = cluster.nodes;
+
+  std::optional<FundedTestWallet> funded;
+  ASSERT_TRUE(wait_for([&]() {
+    for (const auto& n : nodes)
+      if (n->status().height < 3) return false;
+    funded = find_funded_test_wallet(*nodes[0], keys, 1'000'000, 1);
+    return funded.has_value();
+  }, ci_timeout_seconds(120)));
+
+  for (auto& n : nodes) n->pause_proposals_for_test(true);
+  ASSERT_TRUE(wait_for_stable_same_tip(nodes, ci_timeout_seconds(30)));
+  const std::uint64_t h = nodes[0]->status().height + 1;
+  funded = find_funded_test_wallet(*nodes[0], keys, 1'000'000, 1);
+  ASSERT_TRUE(funded.has_value());
+
+  const auto leader_pub = nodes[0]->proposer_for_height_round_for_test(h, 0);
+  ASSERT_TRUE(leader_pub.has_value());
+  int leader = -1;
+  for (int i = 0; i < 4; ++i)
+    if (nodes[i]->local_validator_pubkey_for_test() == *leader_pub) leader = i;
+  ASSERT_TRUE(leader >= 0);
+
+  // The censoring proposal: built before the transaction exists, so it carries no records.
+  const auto censored = nodes[leader]->build_frontier_proposal_for_test(h, 0);
+  ASSERT_TRUE(censored.has_value());
+  ASSERT_TRUE(censored->ordered_records.empty());
+
+  const auto& sender = keys[funded->key_index];
+  const auto sender_pkh = crypto::h160(Bytes(sender.public_key.begin(), sender.public_key.end()));
+  std::array<std::uint8_t, 20> recipient_pkh{};
+  recipient_pkh.fill(0xC3);
+  const auto& prev = funded->utxos.front();
+  std::vector<TxOut> outputs{TxOut{1'000, address::p2pkh_script_pubkey(recipient_pkh)},
+                             TxOut{prev.second.value - 1'000 - 10'000, address::p2pkh_script_pubkey(sender_pkh)}};
+  std::string err;
+  const auto tx = build_signed_p2pkh_tx_single_input(node_chain_domain(nodes[0]), prev.first, prev.second,
+                                                     Bytes(sender.private_key.begin(), sender.private_key.end()), outputs, &err);
+  ASSERT_TRUE(tx.has_value());
+  ASSERT_TRUE(nodes[leader]->inject_tx_for_test(*tx, true));
+
+  // The transaction is certified and the leader holds it: an honest build at (h, 0) would include it.
+  ASSERT_TRUE(wait_for([&]() {
+    const auto honest = nodes[leader]->build_frontier_proposal_for_test(h, 0);
+    return honest.has_value() && !honest->ordered_records.empty();
+  }, ci_timeout_seconds(30)));
+
+  // The leader proposes without it, and every honest validator accepts that proposal.
+  const auto msg = make_test_frontier_propose_msg(nodes[0]->consensus_domain_for_test(), *censored);
+  for (auto& n : nodes) ASSERT_EQ(n->inject_network_propose_result_for_test(msg), std::string("accepted"));
+  ASSERT_TRUE(wait_for([&]() {
+    for (const auto& n : nodes)
+      if (n->status().height < h) return false;
+    return true;
+  }, ci_timeout_seconds(60)));
+  ASSERT_EQ(nodes[0]->status().transition_hash, censored->transition.transition_id());
+  ASSERT_TRUE(nodes[0]->find_utxos_by_pubkey_hash_for_test(recipient_pkh).empty());
+
+  // Later leaders include it.
+  for (auto& n : nodes) n->pause_proposals_for_test(false);
+  const std::uint64_t deadline = h + kFinalWithinBlocks;
+  bool final_in_time = false;
+  ASSERT_TRUE(wait_for([&]() {
+    if (!nodes[0]->find_utxos_by_pubkey_hash_for_test(recipient_pkh).empty()) {
+      final_in_time = nodes[0]->status().height <= deadline + 1;  // seen within a poll of the deadline
+      return true;
+    }
+    return nodes[0]->status().height > deadline;
+  }, ci_timeout_seconds(180)));
+  ASSERT_TRUE(final_in_time);
+}
+
+// N1: behind a NAT that rewrites source ports (symmetric NAT, carrier-grade NAT), STUN
+// reports the UDP port the NAT picked for the STUN query, not the TCP port peers must dial. The node
+// must take only the public IP from STUN and announce it with its own P2P port (the port an operator
+// forwards). A fake STUN server on loopback answers 203.0.113.7 with a different port.
+TEST(test_stun_endpoint_announces_p2p_port_not_the_stun_mapped_udp_port) {
+  const std::string base = unique_test_base("/tmp/finalis_it_stun_mapped_port");
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+
+  ASSERT_TRUE(finalis::net::ensure_sockets());
+  auto stun_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  ASSERT_TRUE(finalis::net::valid_socket(stun_fd));
+  sockaddr_in stun_addr{};
+  stun_addr.sin_family = AF_INET;
+  stun_addr.sin_port = htons(0);
+  stun_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_TRUE(::bind(stun_fd, reinterpret_cast<sockaddr*>(&stun_addr), sizeof(stun_addr)) == 0);
+  socklen_t stun_len = sizeof(stun_addr);
+  ASSERT_TRUE(::getsockname(stun_fd, reinterpret_cast<sockaddr*>(&stun_addr), &stun_len) == 0);
+  const std::uint16_t stun_port = ntohs(stun_addr.sin_port);
+
+  const std::uint16_t p2p_port = reserve_test_port();
+  ASSERT_TRUE(p2p_port != 0);
+  const std::uint16_t nat_port = static_cast<std::uint16_t>(p2p_port == 40'000 ? 40'001 : 40'000);
+  constexpr std::uint32_t kPublicIp = (203u << 24) | (0u << 16) | (113u << 8) | 7u;  // 203.0.113.7
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> answered{0};
+  std::thread stun_server([&]() {
+    while (!stop.load()) {
+      if (!finalis::net::wait_readable(stun_fd, 100)) continue;
+      std::array<std::uint8_t, 512> req{};
+      sockaddr_in from{};
+      socklen_t from_len = sizeof(from);
+      const int n = ::recvfrom(stun_fd, reinterpret_cast<char*>(req.data()), static_cast<int>(req.size()), 0,
+                               reinterpret_cast<sockaddr*>(&from), &from_len);
+      if (n < 20 || req[0] != 0x00 || req[1] != 0x01) continue;
+      std::array<std::uint8_t, 32> resp{};
+      resp[0] = 0x01;  // Binding Success Response
+      resp[1] = 0x01;
+      resp[3] = 12;  // one 12-byte attribute
+      for (int i = 4; i < 20; ++i) resp[i] = req[i];  // magic cookie + transaction id
+      resp[20] = 0x00;  // XOR-MAPPED-ADDRESS
+      resp[21] = 0x20;
+      resp[23] = 8;
+      resp[25] = 0x01;  // IPv4
+      const std::uint16_t xport = static_cast<std::uint16_t>(nat_port ^ 0x2112);
+      resp[26] = static_cast<std::uint8_t>(xport >> 8);
+      resp[27] = static_cast<std::uint8_t>(xport);
+      const std::uint32_t xip = kPublicIp ^ 0x2112A442u;
+      for (int i = 0; i < 4; ++i) resp[28 + i] = static_cast<std::uint8_t>(xip >> (24 - 8 * i));
+      (void)::sendto(stun_fd, reinterpret_cast<const char*>(resp.data()), static_cast<int>(resp.size()), 0,
+                     reinterpret_cast<const sockaddr*>(&from), from_len);
+      ++answered;
+    }
+  });
+
+  auto cfg = single_node_cfg(base, 1);
+  cfg.disable_p2p = false;
+  cfg.listen = true;
+  cfg.public_mode = true;
+  cfg.bind_ip = "127.0.0.1";  // loopback bind: the config gives no endpoint, so STUN is the source
+  cfg.p2p_port = p2p_port;
+  cfg.dns_seeds = false;
+  cfg.network.default_seeds.clear();
+  cfg.nat_pmp_enabled = false;
+  cfg.upnp_igd_enabled = false;
+  cfg.stun_servers = {"127.0.0.1:" + std::to_string(stun_port)};
+  ASSERT_TRUE(write_mainnet_genesis_file(cfg.genesis_path, 1));
+  keystore::ValidatorKey key;
+  std::string kerr;
+  ASSERT_TRUE(keystore::create_validator_keystore(cfg.validator_key_file, cfg.validator_passphrase, "mainnet", "sc",
+                                                  deterministic_seed_for_node_id(0), &key, &kerr));
+
+  std::optional<p2p::NetAddress> advertised;
+  {
+    node::Node node(cfg);
+    ASSERT_TRUE(node.init());
+    node.start();
+    (void)wait_for([&]() {
+      advertised = node.advertised_endpoint_for_test();
+      return advertised.has_value();
+    }, ci_timeout_seconds(20));
+    node.stop();
+  }
+  stop.store(true);
+  stun_server.join();
+  finalis::net::close_socket(stun_fd);
+
+  ASSERT_TRUE(answered.load() > 0);
+  ASSERT_TRUE(advertised.has_value());
+  ASSERT_EQ(advertised->ip, std::string("203.0.113.7"));
+  ASSERT_EQ(advertised->port, p2p_port);
+}
+
+// A listener that no peer dials in to reports not_seen after the grace period; once a peer completes
+// an inbound handshake it reports reachable. Loopback stands in for a public address here.
+TEST(test_inbound_reachability_reports_not_seen_until_a_peer_dials_in) {
+  const std::string base = unique_test_base("/tmp/finalis_it_inbound_reachability");
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+
+  const std::uint16_t port_a = reserve_test_port();
+  const std::uint16_t port_b = reserve_test_port();
+  ASSERT_TRUE(port_a != 0 && port_b != 0 && port_a != port_b);
+  auto make_cfg = [&](int id, std::uint16_t port) {
+    auto cfg = single_node_cfg(base + "/n" + std::to_string(id), 1);
+    cfg.node_id = id;
+    cfg.genesis_path = base + "/genesis.json";
+    cfg.disable_p2p = false;
+    cfg.listen = true;
+    cfg.bind_ip = "127.0.0.1";
+    cfg.p2p_port = port;
+    cfg.dns_seeds = false;
+    cfg.network.default_seeds.clear();
+    cfg.nat_pmp_enabled = false;
+    cfg.upnp_igd_enabled = false;
+    cfg.stun_servers.clear();
+    return cfg;
+  };
+  auto cfg_a = make_cfg(1, port_a);
+  cfg_a.public_mode = true;
+  cfg_a.external_endpoint = "203.0.113.7:" + std::to_string(port_a);
+  cfg_a.inbound_reachability_grace_ms = 1500;
+  auto cfg_b = make_cfg(2, port_b);
+  ASSERT_TRUE(write_mainnet_genesis_file(cfg_a.genesis_path, 1));
+  keystore::ValidatorKey key;
+  std::string kerr;
+  ASSERT_TRUE(keystore::create_validator_keystore(cfg_a.validator_key_file, cfg_a.validator_passphrase, "mainnet",
+                                                  "sc", deterministic_seed_for_node_id(0), &key, &kerr));
+
+  node::Node a(cfg_a);
+  ASSERT_TRUE(a.init());
+  a.set_loopback_inbound_counts_for_test(true);
+  a.start();
+  ASSERT_EQ(a.inbound_reachability_for_test(), std::string("waiting"));
+  ASSERT_TRUE(wait_for([&]() { return a.inbound_reachability_for_test() == "not_seen"; }, ci_timeout_seconds(10)));
+
+  cfg_b.peers.push_back("127.0.0.1:" + std::to_string(port_a));
+  ASSERT_TRUE(keystore::create_validator_keystore(cfg_b.validator_key_file, cfg_b.validator_passphrase, "mainnet",
+                                                  "sc", deterministic_seed_for_node_id(1), &key, &kerr));
+  {
+    node::Node b(cfg_b);
+    ASSERT_TRUE(b.init());
+    b.start();
+    ASSERT_TRUE(
+        wait_for([&]() { return a.inbound_reachability_for_test() == "reachable"; }, ci_timeout_seconds(20)));
+    b.stop();
+  }
+  // The inbound handshake proves the endpoint after the peer has gone.
+  ASSERT_EQ(a.inbound_reachability_for_test(), std::string("reachable"));
+  a.stop();
+}
+
 TEST(test_tx_status_reports_certified_ingress_before_finalization) {
   const std::string base = unique_test_base("/tmp/finalis_it_tx_status_certified_ingress");
 

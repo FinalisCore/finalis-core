@@ -1413,6 +1413,15 @@ void Node::on_verack(int peer_id, const Bytes& /*payload*/) {
     }
   }
   auto pi = p2p_.get_peer_info(peer_id);
+  if (pi.inbound && pi.established()) {
+    std::lock_guard<std::mutex> lk(mu_);
+    // A peer finished a handshake on a connection it opened to us: the announced endpoint (or at
+    // least this listener) is reachable from where it sits.
+    if (inbound_ip_counts_for_reachability(pi.ip.empty() ? endpoint_to_ip(pi.endpoint) : pi.ip)) {
+      last_public_inbound_ms_ = now_ms();
+      last_public_inbound_unix_ms_ = now_unix() * 1000;
+    }
+  }
   auto na = addrman_address_for_peer(pi);
   if (na.has_value()) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -2489,6 +2498,54 @@ std::optional<p2p::NetAddress> Node::current_advertised_endpoint() const {
   return advertised_endpoint_locked();
 }
 
+bool Node::inbound_ip_counts_for_reachability(const std::string& ip) const {
+  if (ip.empty()) return false;
+  if (loopback_inbound_counts_for_test_ && (ip == "127.0.0.1" || ip == "::1")) return true;
+  return !is_unroutable_ip_literal(ip);
+}
+
+void Node::update_inbound_reachability_locked(storage::NodeRuntimeStatusSnapshot* snapshot) {
+  const std::uint64_t now = now_ms();
+  const auto advertised = advertised_endpoint_locked();
+  const std::string key = advertised.has_value() ? advertised->key() : std::string();
+  // A new endpoint (dynamic IP, other port) must be proven again: older inbound proves the old one.
+  if (key != inbound_reach_endpoint_) {
+    inbound_reach_endpoint_ = key;
+    inbound_reach_since_ms_ = now;
+  }
+  std::size_t public_inbound = 0;
+  if (!cfg_.disable_p2p) {
+    for (int id : p2p_.peer_ids()) {
+      const auto info = p2p_.get_peer_info(id);
+      if (!info.inbound || !info.established()) continue;
+      if (inbound_ip_counts_for_reachability(info.ip.empty() ? endpoint_to_ip(info.endpoint) : info.ip)) {
+        ++public_inbound;
+      }
+    }
+  }
+  const std::string state =
+      inbound_reachability_state(!key.empty(), inbound_reach_since_ms_, last_public_inbound_ms_, public_inbound, now,
+                                 cfg_.inbound_reachability_grace_ms);
+  if (state != inbound_reachability_logged_) {
+    if (state == "not_seen") {
+      log_line("inbound-reachability state=not_seen endpoint=" + key + " minutes=" +
+               std::to_string(cfg_.inbound_reachability_grace_ms / 60000) +
+               " hint=no peer has connected in to this address. The node still works over its outbound "
+               "connections. To accept peers, forward TCP port " + std::to_string(cfg_.p2p_port) +
+               " on the router to this machine, or enable UPnP/NAT-PMP; behind carrier-grade NAT this is not possible");
+    } else {
+      log_line("inbound-reachability state=" + state + " endpoint=" + key +
+               " public_inbound=" + std::to_string(public_inbound));
+    }
+    inbound_reachability_logged_ = state;
+  }
+  if (snapshot != nullptr) {
+    snapshot->inbound_reachability = state;
+    snapshot->public_inbound_connected = public_inbound;
+    snapshot->last_public_inbound_unix_ms = last_public_inbound_unix_ms_;
+  }
+}
+
 void Node::maybe_refresh_nat_pmp_external_endpoint(std::uint64_t now_ms) {
   if (cfg_.disable_p2p || !cfg_.listen || !cfg_.public_mode) return;
   if (!cfg_.nat_pmp_enabled) return;
@@ -2632,6 +2689,10 @@ void Node::maybe_refresh_stun_external_endpoint(std::uint64_t now_ms) {
     used_server = server;
     std::string err;
     auto mapped = stun_query_external_endpoint(server, cfg_.p2p_port, cfg_.stun_timeout_ms, &err);
+    // STUN gives the public IP only. Its port is the UDP mapping the NAT made for this query (random
+    // behind symmetric or carrier-grade NAT), not the TCP port peers dial; that is the P2P port, the
+    // one an operator forwards (N1, tests/KNOWN_DEFECTS.md).
+    if (mapped.has_value()) mapped->port = cfg_.p2p_port;
     if (mapped.has_value()) {
       std::lock_guard<std::mutex> lk(mu_);
       auto& st = stun_server_backoff_[server];

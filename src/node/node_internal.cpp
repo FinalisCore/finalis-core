@@ -251,6 +251,16 @@ bool advertised_endpoint_likely_public(const p2p::NetAddress& addr) {
   return true;
 }
 
+std::string inbound_reachability_state(bool endpoint_announced, std::uint64_t announced_since_ms,
+                                       std::uint64_t last_public_inbound_ms, std::size_t public_inbound_connected,
+                                       std::uint64_t now_ms, std::uint64_t grace_ms) {
+  if (!endpoint_announced) return "none";
+  if (public_inbound_connected > 0) return "reachable";
+  if (last_public_inbound_ms != 0 && last_public_inbound_ms >= announced_since_ms) return "reachable";
+  if (now_ms < announced_since_ms || now_ms - announced_since_ms < grace_ms) return "waiting";
+  return "not_seen";
+}
+
 std::optional<std::pair<std::uint32_t, std::uint64_t>> parse_lane_seq_from_error(const std::string& error) {
   const std::string lane_marker = "lane=";
   const std::string seq_marker = "seq=";

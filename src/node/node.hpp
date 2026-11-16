@@ -75,6 +75,9 @@ struct NodeConfig {
   std::uint32_t stun_max_backoff_ms{900'000};
   std::uint32_t stun_hysteresis_samples{3};
   std::uint32_t stun_hysteresis_min_ms{30'000};
+  // How long the announced endpoint may go without any peer dialing in before status says
+  // inbound_reachability=not_seen.
+  std::uint64_t inbound_reachability_grace_ms{30ULL * 60 * 1000};
   bool nat_pmp_enabled{true};
   std::uint32_t nat_pmp_timeout_ms{750};
   std::uint32_t nat_pmp_refresh_margin_ms{30'000};
@@ -404,6 +407,10 @@ class Node {
   std::uint16_t p2p_port_for_test() const;
   bool endpoint_is_obvious_self_for_test(const std::string& host, std::uint16_t port) const;
   bool self_endpoint_suppressed_for_test(const std::string& host, std::uint16_t port) const;
+  std::optional<p2p::NetAddress> advertised_endpoint_for_test() const;
+  // Loopback peers count as public for the inbound reachability check (tests run on 127.0.0.1).
+  void set_loopback_inbound_counts_for_test(bool on);
+  std::string inbound_reachability_for_test();
   std::optional<FrontierProposal> build_frontier_proposal_for_test(std::uint64_t height, std::uint32_t round);
   std::string last_test_hook_error_for_test() const;
   // Replaces the process exit, and holds the node lock as a freeze would.
@@ -890,6 +897,9 @@ class Node {
   std::optional<p2p::NetAddress> addrman_address_for_peer(const p2p::PeerInfo& info) const;
   std::optional<p2p::NetAddress> advertised_endpoint_locked() const;
   std::optional<p2p::NetAddress> current_advertised_endpoint() const;
+  bool inbound_ip_counts_for_reachability(const std::string& ip) const;
+  // Updates the tracker and logs state changes; fills the snapshot's inbound_* fields.
+  void update_inbound_reachability_locked(storage::NodeRuntimeStatusSnapshot* snapshot);
   void maybe_refresh_nat_pmp_external_endpoint(std::uint64_t now_ms);
   void maybe_refresh_upnp_igd_external_endpoint(std::uint64_t now_ms);
   void maybe_refresh_stun_external_endpoint(std::uint64_t now_ms);
@@ -1253,6 +1263,14 @@ class Node {
   std::uint64_t stun_last_attempt_unix_ms_{0};
   std::uint64_t stun_last_success_unix_ms_{0};
   std::uint64_t stun_backoff_until_unix_ms_{0};
+  // Inbound reachability of the announced endpoint, judged only from peers that dialed in (no
+  // dial-back request). Steady-clock times, except the _unix_ one reported in status.
+  std::string inbound_reach_endpoint_;
+  std::uint64_t inbound_reach_since_ms_{0};
+  std::uint64_t last_public_inbound_ms_{0};
+  std::uint64_t last_public_inbound_unix_ms_{0};
+  std::string inbound_reachability_logged_;
+  bool loopback_inbound_counts_for_test_{false};
   std::optional<p2p::NetAddress> nat_pmp_external_endpoint_;
   bool nat_pmp_last_success_{false};
   std::string nat_pmp_last_error_code_;
