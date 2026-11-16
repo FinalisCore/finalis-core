@@ -1135,7 +1135,7 @@ std::optional<NodeRuntimeStatusSnapshot> parse_node_runtime_status_snapshot(cons
         if (*has_min_fee_rate != 0) {
           auto min_fee_rate = r.u64le();
           if (!min_fee_rate) return false;
-          snapshot.min_fee_rate_to_enter_when_full_milliunits_per_byte = *min_fee_rate;
+          snapshot.min_fee_rate_to_enter_when_full_milliunits_per_byte = min_fee_rate;
         }
         auto rejected_full = r.u64le();
         auto evicted = r.u64le();
@@ -2347,7 +2347,7 @@ std::optional<std::uint64_t> DB::get_protocol_reserve_balance() const {
   if (!codec::parse_exact(*b, [&](codec::ByteReader& r) {
         auto value = r.u64le();
         if (!value || !r.eof()) return false;
-        out = *value;
+        out = value;
         return true;
       })) {
     return std::nullopt;
@@ -2362,7 +2362,7 @@ std::optional<std::uint64_t> DB::get_base_fee_per_kib() const {
   if (!codec::parse_exact(*b, [&](codec::ByteReader& r) {
         auto value = r.u64le();
         if (!value || !r.eof()) return false;
-        out = *value;
+        out = value;
         return true;
       })) {
     return std::nullopt;
@@ -2377,7 +2377,7 @@ std::optional<std::uint64_t> DB::get_confidential_pool_value() const {
   if (!codec::parse_exact(*b, [&](codec::ByteReader& r) {
         auto value = r.u64le();
         if (!value || !r.eof()) return false;
-        out = *value;
+        out = value;
         return true;
       })) {
     return std::nullopt;
@@ -2409,10 +2409,11 @@ std::vector<std::uint64_t> DB::load_epoch_ticket_epochs() const {
   for (const auto& [k, _] : scan_prefix("ET:")) {
     if (k.size() < 19) continue;
     const std::string epoch_hex = k.substr(3, 16);
-    auto b = hex_decode(epoch_hex);
+    const auto b = hex_decode(epoch_hex);
     if (!b.has_value() || b->size() != 8) continue;
+    const Bytes& epoch_bytes = *b;
     std::uint64_t epoch = 0;
-    for (std::size_t i = 0; i < 8; ++i) epoch = (epoch << 8) | (*b)[i];
+    for (std::size_t i = 0; i < 8; ++i) epoch = (epoch << 8) | epoch_bytes[i];
     if (last.has_value() && *last == epoch) continue;
     out.push_back(epoch);
     last = epoch;
@@ -3049,13 +3050,15 @@ std::vector<DB::ScriptHistoryEntry> DB::get_script_history(const Hash32& scripth
     auto hb = hex_decode(h_hex);
     auto tb = hex_decode(txid_hex);
     if (!hb.has_value() || hb->size() != 8 || !tb.has_value() || tb->size() != 32) continue;
+    const Bytes& height_bytes = *hb;
+    const Bytes& txid_bytes = *tb;
 
     std::uint64_t height = 0;
     for (size_t i = 0; i < 8; ++i) {
-      height = (height << 8) | (*hb)[i];
+      height = (height << 8) | height_bytes[i];
     }
     Hash32 txid{};
-    std::copy(tb->begin(), tb->end(), txid.begin());
+    std::copy(txid_bytes.begin(), txid_bytes.end(), txid.begin());
     out.push_back(ScriptHistoryEntry{txid, height});
   }
   std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {

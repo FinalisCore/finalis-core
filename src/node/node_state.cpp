@@ -373,10 +373,14 @@ bool load_trusted_runtime_checkpoint_from_cache(const consensus::CanonicalDeriva
         if (error) *error = "checkpoint-metadata-transition-missing height=" + std::to_string(h);
         return false;
       }
-      const auto signers =
-          child.has_value() ? static_cast<std::uint32_t>(child->prev_finality_signers.size()) : t->quorum_threshold;
-      state.finalized_block_metadata[h] = consensus::CanonicalFinalizedMetadata{t->round, t->quorum_threshold, signers};
-      child = *t;
+      const auto& transition_h = *t;
+      std::uint32_t signers = transition_h.quorum_threshold;
+      if (child.has_value()) {
+        signers = static_cast<std::uint32_t>(child->prev_finality_signers.size());  // NOLINT(bugprone-unchecked-optional-access): checked above
+      }
+      state.finalized_block_metadata[h] =
+          consensus::CanonicalFinalizedMetadata{transition_h.round, transition_h.quorum_threshold, signers};
+      child = transition_h;
       if (h == 1) break;
     }
   }
@@ -540,10 +544,11 @@ bool Node::refresh_runtime_from_frontier_storage_locked(const char* reason, std:
     return false;
   }
 
+  const auto finalized_frontier = derived_state.finalized_frontier;
+  const auto vector_total = derived_state.finalized_frontier_vector.total_count();
   hydrate_runtime_from_canonical_state_locked(derived_state);
   log_line(std::string("canonical-runtime-refresh source=") + reason + " height=" + std::to_string(finalized_height_) +
-           " finalized_frontier=" + std::to_string(canonical_state_->finalized_frontier) + " vector_total=" +
-           std::to_string(canonical_state_->finalized_frontier_vector.total_count()));
+           " finalized_frontier=" + std::to_string(finalized_frontier) + " vector_total=" + std::to_string(vector_total));
   return true;
 }
 

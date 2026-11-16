@@ -346,7 +346,7 @@ std::optional<std::string> http_post_json(const std::string& url, const std::str
   std::optional<std::string> resp;
   if (tls_host.has_value()) {
     std::string tls_err;
-    auto tls = TlsSession::open(fd, *tls_host, &tls_err);
+    auto tls = TlsSession::open(fd, *tls_host, &tls_err);  // NOLINT(bugprone-unchecked-optional-access): checked above
     if (!tls) {
       net::close_socket(fd);
       if (err) *err = tls_err;
@@ -723,7 +723,7 @@ std::optional<CommitteeHandoffsView> rpc_get_committee_handoffs(const std::strin
       if (err) *err = "invalid committee handoff";
       return std::nullopt;
     }
-    out.handoffs.push_back({*next, std::move(*bytes)});
+    out.handoffs.push_back({*next, *bytes});
   }
   return out;
 }
@@ -755,8 +755,8 @@ std::optional<UtxoProofsView> rpc_get_utxo_proofs(const std::string& rpc_url, co
   }
   UtxoProofsView out;
   out.height = *height;
-  out.transition = std::move(*transition);
-  out.certificate = std::move(*certificate);
+  out.transition = *transition;
+  out.certificate = *certificate;
   for (const auto& item : list->array_value) {
     const auto txid = hex_decode(object_string(&item, "txid").value_or(""));
     const auto vout = object_u64(&item, "vout");
@@ -769,7 +769,7 @@ std::optional<UtxoProofsView> rpc_get_utxo_proofs(const std::string& rpc_url, co
     UtxoProofView p;
     std::copy(txid->begin(), txid->end(), p.outpoint.txid.begin());
     p.outpoint.index = static_cast<std::uint32_t>(*vout);
-    p.compact_proof = std::move(*proof);
+    p.compact_proof = *proof;
     if (!value->is_null()) {
       auto v = hex_decode(value->as_string().value_or(""));
       if (!v) {
@@ -1327,7 +1327,7 @@ BroadcastResult rpc_broadcast_tx(const std::string& rpc_url, const Bytes& tx_byt
   if (out.hint.empty()) out.hint = broadcast_error_hint(out.error_code);
   if (auto mempool_full = object_bool(result, "mempool_full"); mempool_full) out.mempool_full = *mempool_full;
   if (auto min_rate = object_u64(result, "min_fee_rate_to_enter_when_full"); min_rate) {
-    out.min_fee_rate_to_enter_when_full = *min_rate;
+    out.min_fee_rate_to_enter_when_full = min_rate;
   }
   if (out.error.empty() && !out.error_message.empty()) out.error = out.error_message;
   return out;

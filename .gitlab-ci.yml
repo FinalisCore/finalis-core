@@ -260,6 +260,7 @@ clang-tidy:
       - clang-tidy.txt
       - clang-tidy.txt.findings
       - clang-tidy.txt.summary
+      - clang-tidy.txt.thirdparty
     expire_in: 30 days
 
 # Line and branch coverage of src/ and apps/ by the test suite (scripts/ci/coverage.sh). The HTML

@@ -1252,22 +1252,23 @@ std::vector<p2p::TimeSignatureMsg> Node::maybe_sign_long_time_signatures_locked(
     const auto it = pending.lower_bound({entry.first, Hash32{}});
     return it == pending.end() || it->first.first != entry.first;
   });
-  if (pending.empty() || safety_storage_failed()) return out;
+  // pending is empty without a canonical state; the check spells it out.
+  if (pending.empty() || safety_storage_failed() || !canonical_state_.has_value()) return out;
   // The registered key (still in the registry after exit); the guarded signer checks it is ours.
   const auto info = canonical_state_->validators.get(local_key_.public_key);
   if (!info.has_value() || info->bls_pubkey == crypto::BlsPublicKey{}) return out;
-  const auto own = std::optional<crypto::BlsPublicKey>(info->bls_pubkey);
+  const crypto::BlsPublicKey own = info->bls_pubkey;
   for (const auto& [pair, _] : pending) {
     const auto& [unlock, root] = pair;
     const auto keys = canonical_state_->timed_key_sets.find(root);
     if (keys == canonical_state_->timed_key_sets.end()) continue;
-    const auto member = std::find(keys->second.begin(), keys->second.end(), *own);
+    const auto member = std::find(keys->second.begin(), keys->second.end(), own);
     if (member == keys->second.end()) continue;
     const auto index = static_cast<std::uint32_t>(member - keys->second.begin());
     if (long_time_signatures_[pair].contains(index)) continue;
     auto local = local_long_time_signatures_.find(unlock);
     if (local == local_long_time_signatures_.end()) {
-      const auto sig = bls_time_sign_consensus_locked(time_signature_message(consensus_domain_, unlock), *own);
+      const auto sig = bls_time_sign_consensus_locked(time_signature_message(consensus_domain_, unlock), own);
       if (!sig.has_value()) continue;
       local = local_long_time_signatures_.emplace(unlock, p2p::TimeSignatureMsg{unlock, local_key_.public_key, *sig}).first;
       out.push_back(local->second);
@@ -1280,6 +1281,7 @@ std::vector<p2p::TimeSignatureMsg> Node::maybe_sign_long_time_signatures_locked(
 
 std::vector<LongTimeSignature> Node::long_time_signatures_for_next_height_locked() const {
   std::vector<LongTimeSignature> out;
+  if (!canonical_state_.has_value()) return out;  // pending_long_openings_locked() would be empty
   std::size_t settled = 0;
   for (const auto& [pair, escrow_count] : pending_long_openings_locked()) {  // map order == canonical order
     if (out.size() >= kMaxLongTimeSignaturesPerBlock) break;
@@ -1366,7 +1368,10 @@ Node::TimeSignatureHandlingResult Node::handle_time_signature_result(const p2p::
       return crypto::bls_verify(key, message, crypto::kBlsTimeSignatureDst, msg.signature);
     };
     const bool committee_ok = !committee_key.has_value() || verified(*committee_key);
-    const bool long_ok = long_targets.empty() || (committee_key == long_key ? committee_ok : verified(*long_key));
+    // long_targets is filled only after long_key is set.
+    const bool long_ok =
+        long_targets.empty() ||
+        (long_key.has_value() && (committee_key == long_key ? committee_ok : verified(*long_key)));
     if (!committee_ok || !long_ok) {
       log_line("time-signature-reject height=" + std::to_string(msg.height) +
                " signer=" + short_pub_hex(msg.validator_pubkey) + " reason=invalid-signature");
@@ -2149,8 +2154,10 @@ Node::ProposeHandlingResult Node::handle_propose_result(const p2p::ProposeMsg& m
     }
     candidate_frontier_proposals_[transition_id] = *proposal;
     // The pol's prevotes are verified prevotes: record them like received ones (valid value).
-    for (const auto& sig : pol_prevotes) {
-      (void)prevotes_.add_vote(Vote{msg.height, *pol_round, transition_id, sig.validator_pubkey, sig.signature});
+    if (pol_round.has_value()) {  // pol_prevotes is empty without a pol
+      for (const auto& sig : pol_prevotes) {
+        (void)prevotes_.add_vote(Vote{msg.height, *pol_round, transition_id, sig.validator_pubkey, sig.signature});
+      }
     }
     prune_caches_locked(msg.height, msg.round);
     // Prevotes (the pol's included) and precommits may have arrived before the body.
@@ -3003,8 +3010,10 @@ void Node::retry_deferred_certified_votes() {
       // Cheap gate before re-handling: every lane must reach the proposal's next vector.
       const auto proposal = FrontierProposal::parse(msg.frontier_proposal_bytes);
       bool complete = proposal.has_value();
-      for (std::size_t lane = 0; complete && lane < INGRESS_LANE_COUNT; ++lane) {
-        complete = local_tips[lane] >= proposal->transition.next_vector.lane_max_seq[lane];
+      if (proposal.has_value()) {
+        for (std::size_t lane = 0; complete && lane < INGRESS_LANE_COUNT; ++lane) {
+          complete = local_tips[lane] >= proposal->transition.next_vector.lane_max_seq[lane];  // NOLINT(bugprone-unchecked-optional-access): checked above
+        }
       }
       if (!complete) {
         ++it;

@@ -417,6 +417,7 @@ bool Node::handle_timed_tx(const TxTimed& tx, bool from_network, int from_peer_i
     // The state may have moved while unlocked: check again (the proof is bound to the envelope).
     if (const auto done = cheap_checks_locked(false); done.has_value()) return *done;
     const auto identity = consensus::ingress_record_identity(raw);
+    if (!identity.has_value()) return reject("tx parse failed");  // never: cheap_checks_locked parsed raw
     timed_pool_.emplace(txid, tx);
     std::string ingress_error;
     if (!maybe_certify_record_locked(raw, *identity, &ingress_error) && !ingress_error.empty()) {
@@ -617,6 +618,8 @@ void Node::drop_stale_unfinalized_ingress_locked() {
     // never dropped. Terms never decrease along a lane, so a current-term first record means
     // nothing above it is stale either.
     if (!cert.has_value() || cert->epoch >= epoch) continue;
+    const std::uint64_t stale_epoch = cert->epoch;
+    const std::uint64_t lane_max_seq = state->max_seq;
     LaneState restored;
     restored.epoch = epoch;
     restored.lane = lane;
@@ -631,9 +634,8 @@ void Node::drop_stale_unfinalized_ingress_locked() {
       it = it->first == lane ? quarantined_ingress_records_.erase(it) : std::next(it);
     }
     log_line("ingress-stale-dropped lane=" + std::to_string(lane) + " from_seq=" + std::to_string(cursor + 1) +
-             " to_seq=" + std::to_string(state->max_seq) + " records=" + std::to_string(dropped.size()) +
-             " epoch=" + std::to_string(epoch) +
-             " stale_epoch=" + std::to_string(cert->epoch));
+             " to_seq=" + std::to_string(lane_max_seq) + " records=" + std::to_string(dropped.size()) +
+             " epoch=" + std::to_string(epoch) + " stale_epoch=" + std::to_string(stale_epoch));
   }
 }
 

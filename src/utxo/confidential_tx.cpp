@@ -280,10 +280,10 @@ std::optional<TxTimed> TxTimed::parse(const Bytes& b) {
           tx.unlock_height = *unlock;
           tx.committee_epoch = *epoch;
           tx.committee_root = *root;
-          tx.swe_ciphertext = std::move(*ct);
-          tx.swe_proof = std::move(*proof);
+          tx.swe_ciphertext = *ct;
+          tx.swe_proof = *proof;
           tx.body_nonce = *nonce;
-          tx.body_ciphertext = std::move(*body);
+          tx.body_ciphertext = *body;
           return true;
         })) {
       return std::nullopt;

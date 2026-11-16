@@ -70,7 +70,7 @@ class Mempool {
   void on_finalized_block_timestamp(std::uint64_t ts);
   // Also prunes expired admission PoW txs when ctx.current_height advances.
   void set_validation_context(SpecialValidationContext ctx);
-  void set_hashcash_config(policy::HashcashConfig cfg) { hashcash_cfg_ = std::move(cfg); }
+  void set_hashcash_config(policy::HashcashConfig cfg) { hashcash_cfg_ = cfg; }
   void set_network(NetworkConfig cfg) { network_ = std::move(cfg); }
   void set_full_replacement_margin_bps(std::uint32_t margin_bps) { full_replacement_margin_bps_ = margin_bps; }
   // Committed turnstile P of the mempool's chain view (CanonicalDerivedState::confidential_pool_value).

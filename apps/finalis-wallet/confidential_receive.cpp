@@ -49,13 +49,15 @@ std::vector<DerivedRequest> derive_account_requests(const WalletStore::State& st
       if (view) crypto::secure_wipe(*view);
       continue;
     }
+    auto& view_key = *view;
+    const PubKey33& spend_key = *spend_pubkey;
     const std::uint64_t limit = static_cast<std::uint64_t>(account.next_request_index) + kConfidentialRequestGap;
     for (std::uint64_t index = 0; index < limit && index <= 0xFFFF'FFFFULL; ++index) {
-      auto keys = derive_confidential_request_public_keys(*view, *spend_pubkey, static_cast<std::uint32_t>(index));
+      auto keys = derive_confidential_request_public_keys(view_key, spend_key, static_cast<std::uint32_t>(index));
       if (!keys) continue;
       out.push_back(DerivedRequest{account.account_id, static_cast<std::uint32_t>(index), *keys});
     }
-    crypto::secure_wipe(*view);
+    crypto::secure_wipe(view_key);
   }
   return out;
 }

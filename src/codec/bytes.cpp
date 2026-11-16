@@ -79,7 +79,7 @@ std::optional<std::uint64_t> ByteReader::varint(bool minimal) {
     off_ = before;
     return std::nullopt;
   }
-  return d.value();
+  return d;
 }
 
 std::optional<Bytes> ByteReader::varbytes() {

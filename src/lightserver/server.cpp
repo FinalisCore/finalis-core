@@ -465,7 +465,7 @@ std::vector<TxSummaryRow> build_tx_summary_rows(const storage::DB& db, const Net
     if (is_settlement) {
       row.fee = 0;
     } else if (auto v2_fee = explicit_tx_fee(db.get_tx_index(txid)->tx_bytes); v2_fee.has_value()) {
-      row.fee = *v2_fee;
+      row.fee = v2_fee;
     } else if (fee_known && total_in >= row.total_out) {
       row.fee = total_in - row.total_out;
     }
@@ -2078,8 +2078,10 @@ std::optional<crypto::SmtProof> Server::utxo_proof_at(std::uint64_t height, cons
       utxo_tree_height_ = height;
     }
   }
-  if (!caught_up || utxo_tree_->root() != expected_root) rebuild();
-  if (utxo_tree_->root() != expected_root) return std::nullopt;  // leaves and root row disagree (mid-write)
+  if (!caught_up || utxo_tree_->root() != expected_root) rebuild();  // caught_up: utxo_tree_ is set
+  if (!utxo_tree_.has_value() || utxo_tree_->root() != expected_root) {
+    return std::nullopt;  // leaves and root row disagree (mid-write)
+  }
   return utxo_tree_->proof(key);
 }
 
@@ -3021,8 +3023,9 @@ std::string Server::handle_rpc_body(const std::string& body, RpcSurface surface)
       oss << ",\"tx_version\":3,\"fee\":" << timed->prepaid_fee << ",\"decoded_outputs\":[";
       if (timed->fee_change.has_value()) oss << decoded_tx_output_json(*timed->fee_change, cfg_.network);
       oss << "],\"timed\":{\"unlock_height\":" << timed->unlock_height << ",\"forfeit_bond\":" << timed->forfeit_bond;
-      if (const auto row = timed_settlement_row_for(*view, *txid); row.has_value()) {
-        oss << ",\"settled\":true," << timed_settlement_fields_json(*row, *view->get_timed_settlement_height(*txid));
+      const auto settled_height = view->get_timed_settlement_height(*txid);
+      if (const auto row = timed_settlement_row_for(*view, *txid); row.has_value() && settled_height.has_value()) {
+        oss << ",\"settled\":true," << timed_settlement_fields_json(*row, *settled_height);
       } else {
         oss << ",\"settled\":false";
       }
@@ -3243,7 +3246,7 @@ std::string Server::handle_rpc_body(const std::string& body, RpcSurface surface)
         },
         .confidential_policy = &confidential_policy,
     };
-    auto vrx = validate_any_tx(AnyTx{*tx}, 1, utxos, &ctx);
+    auto vrx = validate_any_tx(AnyTx{*tx}, 1, utxos, &ctx);  // NOLINT(bugprone-unchecked-optional-access): checked above
     if (!vrx.ok) {
       record->state = onboarding::ValidatorOnboardingState::FAILED;
       record->last_error_code = "tx_rejected";
@@ -3278,7 +3281,8 @@ std::string Server::handle_rpc_body(const std::string& body, RpcSurface surface)
     std::ostringstream oss;
     oss << "{\"valid\":" << (validated.valid ? "true" : "false")
         << ",\"server_network_hrp\":\"" << server_hrp << "\"";
-    if (!validated.valid) {
+    // validate() sets decoded and normalized_address exactly when valid.
+    if (!validated.valid || !validated.decoded.has_value() || !validated.normalized_address.has_value()) {
       oss << ",\"normalized_address\":null,\"network_hint\":null,\"server_network_match\":null"
           << ",\"addr_type\":null,\"pubkey_hash_hex\":null,\"script_pubkey_hex\":null,\"scripthash_hex\":null"
           << ",\"error\":\"" << minijson::escape(validated.error) << "\"}";
@@ -3385,7 +3389,9 @@ std::string Server::handle_rpc_body(const std::string& body, RpcSurface surface)
 
     const auto history = view->get_script_history(*sh);
     std::optional<ScriptHistoryCursor> start_after;
-    if (start_after_height.has_value()) start_after = ScriptHistoryCursor{*start_after_height, *start_after_txid};
+    if (start_after_height.has_value() && start_after_txid.has_value()) {
+      start_after = ScriptHistoryCursor{*start_after_height, *start_after_txid};
+    }
     return make_result(id, paged_history_json(history, limit, from_height, start_after));
   }
 
@@ -3432,7 +3438,9 @@ std::string Server::handle_rpc_body(const std::string& body, RpcSurface surface)
                               [](const auto& a, const auto& b) { return a.height == b.height && a.txid == b.txid; }),
                   history.end());
     std::optional<ScriptHistoryCursor> start_after;
-    if (start_after_height.has_value()) start_after = ScriptHistoryCursor{*start_after_height, *start_after_txid};
+    if (start_after_height.has_value() && start_after_txid.has_value()) {
+      start_after = ScriptHistoryCursor{*start_after_height, *start_after_txid};  // NOLINT(bugprone-unchecked-optional-access): checked on the line above
+    }
     return make_result(id, paged_history_json(history, limit, from_height, start_after));
   }
 
@@ -3457,7 +3465,9 @@ std::string Server::handle_rpc_body(const std::string& body, RpcSurface surface)
 
     const auto history = view->get_script_history(*sh);
     std::optional<ScriptHistoryCursor> start_after;
-    if (start_after_height.has_value()) start_after = ScriptHistoryCursor{*start_after_height, *start_after_txid};
+    if (start_after_height.has_value() && start_after_txid.has_value()) {
+      start_after = ScriptHistoryCursor{*start_after_height, *start_after_txid};
+    }
     return make_result(id, paged_detailed_history_json(*view, *sh, history, limit, start_after));
   }
 
@@ -3798,19 +3808,20 @@ std::string Server::handle_rpc_body(const std::string& body, RpcSurface surface)
     const auto transition_bytes = transition_id ? db_.get_frontier_transition(*transition_id) : std::nullopt;
     const auto transition = transition_bytes ? FrontierTransition::parse(*transition_bytes) : std::nullopt;
     const auto cert = db_.get_finality_certificate_by_height(tip->height);
-    if (!transition || !cert) return make_error(id, -32001, "tip proof unavailable");
-    const auto ur = db_.get(storage::key_root_index("UTXO", tip->height));
+    if (!transition_bytes || !transition || !cert) return make_error(id, -32001, "tip proof unavailable");
+    const std::uint64_t tip_height = tip->height;
+    const auto ur = db_.get(storage::key_root_index("UTXO", tip_height));
     if (!ur.has_value() || ur->size() != 32) return make_error(id, -32001, "utxo_root unavailable");
     Hash32 root{};
     std::copy(ur->begin(), ur->end(), root.begin());
     if (root != transition->next_state_root) return make_error(id, -32003, "utxo_root does not match the tip");
     crypto::SparseMerkleTree tree(db_, "utxo");
     std::ostringstream oss;
-    oss << "{\"height\":" << tip->height << ",\"transition_hex\":\"" << hex_encode(*transition_bytes)
+    oss << "{\"height\":" << tip_height << ",\"transition_hex\":\"" << hex_encode(*transition_bytes)
         << "\",\"certificate_hex\":\"" << hex_encode(cert->serialize()) << "\",\"proofs\":[";
     for (std::size_t i = 0; i < outpoints.size(); ++i) {
       const Hash32 key = consensus::utxo_commitment_key(outpoints[i]);
-      const auto proof = utxo_proof_at(tip->height, root, key);
+      const auto proof = utxo_proof_at(tip_height, root, key);
       if (!proof.has_value()) return make_error(id, -32001, "utxo proof unavailable");
       const auto value = tree.get_value(key);
       // The leaf rows can be newer than the tip read above; never hand out a proof that does not verify.

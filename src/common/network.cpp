@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
 
 #include "crypto/hash.hpp"
 
@@ -154,7 +155,9 @@ const std::vector<EconomicsConfig>& economics_policies(const NetworkConfig& netw
 
 const EconomicsConfig& active_economics_policy(const NetworkConfig& network, std::uint64_t height) {
   const auto& policies = economics_policies(network);
-  const EconomicsConfig* active = policies.empty() ? nullptr : &policies.front();
+  // Every built-in network has one; a hand-built NetworkConfig{} has none and must not get a null reference.
+  if (policies.empty()) throw std::logic_error("network " + network.name + " has no economics policy");
+  const EconomicsConfig* active = &policies.front();
   for (const auto& cfg : policies) {
     if (cfg.activation_height > height) break;
     active = &cfg;

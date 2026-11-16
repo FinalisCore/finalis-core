@@ -178,7 +178,7 @@ std::optional<std::vector<ReleaseSignature>> parse_release_signatures(const std:
     const auto f = fields(lines[i]);
     const auto pub = f.size() == 3 && f[0] == "sig" ? fixed_hex<32>(f[1]) : std::nullopt;
     const auto sig = pub ? fixed_hex<64>(f[2]) : std::nullopt;
-    if (!sig) {
+    if (!pub || !sig) {
       fail(err, "invalid signature line " + std::to_string(i + 1));
       return std::nullopt;
     }

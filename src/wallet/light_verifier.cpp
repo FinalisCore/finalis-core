@@ -193,23 +193,25 @@ std::optional<VerifiedUtxos> LightVerifier::verify_utxos(const std::string& rpc_
       fault(error, server_fault, "malformed utxo proof response");
       return std::nullopt;
     }
-    if (!sync_to(rpc_url, page->height, error, server_fault)) return std::nullopt;
-    const auto epoch = consensus::committee_epoch_start(page->height, params_.epoch_blocks);
+    const auto& proof_page = *page;
+    const auto& proof_transition = *transition;
+    if (!sync_to(rpc_url, proof_page.height, error, server_fault)) return std::nullopt;
+    const auto epoch = consensus::committee_epoch_start(proof_page.height, params_.epoch_blocks);
     const auto checkpoint = checkpoints_.find(epoch);
     if (checkpoint == checkpoints_.end()) {
-      fail(error, "server is too far behind (height " + std::to_string(page->height) + ")");
+      fail(error, "server is too far behind (height " + std::to_string(proof_page.height) + ")");
       return std::nullopt;
     }
     std::string verify_error;
-    if (!consensus::verify_light_finality(params_, checkpoint->second, *transition, *certificate, &verify_error)) {
+    if (!consensus::verify_light_finality(params_, checkpoint->second, proof_transition, *certificate, &verify_error)) {
       fault(error, server_fault, "finality certificate rejected: " + verify_error);
       return std::nullopt;
     }
     for (std::size_t i = 0; i < outpoints.size(); ++i) {
-      const auto& item = page->proofs[i];
+      const auto& item = proof_page.proofs[i];
       const auto proof = crypto::SparseMerkleTree::decode_compact_proof(item.compact_proof);
       if (item.outpoint.txid != outpoints[i].txid || item.outpoint.index != outpoints[i].index || !proof.has_value() ||
-          !crypto::SparseMerkleTree::verify_proof(transition->next_state_root,
+          !crypto::SparseMerkleTree::verify_proof(proof_transition.next_state_root,
                                                   consensus::utxo_commitment_key(outpoints[i]), item.value, *proof)) {
         fault(error, server_fault, "invalid utxo proof");
         return std::nullopt;
@@ -221,7 +223,7 @@ std::optional<VerifiedUtxos> LightVerifier::verify_utxos(const std::string& rpc_
                                                                          : UtxoProofStatus::Different);
       }
     }
-    out.height = std::max(out.height, page->height);
+    out.height = std::max(out.height, proof_page.height);
   }
   return out;
 }

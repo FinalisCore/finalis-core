@@ -303,7 +303,7 @@ std::optional<Options> parse_options(const std::vector<std::string>& args, std::
         *err = "--start-at must be a UTC time like 2026-11-14T08:00:00Z (got " + v + ")";
         return std::nullopt;
       }
-      o.start_at_unix = *t;
+      o.start_at_unix = t;
     } else if (a == "--schedule-url") {
       if (v.rfind("https://", 0) != 0 && v.rfind("http://", 0) != 0) {
         *err = "--schedule-url must be an http:// or https:// URL";
@@ -593,7 +593,9 @@ Key derive_key(const Hash32& seed, std::uint32_t index) {
   k.pkh = crypto::h160(Bytes(kp->public_key.begin(), kp->public_key.end()));
   k.script = address::p2pkh_script_pubkey(k.pkh);
   k.scripthash = crypto::sha256(k.script);
-  k.address = *address::encode_p2pkh(kTestnetHrp, k.pkh);
+  const auto addr = address::encode_p2pkh(kTestnetHrp, k.pkh);
+  if (!addr) throw std::runtime_error("address encoding failed");
+  k.address = *addr;
   k.view_secret = derive_hash("finalis-nodetest-view", seed, index);
   k.spend_secret = derive_hash("finalis-nodetest-spend", seed, index);
   return k;

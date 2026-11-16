@@ -618,22 +618,23 @@ class Runner {
       *why = "plan: " + e;
       return std::nullopt;
     }
+    const TimedSendPlan& chosen = *plan;
     std::optional<Tx> body;
     if (!reveal) {
-      body = build_signed_p2pkh_tx_multi_input(timed_body_chain_domain(domain_), plan->body.selected_prevs, key.priv,
-                                               plan->body.outputs, &e);
+      body = build_signed_p2pkh_tx_multi_input(timed_body_chain_domain(domain_), chosen.body.selected_prevs, key.priv,
+                                               chosen.body.outputs, &e);
       if (!body) {
         *why = "body: " + e;
         return std::nullopt;
       }
     }
     TimedTxParams p;
-    p.fee_outpoint = plan->fee_coin.first;
-    p.fee_prev_out = plan->fee_coin.second;
+    p.fee_outpoint = chosen.fee_coin.first;
+    p.fee_prev_out = chosen.fee_coin.second;
     p.prepaid_fee = prepaid;
     p.forfeit_bond = bond;
     p.bond_refund_script = key.script;
-    if (plan->fee_change_units > 0) p.fee_change = TxOut{plan->fee_change_units, key.script};
+    if (chosen.fee_change_units > 0) p.fee_change = TxOut{chosen.fee_change_units, key.script};
     p.unlock_height = unlock;
     p.committee_epoch = terms->committee_epoch;
     p.committee_root = committee->root;
@@ -654,12 +655,12 @@ class Runner {
     b.txid = tt->txid();
     // Past its last inclusion height it can never be included: give it up then.
     b.expire_after = std::min(terms->last_inclusion_height, tip_ + kExpireBlocks);
-    b.inputs = {plan->fee_coin};
-    for (const auto& c : plan->body.selected_prevs) b.body_inputs.push_back(c.first);
+    b.inputs = {chosen.fee_coin};
+    for (const auto& c : chosen.body.selected_prevs) b.body_inputs.push_back(c.first);
     b.body_release = unlock + 2;
     // Take the used coins out of the cache.
     std::set<OutPoint> used(b.body_inputs.begin(), b.body_inputs.end());
-    used.insert(plan->fee_coin.first);
+    used.insert(chosen.fee_coin.first);
     auto& cs = coins_[k];
     cs.erase(std::remove_if(cs.begin(), cs.end(), [&](const Coin& c) { return used.count(c.first) > 0; }), cs.end());
     return b;
@@ -1080,7 +1081,7 @@ class Runner {
     *have = true;
     if (opt_.schedule_file.empty()) {
       std::ofstream out(state_path("schedule.json"), std::ios::binary | std::ios::trunc);
-      out << *text;
+      out << text.value_or(std::string{});  // parsed, so text is set
     }
   }
 

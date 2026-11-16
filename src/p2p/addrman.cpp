@@ -57,7 +57,7 @@ std::optional<NetAddress> parse_endpoint(const std::string& endpoint) {
 }
 
 void AddrMan::set_policy(AddrPolicy policy) {
-  policy_ = std::move(policy);
+  policy_ = policy;
   prune_invalid_locked();
   enforce_limit();
 }

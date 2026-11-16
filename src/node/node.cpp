@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -137,12 +138,12 @@ Node::~Node() noexcept {
   } catch (const std::exception& e) {
     try {
       log_line(std::string("node-destructor-stop-exception error=\"") + e.what() + "\"");
-    } catch (...) {
+    } catch (...) {  // NOLINT(bugprone-empty-catch): a noexcept destructor has nowhere to report
     }
   } catch (...) {
     try {
       log_line("node-destructor-stop-exception error=unknown");
-    } catch (...) {
+    } catch (...) {  // NOLINT(bugprone-empty-catch): a noexcept destructor has nowhere to report
     }
   }
 }
@@ -916,9 +917,10 @@ NodeStatus Node::status() const {
   }
   s.availability_state_rebuild_triggered = availability_state_rebuild_triggered_;
   s.availability_state_rebuild_reason = availability_state_rebuild_reason_;
-  if (auto local_operator = local_operator_pubkey_locked(); local_operator.has_value()) {
+  if (const auto local_operator_opt = local_operator_pubkey_locked(); local_operator_opt.has_value()) {
+    const auto& local_operator = *local_operator_opt;
     for (const auto& operator_state : availability_state_.operators) {
-      if (operator_state.operator_pubkey != *local_operator) continue;
+      if (operator_state.operator_pubkey != local_operator) continue;
       s.availability_local_operator_known = true;
       s.availability_local_operator_pubkey =
           hex_encode(Bytes(operator_state.operator_pubkey.begin(), operator_state.operator_pubkey.end()));
@@ -1017,7 +1019,7 @@ storage::NodeRuntimeStatusSnapshot Node::build_runtime_status_snapshot_locked(st
       snapshot.mempool_tx_count >= mempool::Mempool::kMaxTxCount || snapshot.mempool_bytes >= mempool::Mempool::kMaxPoolBytes;
   if (mempool_stats.min_fee_rate_to_enter_when_full.has_value()) {
     snapshot.min_fee_rate_to_enter_when_full_milliunits_per_byte =
-        static_cast<std::uint64_t>((*mempool_stats.min_fee_rate_to_enter_when_full * 1000.0) + 0.5);
+        static_cast<std::uint64_t>(std::llround(*mempool_stats.min_fee_rate_to_enter_when_full * 1000.0));
   }
   snapshot.rejected_full_not_good_enough = static_cast<std::uint64_t>(mempool_stats.rejected_full_not_good_enough);
   snapshot.evicted_for_better_incoming = static_cast<std::uint64_t>(mempool_stats.evicted_for_better_incoming);
@@ -1063,9 +1065,10 @@ storage::NodeRuntimeStatusSnapshot Node::build_runtime_status_snapshot_locked(st
   snapshot.adaptive_prolonged_contract_buildup = adaptive_summary.prolonged_contract_buildup;
   snapshot.adaptive_repeated_sticky_fallback = adaptive_summary.repeated_sticky_fallback;
   snapshot.adaptive_depth_collapse_after_bond_increase = adaptive_summary.depth_collapse_after_bond_increase;
-  if (auto local_operator = local_operator_pubkey_locked(); local_operator.has_value()) {
+  if (const auto local_operator_opt = local_operator_pubkey_locked(); local_operator_opt.has_value()) {
+    const auto& local_operator = *local_operator_opt;
     for (const auto& operator_state : availability_state_.operators) {
-      if (operator_state.operator_pubkey != *local_operator) continue;
+      if (operator_state.operator_pubkey != local_operator) continue;
       snapshot.availability_local_operator_known = true;
       snapshot.availability_local_operator_pubkey = operator_state.operator_pubkey;
       snapshot.availability_local_operator_status = static_cast<std::uint8_t>(operator_state.status);
@@ -1737,9 +1740,8 @@ void Node::event_loop() {
                    " new_round=" + std::to_string(current_round_) + " reason=" + reason +
                    " leader=" + (new_leader.has_value() ? short_pub_hex(*new_leader) : std::string("none")));
         } else if (timeout_evidence_progressed) {
-          // Round advancement remains TC-driven outside the deterministic
-          // deterministic ticket-pow fallback path.
-          if (timeout_evidence_progressed) round_started_ms_ = now_ms;
+          // Round advancement remains TC-driven outside the deterministic ticket-pow fallback path.
+          round_started_ms_ = now_ms;
         }
       }
     }
