@@ -1748,9 +1748,13 @@ bool Server::start() {
   }
   workers_.reserve(workers);
   for (std::size_t i = 0; i < workers; ++i) workers_.emplace_back([this]() { worker_loop(); });
-  accept_thread_ = std::thread([this]() { accept_loop(listen_fd_, RpcSurface::Public); });
+  // The fds are copied here: stop() resets the members without a lock, and a thread reading them as it
+  // starts raced that write (TSan, test_lightserver_survives_overflowing_content_length).
+  const auto listen_fd = listen_fd_;
+  accept_thread_ = std::thread([this, listen_fd]() { accept_loop(listen_fd, RpcSurface::Public); });
   if (net::valid_socket(admin_fd_)) {
-    admin_accept_thread_ = std::thread([this]() { accept_loop(admin_fd_, RpcSurface::Admin); });
+    const auto admin_fd = admin_fd_;
+    admin_accept_thread_ = std::thread([this, admin_fd]() { accept_loop(admin_fd, RpcSurface::Admin); });
   }
   return true;
 }

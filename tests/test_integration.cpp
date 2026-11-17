@@ -4369,6 +4369,11 @@ TEST(test_long_time_signature_one_block_early_is_not_hard_rejected) {
     ASSERT_TRUE(sk.has_value());
     const auto sig = crypto::bls_sign(*sk, time_signature_message(domain, unlock), crypto::kBlsTimeSignatureDst);
     ASSERT_TRUE(sig.has_value());
+    // Control: the signature is valid. (Not checked by re-injecting it after the unlock: on a slow
+    // node the opening is settled by then and a late copy is a soft reject.)
+    const auto pk = crypto::bls_public_key(*sk);
+    ASSERT_TRUE(pk.has_value());
+    ASSERT_TRUE(crypto::bls_verify(*pk, time_signature_message(domain, unlock), crypto::kBlsTimeSignatureDst, *sig));
     const p2p::TimeSignatureMsg msg{unlock, keys[*signer].public_key, *sig};
     std::size_t receiver = 0;
     while (receiver < nodes.size() && nodes[receiver]->local_validator_pubkey_for_test() == keys[*signer].public_key) ++receiver;
@@ -4378,11 +4383,9 @@ TEST(test_long_time_signature_one_block_early_is_not_hard_rejected) {
     pause_all(false);
     ASSERT_TRUE(wait_for([&]() { return nodes[receiver]->status().height >= unlock; }, ci_timeout_seconds(60)));
     const auto after = nodes[receiver]->inject_time_signature_result_for_test(msg);
-    // Control: the signature itself is valid once the unlock height is final.
-    ASSERT_TRUE(after == "accepted" || after == "duplicate");
     // The same signature again (a second relay, or the signer's periodic re-send).
     const auto again = nodes[receiver]->inject_time_signature_result_for_test(msg);
-    if (early == "hard-reject" || again == "hard-reject") {
+    if (early == "hard-reject" || after == "hard-reject" || again == "hard-reject") {
       throw std::runtime_error("valid long time signature was hard-rejected (attempt " + std::to_string(attempt) +
                                ", unlock " + std::to_string(unlock) + ", at tip+1: " + early + ", after: " + after +
                                ", again: " + again + ")");
@@ -6769,7 +6772,13 @@ TEST(test_tx_left_out_by_censoring_leader_finalizes_under_later_leaders) {
 
   // The leader proposes without it, and every honest validator accepts that proposal.
   const auto msg = make_test_frontier_propose_msg(nodes[0]->consensus_domain_for_test(), *censored);
-  for (auto& n : nodes) ASSERT_EQ(n->inject_network_propose_result_for_test(msg), std::string("accepted"));
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    const auto result = nodes[i]->inject_network_propose_diagnostic_for_test(msg);
+    if (result != "accepted") {
+      throw std::runtime_error("node " + std::to_string(i) + " did not accept the censoring proposal: " + result +
+                               " (height " + std::to_string(nodes[i]->status().height) + ")");
+    }
+  }
   ASSERT_TRUE(wait_for([&]() {
     for (const auto& n : nodes)
       if (n->status().height < h) return false;
