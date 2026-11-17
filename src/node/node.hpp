@@ -312,6 +312,9 @@ class Node {
   bool inject_timeout_vote_for_test(const TimeoutVote& vote);
   // A peer's time signature (TIME_SIGNATURE) as if received from the network.
   bool inject_time_signature_for_test(const p2p::TimeSignatureMsg& msg);
+  // "accepted", "duplicate", "soft-reject" or "hard-reject" (a hard reject scores the sending peer
+  // and marks the payload known-invalid in on_time_signature).
+  std::string inject_time_signature_result_for_test(const p2p::TimeSignatureMsg& msg);
   std::string inject_network_vote_result_for_test(const Vote& vote);
   std::string inject_network_vote_diagnostic_for_test(const Vote& vote);
   std::string inject_network_propose_result_for_test(const p2p::ProposeMsg& msg);
