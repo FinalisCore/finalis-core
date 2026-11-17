@@ -10,7 +10,7 @@ genesis is frozen can be fixed without a hard fork or migration.
 
 Report privately through a confidential GitLab issue:
 **[Report a vulnerability](https://gitlab.com/finaliscore/finalis-core/-/issues/new?issue[confidential]=true)**
-(*New issue* → tick *This issue is confidential*). Only you and the project's
+(sign in and make sure the issue is marked confidential before you submit it). Only you and the project's
 maintainers can see a confidential issue.
 
 Please do **not** open a public issue or merge request for anything
@@ -29,7 +29,7 @@ within 10 days. We will credit reporters in the fix commit and release notes
 unless you ask us not to.
 
 Non-sensitive bugs (crashes on malformed local config, docs errors, build
-problems) can go to normal [GitLab issues](https://gitlab.com/finaliscore/finalis-core/-/issues).
+problems) can go to normal [GitLab work items](https://gitlab.com/finaliscore/finalis-core/-/work_items).
 
 ## Scope
 

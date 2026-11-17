@@ -37,7 +37,7 @@ These hold now and are not up to the maintainer:
 - Merge requests: any contributor can propose; the maintainer reviews and merges. Consensus,
   cryptography and economics changes need a spec update and tests, and are open for comment for at
   least 7 days before merge.
-- Larger changes (protocol, economics, launch): proposed in a [GitLab issue](https://gitlab.com/finaliscore/finalis-core/-/issues) first, with the
+- Larger changes (protocol, economics, launch): proposed in a [GitLab work item](https://gitlab.com/finaliscore/finalis-core/-/work_items) first, with the
   reasoning written down. Decisions and their reasons stay public.
 - Security reports: private, per [SECURITY.md](SECURITY.md).
 
