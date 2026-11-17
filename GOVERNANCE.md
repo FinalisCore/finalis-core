@@ -5,7 +5,7 @@ the current state honestly rather than the state we want.
 
 ## Today: one maintainer
 
-Finalis Core has one maintainer, who merges pull requests, cuts releases and runs the launch
+Finalis Core has one maintainer, who merges merge requests, cuts releases and runs the launch
 process. There is no company, foundation, token sale or premine, and nobody is paid.
 
 One maintainer is a single point of failure, and it means "community-owned" is a goal, not yet a
@@ -34,16 +34,16 @@ These hold now and are not up to the maintainer:
 
 ## How decisions are made
 
-- Pull requests: any contributor can propose; the maintainer reviews and merges. Consensus,
+- Merge requests: any contributor can propose; the maintainer reviews and merges. Consensus,
   cryptography and economics changes need a spec update and tests, and are open for comment for at
   least 7 days before merge.
-- Larger changes (protocol, economics, launch): proposed in a GitHub Discussion first, with the
+- Larger changes (protocol, economics, launch): proposed in a [GitLab issue](https://gitlab.com/finaliscore/finalis-core/-/issues) first, with the
   reasoning written down. Decisions and their reasons stay public.
 - Security reports: private, per [SECURITY.md](SECURITY.md).
 
 ## From one maintainer to several
 
-- A contributor who has landed several non-trivial pull requests and reviewed others' can be
+- A contributor who has landed several non-trivial merge requests and reviewed others' can be
   invited as a maintainer with merge rights.
 - With two or more maintainers, changes to consensus, cryptography or economics need approval from
   a maintainer other than the author.
