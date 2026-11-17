@@ -8,11 +8,12 @@ genesis is frozen can be fixed without a hard fork or migration.
 
 ## Reporting a vulnerability
 
-Report privately through GitHub:
-**[Report a vulnerability](https://github.com/FinalisCore/finalis-core/security/advisories/new)**
-(repository *Security* tab → *Report a vulnerability*).
+Report privately through a confidential GitLab issue:
+**[Report a vulnerability](https://gitlab.com/finaliscore/finalis-core/-/issues/new?issue[confidential]=true)**
+(sign in and make sure the issue is marked confidential before you submit it). Only you and the project's
+maintainers can see a confidential issue.
 
-Please do **not** open a public issue, pull request or discussion for anything
+Please do **not** open a public issue or merge request for anything
 that could break consensus safety, inflate supply, forge or replay
 authorization, or deanonymize confidential amounts or recipients.
 
@@ -28,7 +29,7 @@ within 10 days. We will credit reporters in the fix commit and release notes
 unless you ask us not to.
 
 Non-sensitive bugs (crashes on malformed local config, docs errors, build
-problems) can go to normal GitHub issues.
+problems) can go to normal [GitLab work items](https://gitlab.com/finaliscore/finalis-core/-/work_items).
 
 ## Scope
 
