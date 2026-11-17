@@ -1349,7 +1349,13 @@ Node::TimeSignatureHandlingResult Node::handle_time_signature_result(const p2p::
       const auto member = std::find(members.begin(), members.end(), msg.validator_pubkey);
       const auto index = static_cast<std::uint32_t>(member - members.begin());
       if (member == members.end()) {
-        committee_reject = reject_unless_long(TimeSignatureHandlingResult::HardReject);
+        // Soft, never hard: a validator outside the committee legitimately signs a height as a long
+        // lock's key-set member, and whether that counts here depends on this node's state. One
+        // block behind it has no pending opening yet, and once the signature is known (or the escrow
+        // settled) a repeat has no target. A hard reject scored the honest relayer and kept the
+        // payload known-invalid; on testnet-3 (2026-11-17, h=8749) that banned validators by IP
+        // and stalled the chain for 96 min. Only a signature that fails verification is hard.
+        committee_reject = reject_unless_long(TimeSignatureHandlingResult::SoftReject);
       } else if (index >= cp->second.ordered_bls_keys.size()) {
         committee_reject = reject_unless_long(TimeSignatureHandlingResult::SoftReject);
       } else {

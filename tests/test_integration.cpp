@@ -4217,6 +4217,181 @@ TEST(test_long_time_lock_opens_on_a_four_validator_cluster) {
   }
 }
 
+// LIVENESS (testnet-3 2026-11-17, h=8749 -> 8750, 96 min stall): a long time lock unlocking at U is opened
+// by its key set (the inclusion epoch's committee), and a key-set member that is no longer in the
+// committee signs U as soon as it has finalized U. A node one block behind (still at U-1, e.g. applying a
+// heavy block) has no pending opening for U yet, so the same valid signature failed the committee path
+// ("signer not in the committee") and was HARD-rejected: the relaying peer was scored and the payload
+// stayed known-invalid after the node caught up, so every later relay of it scored again. Validators
+// relaying it were muted and banned by IP; on testnet-3 that cut off enough of the committee that no
+// round-1 timeout certificate formed until a node restart cleared the cache.
+// Invariant: a valid long time signature for the tip + 1 must not be hard-rejected (soft, or accepted).
+TEST(test_long_time_signature_one_block_early_is_not_hard_rejected) {
+  const auto base = unique_test_base("/tmp/finalis_it_long_sig_early");
+  const auto keys = node::Node::deterministic_test_keypairs();
+  constexpr std::uint64_t kEpochBlocks = 16;
+  // 5 validators, committees of 3: a lock's key set (3) is rarely all in the next epoch's committee.
+  auto cluster = make_cluster(base, 5, 5, 3, [](node::NodeConfig& cfg) {
+    cfg.network.committee_epoch_blocks = kEpochBlocks;
+    cfg.network.min_block_interval_ms = 700;  // slow enough to pause exactly at unlock - 1
+    cfg.network.round_timeout_ms = 1500;
+  });
+  auto& nodes = cluster.nodes;
+  auto& n0 = *nodes[0];
+  ASSERT_TRUE(wait_for_tip(n0, 3, ci_timeout_seconds(60)));
+  const std::uint64_t bond = consensus::kTxTimedMinForfeitBond;
+  const auto domain = node_chain_domain(n0);
+  constexpr int kAttempts = 6;
+
+  std::optional<FundedTestWallet> funded;
+  // One coin per fee and body input of every attempt, split from a single funded coin.
+  const std::uint64_t coin_value = bond + 1'000'000 + 10 * consensus::kTxTimedLongFeePerEpoch;
+  const std::uint64_t split_total = 2 * kAttempts * coin_value + DEFAULT_WALLET_SEND_FEE_UNITS;
+  ASSERT_TRUE(wait_for([&]() {
+    funded = find_funded_test_wallet(n0, keys, split_total);
+    if (!funded) return false;
+    for (const auto& [_, out] : funded->utxos) {
+      if (out.value >= split_total) return true;
+    }
+    return false;
+  }, ci_timeout_seconds(120)));
+  const auto& sender = keys[funded->key_index];
+  const Bytes sender_priv(sender.private_key.begin(), sender.private_key.end());
+  std::pair<OutPoint, TxOut> source;
+  for (const auto& u : funded->utxos) {
+    if (u.second.value >= split_total) source = u;
+  }
+  const auto source_script = source.second.script_pubkey;
+  std::vector<TxOut> split_outputs(2 * kAttempts, TxOut{coin_value, source_script});
+  if (source.second.value > split_total) split_outputs.push_back(TxOut{source.second.value - split_total, source_script});
+  const auto split = build_signed_p2pkh_tx_single_input(domain, source.first, source.second, sender.private_key, split_outputs);
+  ASSERT_TRUE(split.has_value());
+  {
+    std::string reason;
+    ASSERT_TRUE(n0.inject_record_for_test(split->serialize(), &reason));
+  }
+  ASSERT_TRUE(wait_for([&]() { return n0.has_utxo_for_test(OutPoint{split->txid(), 0}); }, ci_timeout_seconds(120)));
+  std::vector<std::pair<OutPoint, TxOut>> coins;
+  for (std::uint32_t i = 0; i < 2 * kAttempts; ++i) coins.push_back({OutPoint{split->txid(), i}, split_outputs[i]});
+  const auto recipient = crypto::keypair_from_seed32(std::array<std::uint8_t, 32>{0x6e});
+  const auto recipient_pkh = crypto::h160(Bytes(recipient->public_key.begin(), recipient->public_key.end()));
+  const auto checkpoint_at = [&](std::uint64_t epoch) -> std::optional<storage::FinalizedCommitteeCheckpoint> {
+    storage::DB db;
+    if (!db.open_readonly(base + "/node0")) return std::nullopt;
+    return db.get_finalized_committee_checkpoint(epoch);
+  };
+  const auto pause_all = [&](bool pause) {
+    for (auto& n : nodes) (void)n->pause_proposals_for_test(pause);
+  };
+
+  bool tested = false;
+  std::size_t coin = 0;
+  for (int attempt = 0; attempt < kAttempts && !tested; ++attempt) {
+    // Early in an epoch, so the envelope is included in the epoch it names.
+    ASSERT_TRUE(wait_for([&]() {
+      const auto next = n0.status().height + 1;
+      return consensus::committee_epoch_start(next, kEpochBlocks) == consensus::committee_epoch_start(next + 6, kEpochBlocks);
+    }, ci_timeout_seconds(120)));
+    const auto next = n0.status().height + 1;
+    const auto epoch = consensus::committee_epoch_start(next, kEpochBlocks);
+    const auto unlock = epoch + kEpochBlocks + 2;
+    const auto checkpoint = checkpoint_at(epoch);
+    ASSERT_TRUE(checkpoint.has_value() && checkpoint->ordered_bls_keys.size() == checkpoint->ordered_members.size());
+    const auto prepaid = consensus::timed_min_prepaid_fee(timed_envelope_bytes_bound(MAX_COMMITTEE, 1024)) +
+                         *consensus::timed_long_lock_min_fee(next, unlock, kEpochBlocks);
+    ASSERT_TRUE(coin + 1 < coins.size() && coins[coin].second.value >= bond + prepaid);
+    const auto fee_coin = coins[coin++];
+    const auto body_coin = coins[coin++];
+    const auto sender_script = fee_coin.second.script_pubkey;
+    const auto body = build_signed_p2pkh_tx_single_input(
+        timed_body_chain_domain(domain), body_coin.first, body_coin.second, sender_priv,
+        {TxOut{body_coin.second.value - 500, address::p2pkh_script_pubkey(recipient_pkh)}});
+    ASSERT_TRUE(body.has_value());
+    TimedTxParams params;
+    params.fee_outpoint = fee_coin.first;
+    params.fee_prev_out = fee_coin.second;
+    params.prepaid_fee = prepaid;
+    params.forfeit_bond = bond;
+    params.bond_refund_script = sender_script;
+    if (fee_coin.second.value > bond + prepaid) params.fee_change = TxOut{fee_coin.second.value - bond - prepaid, sender_script};
+    params.unlock_height = unlock;
+    params.committee_epoch = epoch;
+    params.committee_root = consensus::committee_bls_key_root(checkpoint->ordered_bls_keys);
+    params.committee_keys = checkpoint->ordered_bls_keys;
+    params.threshold = static_cast<std::uint32_t>(consensus::time_signature_threshold(checkpoint->ordered_bls_keys.size()));
+    Hash32 seed{};
+    seed.fill(static_cast<std::uint8_t>(0x40 + attempt));
+    const auto timed = build_signed_timed_tx(domain, params, AnyTx{*body}, sender_priv, seed);
+    ASSERT_TRUE(timed.has_value());
+    std::string reason;
+    ASSERT_TRUE(n0.inject_record_for_test(timed->serialize(), &reason));
+    bool included = false;
+    ASSERT_TRUE(wait_for([&]() {
+      storage::DB db;
+      if (!db.open_readonly(base + "/node0")) return false;
+      included = db.get_tx_index(timed->txid()).has_value();
+      return included || n0.status().height + 1 >= epoch + kEpochBlocks;
+    }, ci_timeout_seconds(120)));
+    if (!included) {
+      std::cerr << "[long-sig-early] attempt " << attempt << " not included in epoch " << epoch << "\n";
+      continue;  // missed its epoch: try the next one
+    }
+
+    // Stop every node at unlock - 1.
+    ASSERT_TRUE(wait_for([&]() { return n0.status().height >= unlock - 1; }, ci_timeout_seconds(120)));
+    pause_all(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3000));  // let an in-flight proposal land
+    bool at_unlock_minus_one = true;
+    for (auto& n : nodes) at_unlock_minus_one = at_unlock_minus_one && n->status().height == unlock - 1;
+    const auto unlock_checkpoint = checkpoint_at(consensus::committee_epoch_start(unlock, kEpochBlocks));
+    std::optional<std::size_t> signer;  // a key-set member outside the unlock epoch's committee
+    if (at_unlock_minus_one && unlock_checkpoint.has_value()) {
+      for (const auto& member : checkpoint->ordered_members) {
+        const auto& now = unlock_checkpoint->ordered_members;
+        if (std::find(now.begin(), now.end(), member) != now.end()) continue;
+        for (std::size_t k = 0; k < keys.size(); ++k) {
+          if (keys[k].public_key == member) signer = k;
+        }
+      }
+    }
+    if (!signer.has_value()) {
+      std::cerr << "[long-sig-early] attempt " << attempt << " unlock=" << unlock << " at_unlock_minus_one="
+                << at_unlock_minus_one << " heights=";
+      for (auto& n : nodes) std::cerr << n->status().height << ",";
+      std::cerr << " unlock_checkpoint=" << unlock_checkpoint.has_value() << " key_set=" << checkpoint->ordered_members.size()
+                << " unlock_committee=" << (unlock_checkpoint ? unlock_checkpoint->ordered_members.size() : 0) << "\n";
+      pause_all(false);
+      continue;
+    }
+
+    // The signature the signer's own node sends once it has finalized `unlock`.
+    const auto sk = crypto::bls_key_from_validator_seed(keys[*signer].private_key);
+    ASSERT_TRUE(sk.has_value());
+    const auto sig = crypto::bls_sign(*sk, time_signature_message(domain, unlock), crypto::kBlsTimeSignatureDst);
+    ASSERT_TRUE(sig.has_value());
+    const p2p::TimeSignatureMsg msg{unlock, keys[*signer].public_key, *sig};
+    std::size_t receiver = 0;
+    while (receiver < nodes.size() && nodes[receiver]->local_validator_pubkey_for_test() == keys[*signer].public_key) ++receiver;
+    ASSERT_TRUE(receiver < nodes.size());
+    const auto early = nodes[receiver]->inject_time_signature_result_for_test(msg);
+
+    pause_all(false);
+    ASSERT_TRUE(wait_for([&]() { return nodes[receiver]->status().height >= unlock; }, ci_timeout_seconds(60)));
+    const auto after = nodes[receiver]->inject_time_signature_result_for_test(msg);
+    // Control: the signature itself is valid once the unlock height is final.
+    ASSERT_TRUE(after == "accepted" || after == "duplicate");
+    // The same signature again (a second relay, or the signer's periodic re-send).
+    const auto again = nodes[receiver]->inject_time_signature_result_for_test(msg);
+    if (early == "hard-reject" || again == "hard-reject") {
+      throw std::runtime_error("valid long time signature was hard-rejected (attempt " + std::to_string(attempt) +
+                               ", unlock " + std::to_string(unlock) + ", at tip+1: " + early + ", after: " + after +
+                               ", again: " + again + ")");
+    }
+    tested = true;
+  }
+  ASSERT_TRUE(tested);  // no attempt had a key-set member leave the committee: widen kAttempts
+}
+
 // A height-locked payment on a live node: admitted and finalized, found under the recipient's own
 // address, refused before its height (mempool and block), and spent from it.
 // A node's dial list holds only validators it dialed itself. If that list also stopped it dialing

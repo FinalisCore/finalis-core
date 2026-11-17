@@ -36,6 +36,20 @@ bool Node::inject_timeout_vote_for_test(const TimeoutVote& vote) { return handle
 
 bool Node::inject_time_signature_for_test(const p2p::TimeSignatureMsg& msg) { return handle_time_signature(msg, true, 1); }
 
+std::string Node::inject_time_signature_result_for_test(const p2p::TimeSignatureMsg& msg) {
+  switch (handle_time_signature_result(msg, true, 1)) {
+    case TimeSignatureHandlingResult::Accepted:
+      return "accepted";
+    case TimeSignatureHandlingResult::Duplicate:
+      return "duplicate";
+    case TimeSignatureHandlingResult::SoftReject:
+      return "soft-reject";
+    case TimeSignatureHandlingResult::HardReject:
+      return "hard-reject";
+  }
+  return "unknown";
+}
+
 std::string Node::inject_network_vote_result_for_test(const Vote& vote) {
   switch (handle_vote_result(vote, true, 1)) {
     case VoteHandlingResult::Accepted:
