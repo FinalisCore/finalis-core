@@ -1207,3 +1207,68 @@ TEST(test_validate_tx_v2_confidential_output_limit_is_12) {
   ASSERT_TRUE(!over.ok);
   ASSERT_EQ(over.error, std::string("too many confidential outputs"));
 }
+
+// Input signing messages are consensus: signatures made with them must stay valid. These are the
+// messages the per-input implementation produced before the per-transaction parts were hashed once
+// per transaction (validation was quadratic in the input count); they must not change.
+TEST(test_input_signing_messages_are_unchanged_known_answers) {
+  const Hash32 domain = finalis::test::test_chain_domain();
+  Tx tx;
+  tx.version = 1;
+  tx.lock_time = 7;
+  std::vector<TxOut> spent;
+  for (std::uint8_t i = 0; i < 3; ++i) {
+    Hash32 prev{};
+    prev.fill(static_cast<std::uint8_t>(0x60 + i));
+    tx.inputs.push_back(TxIn{prev, i, Bytes{0x01, i}, 0xFFFFFFFF});  // script_sig is excluded
+    spent.push_back(TxOut{1'000u + i, Bytes{0x76, 0xA9, i}});
+  }
+  tx.outputs.push_back(TxOut{2'500, Bytes{0x51}});
+
+  TxV2 v2;
+  for (std::uint8_t i = 0; i < 2; ++i) {
+    Hash32 prev{};
+    prev.fill(static_cast<std::uint8_t>(0x70 + i));
+    v2.inputs.push_back(TxInV2{
+        .prev_txid = prev,
+        .prev_index = i,
+        .sequence = 0xFFFFFFFF,
+        .kind = TxInputKind::Transparent,
+        .witness = TransparentInputWitnessV2{Bytes{0x02, i}},
+    });
+  }
+  v2.outputs.push_back(TxOutV2{.kind = TxOutputKind::Transparent, .body = TransparentTxOutV2{900, Bytes{0x52}}});
+  v2.fee = 100;
+  v2.balance_proof.excess_commitment = crypto::Commitment33{};
+  v2.balance_proof.excess_pubkey.fill(0);
+  v2.balance_proof.excess_sig.fill(0);
+
+  std::vector<std::string> got;
+  for (std::uint32_t i = 0; i < 3; ++i) {
+    got.push_back("sig" + std::to_string(i) + "=" + hex_encode(*signing_message_for_input(domain, tx, i, spent)));
+    got.push_back("unbond" + std::to_string(i) + "=" + hex_encode(*unbond_message_for_input(domain, tx, i, spent)));
+  }
+  for (std::uint32_t i = 0; i < 2; ++i) {
+    got.push_back("v2_" + std::to_string(i) + "=" + hex_encode(*signing_message_for_input_v2(domain, v2, i)));
+  }
+  const std::vector<std::string> expected = {
+      "sig0=f2fb2eff53a16db8654413f451ca30ea8f4d504bf1f5c05cef4035d413e3581c",
+      "unbond0=c5d9b861df56a13e1764e76755ba32342a2c63cc3e5e414aade9804f903f82d7",
+      "sig1=1c5ead1d7276c1fe61597b05c5f1f3be0afbec0420bac85b5471d3e3f462d5e2",
+      "unbond1=02596b56ed2a78882bca85d274005d26084a52324b83b91b6d68be95e8d7ec55",
+      "sig2=d620fefde1e518a3ee70d36b41cb13f88c97e23b21e861867f4e2970fe668a01",
+      "unbond2=0dcf05df0c7b1d3c7791eba9aacbcce1261ed46c46a88a4173cc62e29428a3e5",
+      "v2_0=84f80f58ef253bd09ed93f74bcca1996abf92ed524c327ac2e8a4f74d9d370a4",
+      "v2_1=d9d045237b602b3413ded66b7a472a0535ef0321a67cf80288c8c682365c9b40",
+  };
+  if (got != expected) {
+    std::string all;
+    for (const auto& g : got) all += "\n  \"" + g + "\",";
+    throw std::runtime_error("input signing messages changed:" + all);
+  }
+  // Out-of-range inputs and a spent list of the wrong size still yield nothing.
+  ASSERT_TRUE(!signing_message_for_input(domain, tx, 3, spent).has_value());
+  ASSERT_TRUE(!unbond_message_for_input(domain, tx, 3, spent).has_value());
+  ASSERT_TRUE(!signing_message_for_input(domain, tx, 0, {spent[0]}).has_value());
+  ASSERT_TRUE(!signing_message_for_input_v2(domain, v2, 2).has_value());
+}
