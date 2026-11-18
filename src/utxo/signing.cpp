@@ -353,13 +353,14 @@ std::optional<Tx> build_signed_p2pkh_tx_multi_input(const Hash32& chain_domain, 
   std::vector<TxOut> spent;
   spent.reserve(prevs.size());
   for (const auto& [_, prev_out] : prevs) spent.push_back(prev_out);
+  const auto parts = tx_sighash_parts(tx, spent);  // the script_sigs are still empty here
+  if (!parts.has_value()) {
+    if (err) *err = "failed to build sighash";
+    return std::nullopt;
+  }
   for (std::uint32_t i = 0; i < tx.inputs.size(); ++i) {
-    auto msg = signing_message_for_input(chain_domain, tx, i, spent);
-    if (!msg.has_value()) {
-      if (err) *err = "failed to build sighash";
-      return std::nullopt;
-    }
-    auto sig = crypto::ed25519_sign(*msg, private_key_32);
+    const auto msg = signing_message_for_input(chain_domain, *parts, i);
+    auto sig = crypto::ed25519_sign(msg, private_key_32);
     if (!sig.has_value()) {
       if (err) *err = "failed to sign";
       return std::nullopt;

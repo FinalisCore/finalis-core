@@ -91,6 +91,19 @@ std::optional<Bytes> signing_message_for_input_v2(const Hash32& chain_domain, co
 std::optional<Hash32> balance_proof_message_v2(const Hash32& chain_domain, const TxV2& tx);
 std::optional<Bytes> unbond_message_for_input(const Hash32& chain_domain, const Tx& tx, std::uint32_t input_index,
                                               const std::vector<TxOut>& spent);
+// The per-transaction parts of the input signing messages above, hashed once per transaction:
+// computing them for every input made a transaction's validation quadratic in its input count.
+// The messages are byte-identical to the per-input functions'. nullopt if `spent` does not match.
+struct TxSighashParts {
+  Hash32 tx_hash{};     // the transaction without its script_sigs (or V2 spend witnesses)
+  Hash32 spent_hash{};  // spent_outputs_hash(spent); unused by V2
+};
+std::optional<TxSighashParts> tx_sighash_parts(const Tx& tx, const std::vector<TxOut>& spent);
+TxSighashParts tx_sighash_parts_v2(const TxV2& tx);
+// input_index must be a valid input of the transaction the parts were computed for.
+Bytes signing_message_for_input(const Hash32& chain_domain, const TxSighashParts& parts, std::uint32_t input_index);
+Bytes unbond_message_for_input(const Hash32& chain_domain, const TxSighashParts& parts, std::uint32_t input_index);
+Bytes signing_message_for_input_v2(const Hash32& chain_domain, const TxSighashParts& parts, std::uint32_t input_index);
 // The fee input's signature of a TxTimed: covers every field (the SWE ciphertext, proof and the
 // sealed body included) except the script_sig itself.
 Bytes signing_message_for_timed_fee_input(const Hash32& chain_domain, const TxTimed& tx);

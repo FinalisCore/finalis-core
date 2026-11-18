@@ -26,6 +26,7 @@ Spec: `docs/spec/TWO_PHASE_FINALITY.md`. Model: `formal/two_phase_finality*.tla`
 | S1 | Every consensus signature covers `D = sha256d("SC-CHAIN-DOMAIN-V1" ‖ network_id ‖ genesis_hash)`. | `consensus_chain_domain` (`src/utxo/validate.hpp`) | `test_unbond_and_spend_signed_for_one_chain_are_invalid_on_another` |
 | S2 | Slash evidence from another chain is rejected. | slash evidence validation | `test_slash_evidence_from_another_chain_is_rejected` |
 | S3 | A finality certificate's canonical hash does not depend on signature order. | certificate hashing | `test_canonical_finality_certificate_hash_is_deterministic_under_signature_reordering` |
+| S4 | Input signing messages (V1 spend, unbond, V2) are fixed bytes: a change invalidates every signature made with them. Their per-transaction parts are hashed once per transaction, so validation stays linear in the input count. | `tx_sighash_parts`, `signing_message_for_input*` (`src/utxo/validate.cpp`) | `test_input_signing_messages_are_unchanged_known_answers` |
 
 ## Leader randomness (VRF)
 | # | Invariant | Enforced in | Test |

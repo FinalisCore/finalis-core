@@ -483,47 +483,16 @@ Hash32 spent_outputs_hash(const std::vector<TxOut>& spent) {
   return crypto::sha256d(w.data());
 }
 
-std::optional<Bytes> signing_message_for_input(const Hash32& chain_domain, const Tx& tx, std::uint32_t input_index,
-                                               const std::vector<TxOut>& spent) {
-  if (input_index >= tx.inputs.size() || spent.size() != tx.inputs.size()) return std::nullopt;
+std::optional<TxSighashParts> tx_sighash_parts(const Tx& tx, const std::vector<TxOut>& spent) {
+  if (spent.size() != tx.inputs.size()) return std::nullopt;
   Tx signing = tx;
   for (auto& in : signing.inputs) {
     in.script_sig.clear();
   }
-  const Hash32 txh = crypto::sha256d(signing.serialize_without_hashcash());
-
-  codec::ByteWriter w;
-  w.bytes(Bytes{'S', 'C', '-', 'S', 'I', 'G', '-', 'V', '4'});
-  w.bytes_fixed(chain_domain);
-  w.u32le(input_index);
-  w.bytes_fixed(txh);
-  w.bytes_fixed(spent_outputs_hash(spent));
-  const Hash32 msg = crypto::sha256d(w.data());
-  return Bytes(msg.begin(), msg.end());
+  return TxSighashParts{crypto::sha256d(signing.serialize_without_hashcash()), spent_outputs_hash(spent)};
 }
 
-std::optional<Bytes> unbond_message_for_input(const Hash32& chain_domain, const Tx& tx, std::uint32_t input_index,
-                                              const std::vector<TxOut>& spent) {
-  if (input_index >= tx.inputs.size() || spent.size() != tx.inputs.size()) return std::nullopt;
-  Tx signing = tx;
-  for (auto& in : signing.inputs) {
-    in.script_sig.clear();
-  }
-  const Hash32 txh = crypto::sha256d(signing.serialize_without_hashcash());
-
-  codec::ByteWriter w;
-  w.bytes(Bytes{'S', 'C', '-', 'U', 'N', 'B', 'O', 'N', 'D', '-', 'V', '2'});
-  w.bytes_fixed(chain_domain);
-  w.bytes_fixed(txh);
-  w.u32le(input_index);
-  w.bytes_fixed(spent_outputs_hash(spent));
-  const Hash32 msg = crypto::sha256d(w.data());
-  return Bytes(msg.begin(), msg.end());
-}
-
-std::optional<Bytes> signing_message_for_input_v2(const Hash32& chain_domain, const TxV2& tx,
-                                                  std::uint32_t input_index) {
-  if (input_index >= tx.inputs.size()) return std::nullopt;
+TxSighashParts tx_sighash_parts_v2(const TxV2& tx) {
   TxV2 signing = tx;
   for (auto& in : signing.inputs) {
     if (in.kind == TxInputKind::Transparent) {
@@ -532,14 +501,61 @@ std::optional<Bytes> signing_message_for_input_v2(const Hash32& chain_domain, co
       std::get<ConfidentialInputWitnessV2>(in.witness).spend_sig.fill(0);
     }
   }
-  const Hash32 txh = crypto::sha256d(signing.serialize());
+  return TxSighashParts{crypto::sha256d(signing.serialize()), Hash32{}};
+}
+
+Bytes signing_message_for_input(const Hash32& chain_domain, const TxSighashParts& parts, std::uint32_t input_index) {
+  codec::ByteWriter w;
+  w.bytes(Bytes{'S', 'C', '-', 'S', 'I', 'G', '-', 'V', '4'});
+  w.bytes_fixed(chain_domain);
+  w.u32le(input_index);
+  w.bytes_fixed(parts.tx_hash);
+  w.bytes_fixed(parts.spent_hash);
+  const Hash32 msg = crypto::sha256d(w.data());
+  return Bytes(msg.begin(), msg.end());
+}
+
+Bytes unbond_message_for_input(const Hash32& chain_domain, const TxSighashParts& parts, std::uint32_t input_index) {
+  codec::ByteWriter w;
+  w.bytes(Bytes{'S', 'C', '-', 'U', 'N', 'B', 'O', 'N', 'D', '-', 'V', '2'});
+  w.bytes_fixed(chain_domain);
+  w.bytes_fixed(parts.tx_hash);
+  w.u32le(input_index);
+  w.bytes_fixed(parts.spent_hash);
+  const Hash32 msg = crypto::sha256d(w.data());
+  return Bytes(msg.begin(), msg.end());
+}
+
+Bytes signing_message_for_input_v2(const Hash32& chain_domain, const TxSighashParts& parts, std::uint32_t input_index) {
   codec::ByteWriter w;
   w.bytes(Bytes{'S', 'C', '-', 'S', 'I', 'G', '-', 'V', '3'});
   w.bytes_fixed(chain_domain);
   w.u32le(input_index);
-  w.bytes_fixed(txh);
+  w.bytes_fixed(parts.tx_hash);
   const Hash32 msg = crypto::sha256d(w.data());
   return Bytes(msg.begin(), msg.end());
+}
+
+std::optional<Bytes> signing_message_for_input(const Hash32& chain_domain, const Tx& tx, std::uint32_t input_index,
+                                               const std::vector<TxOut>& spent) {
+  if (input_index >= tx.inputs.size()) return std::nullopt;
+  const auto parts = tx_sighash_parts(tx, spent);
+  if (!parts.has_value()) return std::nullopt;
+  return signing_message_for_input(chain_domain, *parts, input_index);
+}
+
+std::optional<Bytes> unbond_message_for_input(const Hash32& chain_domain, const Tx& tx, std::uint32_t input_index,
+                                              const std::vector<TxOut>& spent) {
+  if (input_index >= tx.inputs.size()) return std::nullopt;
+  const auto parts = tx_sighash_parts(tx, spent);
+  if (!parts.has_value()) return std::nullopt;
+  return unbond_message_for_input(chain_domain, *parts, input_index);
+}
+
+std::optional<Bytes> signing_message_for_input_v2(const Hash32& chain_domain, const TxV2& tx,
+                                                  std::uint32_t input_index) {
+  if (input_index >= tx.inputs.size()) return std::nullopt;
+  return signing_message_for_input_v2(chain_domain, tx_sighash_parts_v2(tx), input_index);
 }
 
 std::optional<Hash32> balance_proof_message_v2(const Hash32& chain_domain, const TxV2& tx) {
@@ -1048,10 +1064,11 @@ TxValidationResult validate_tx(const Tx& tx, size_t tx_index_in_block, const Utx
     out_sum += out.value;
   }
 
-  // Every signature covers all spent outputs; resolved once, at the first signature checked.
-  std::optional<std::vector<TxOut>> spent;
-  const auto spent_outputs = [&]() -> const std::vector<TxOut>* {
-    if (!spent.has_value()) {
+  // Every signature covers the transaction and all spent outputs; both are hashed once, at the first
+  // signature checked (per input, validation was quadratic in the input count).
+  std::optional<TxSighashParts> sighash;
+  const auto sighash_parts = [&]() -> const TxSighashParts* {
+    if (!sighash.has_value()) {
       std::vector<TxOut> all;
       all.reserve(tx.inputs.size());
       for (const auto& input : tx.inputs) {
@@ -1059,9 +1076,10 @@ TxValidationResult validate_tx(const Tx& tx, size_t tx_index_in_block, const Utx
         if (found == utxos.end()) return nullptr;
         all.push_back(found->second.out);
       }
-      spent = std::move(all);
+      sighash = tx_sighash_parts(tx, all);
+      if (!sighash.has_value()) return nullptr;
     }
-    return &*spent;
+    return &*sighash;
   };
 
   for (std::uint32_t i = 0; i < tx.inputs.size(); ++i) {
@@ -1084,13 +1102,12 @@ TxValidationResult validate_tx(const Tx& tx, size_t tx_index_in_block, const Utx
         return {false, "pubkey hash mismatch", 0};
       }
 
-      const auto* all_spent = spent_outputs();
-      if (all_spent == nullptr) return {false, "missing utxo", 0};
-      const auto msg = signing_message_for_input(*chain_domain, tx, i, *all_spent);
-      if (!msg.has_value()) return {false, "sighash failed", 0};
+      const auto* parts = sighash_parts();
+      if (parts == nullptr) return {false, "missing utxo", 0};
+      const auto msg = signing_message_for_input(*chain_domain, *parts, i);
       std::string budget_error;
       if (!consume_verify_budget(&verify_budget_remaining, 1, &budget_error)) return {false, budget_error, 0};
-      if (!crypto::ed25519_verify(*msg, sig, pub)) return {false, "signature invalid", 0};
+      if (!crypto::ed25519_verify(msg, sig, pub)) return {false, "signature invalid", 0};
       if (in_sum > std::numeric_limits<std::uint64_t>::max() - prev_out.value) {
         return {false, "input sum overflow", 0};
       }
@@ -1111,13 +1128,12 @@ TxValidationResult validate_tx(const Tx& tx, size_t tx_index_in_block, const Utx
         const bool is_beneficiary = spender == lock->beneficiary_pkh;
         return {false, is_beneficiary ? "height lock not reached" : "pubkey hash mismatch", 0};
       }
-      const auto* all_spent = spent_outputs();
-      if (all_spent == nullptr) return {false, "missing utxo", 0};
-      const auto msg = signing_message_for_input(*chain_domain, tx, i, *all_spent);
-      if (!msg.has_value()) return {false, "sighash failed", 0};
+      const auto* parts = sighash_parts();
+      if (parts == nullptr) return {false, "missing utxo", 0};
+      const auto msg = signing_message_for_input(*chain_domain, *parts, i);
       std::string budget_error;
       if (!consume_verify_budget(&verify_budget_remaining, 1, &budget_error)) return {false, budget_error, 0};
-      if (!crypto::ed25519_verify(*msg, sig, pub)) return {false, "signature invalid", 0};
+      if (!crypto::ed25519_verify(msg, sig, pub)) return {false, "signature invalid", 0};
       if (in_sum > std::numeric_limits<std::uint64_t>::max() - prev_out.value) {
         return {false, "input sum overflow", 0};
       }
@@ -1187,13 +1203,12 @@ TxValidationResult validate_tx(const Tx& tx, size_t tx_index_in_block, const Utx
         PubKey32 pub{};
         if (!is_p2pkh_script_sig(in.script_sig, &sig, &pub)) return {false, "bad unbond auth script_sig", 0};
         if (pub != bond_pub) return {false, "unbond auth pubkey mismatch", 0};
-        const auto* all_spent = spent_outputs();
-        if (all_spent == nullptr) return {false, "missing utxo", 0};
-        const auto msg = unbond_message_for_input(*chain_domain, tx, i, *all_spent);
-        if (!msg.has_value()) return {false, "unbond sighash failed", 0};
+        const auto* parts = sighash_parts();
+        if (parts == nullptr) return {false, "missing utxo", 0};
+        const auto msg = unbond_message_for_input(*chain_domain, *parts, i);
         std::string budget_error;
         if (!consume_verify_budget(&verify_budget_remaining, 1, &budget_error)) return {false, budget_error, 0};
-        if (!crypto::ed25519_verify(*msg, sig, pub)) return {false, "unbond signature invalid", 0};
+        if (!crypto::ed25519_verify(msg, sig, pub)) return {false, "unbond signature invalid", 0};
       }
       if (in_sum > std::numeric_limits<std::uint64_t>::max() - prev_out.value) {
         return {false, "input sum overflow", 0};
@@ -1268,13 +1283,12 @@ TxValidationResult validate_tx(const Tx& tx, size_t tx_index_in_block, const Utx
       PubKey32 pub{};
       if (!is_p2pkh_script_sig(in.script_sig, &sig, &pub)) return {false, "bad unbond-spend script_sig", 0};
       if (pub != unbond_pub) return {false, "unbond-spend pubkey mismatch", 0};
-      const auto* all_spent = spent_outputs();
-      if (all_spent == nullptr) return {false, "missing utxo", 0};
-      const auto msg = signing_message_for_input(*chain_domain, tx, i, *all_spent);
-      if (!msg.has_value()) return {false, "unbond-spend sighash failed", 0};
+      const auto* parts = sighash_parts();
+      if (parts == nullptr) return {false, "missing utxo", 0};
+      const auto msg = signing_message_for_input(*chain_domain, *parts, i);
       std::string budget_error;
       if (!consume_verify_budget(&verify_budget_remaining, 1, &budget_error)) return {false, budget_error, 0};
-      if (!crypto::ed25519_verify(*msg, sig, pub)) return {false, "unbond-spend signature invalid", 0};
+      if (!crypto::ed25519_verify(msg, sig, pub)) return {false, "unbond-spend signature invalid", 0};
 
       for (const auto& o : tx.outputs) {
         if (!is_p2pkh_script_pubkey(o.script_pubkey, nullptr)) {
@@ -1375,6 +1389,13 @@ AnyTxValidationResult validate_tx_v2(const TxV2& tx, size_t tx_index_in_block, c
     return out;
   }
 
+  // The transaction hash every input signs, computed once at the first signature checked.
+  std::optional<TxSighashParts> sighash;
+  const auto sighash_parts = [&]() -> const TxSighashParts& {
+    if (!sighash.has_value()) sighash = tx_sighash_parts_v2(tx);
+    return *sighash;
+  };
+
   for (std::size_t input_index = 0; input_index < tx.inputs.size(); ++input_index) {
     const auto& input = tx.inputs[input_index];
     const OutPoint op{input.prev_txid, input.prev_index};
@@ -1419,13 +1440,10 @@ AnyTxValidationResult validate_tx_v2(const TxV2& tx, size_t tx_index_in_block, c
         out.error = "confidential input one_time_pubkey mismatch";
         return out;
       }
-      const auto msg = signing_message_for_input_v2(*chain_domain, tx, static_cast<std::uint32_t>(input_index));
-      if (!msg.has_value()) {
-        out.error = "sighash failed";
-        return out;
-      }
+      const auto msg =
+          signing_message_for_input_v2(*chain_domain, sighash_parts(), static_cast<std::uint32_t>(input_index));
       Hash32 msg32{};
-      std::copy(msg->begin(), msg->end(), msg32.begin());
+      std::copy(msg.begin(), msg.end(), msg32.begin());
       if (!consume_verify_budget(&verify_budget_remaining, 1, &out.error)) return out;
       if (!crypto::verify_schnorr_authorization(msg32, witness.one_time_pubkey, witness.spend_sig)) {
         out.error = "confidential input authorization invalid";
@@ -1460,13 +1478,10 @@ AnyTxValidationResult validate_tx_v2(const TxV2& tx, size_t tx_index_in_block, c
       out.error = "pubkey hash mismatch";
       return out;
     }
-    const auto msg = signing_message_for_input_v2(*chain_domain, tx, static_cast<std::uint32_t>(input_index));
-    if (!msg.has_value()) {
-      out.error = "sighash failed";
-      return out;
-    }
+    const auto msg =
+        signing_message_for_input_v2(*chain_domain, sighash_parts(), static_cast<std::uint32_t>(input_index));
     if (!consume_verify_budget(&verify_budget_remaining, 1, &out.error)) return out;
-    if (!crypto::ed25519_verify(*msg, sig, pub)) {
+    if (!crypto::ed25519_verify(msg, sig, pub)) {
       out.error = "signature invalid";
       return out;
     }
