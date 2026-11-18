@@ -2,14 +2,17 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 
 #include "common/socket_compat.hpp"
+#include "common/types.hpp"
 
 namespace finalis::lightserver {
 
@@ -37,8 +40,34 @@ bool looks_like_http_request(std::string_view first_bytes);
 std::optional<std::string> rewrite_request_head(const std::string& head, const std::string& header,
                                                 const std::string& client_ip);
 
-// Handles one connection on `fd` and closes it. `keep_running` is polled so a shutdown is not held up.
+// The client side of one proxied connection: the plain socket, or a Noise channel over it.
+class ClientChannel {
+ public:
+  using Clock = std::chrono::steady_clock;
+  virtual ~ClientChannel() = default;
+  // True when read() would return without waiting (bytes, end of stream or an error).
+  virtual bool wait_readable(std::uint32_t timeout_ms) = 0;
+  // >0 bytes read, 0 at the end of the stream, <0 on an error (including a bad Noise frame).
+  virtual long read(char* buf, std::size_t len, Clock::time_point deadline) = 0;
+  virtual bool write_all(const char* data, std::size_t len, Clock::time_point deadline) = 0;
+};
+
+// Forwards one HTTP request read from `client` to the lightserver and relays the answer. Does not
+// close anything; `deadline` bounds the whole exchange.
+void proxy_http_over(ClientChannel& client, const std::string& client_ip, const HttpProxyConfig& cfg,
+                     ClientChannel::Clock::time_point deadline, const std::function<bool()>& keep_running);
+
+// Handles one plain HTTP connection on `fd` and closes it. `keep_running` is polled so a shutdown is
+// not held up.
 void proxy_http_connection(net::SocketHandle fd, const std::string& client_ip, const HttpProxyConfig& cfg,
                            const std::function<bool()>& keep_running);
+
+// Handles one Noise NK connection on `fd` (it starts with noise::kWireMagic, still unread) and closes
+// it: the handshake with `static_private` (the X25519 form of the endpoint key) and `prologue`, then
+// one HTTP request inside the channel, as proxy_http_connection. Frames are a 2-byte big-endian
+// length and one Noise message. See docs/spec/LIGHTSERVER_NOISE.md.
+void serve_noise_connection(net::SocketHandle fd, const std::string& client_ip, const HttpProxyConfig& cfg,
+                            const std::array<std::uint8_t, 32>& static_private, const Bytes& prologue,
+                            const std::function<bool()>& keep_running);
 
 }  // namespace finalis::lightserver

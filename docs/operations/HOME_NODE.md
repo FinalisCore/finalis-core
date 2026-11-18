@@ -158,6 +158,8 @@ same port: they send it HTTP requests, which it passes to its lightserver, and i
 `http://<your address>:<P2P port>/rpc` to the network so they can find it. No other port has to be
 forwarded. Wallets do not need to trust your node: they check its answers against validator
 signatures. Only public read requests and transaction broadcasts are served, rate-limited per client.
+The app encrypts its requests to your node's announced key (Noise, no certificate needed), so
+nobody between the phone and your node can read them or answer in your node's place.
 
 A validator does not announce this (it would link its address to a public service) unless
 `ANNOUNCE_AS_VALIDATOR=1`. To turn it off: `PUBLIC_LIGHTSERVER=0` (node flag `--no-lightserver-on-p2p`).
@@ -174,5 +176,5 @@ A validator does not announce this (it would link its address to a public servic
 | `dialback-verified endpoint=...` | this node dialed a peer's announced address and found that peer there |
 | `dialback-unreachable endpoint=...` | a peer announced an address nobody answers on (closed port or wrong address) |
 | `dialback-mismatch endpoint=...` | a different node answers at an announced address; the address is not used |
-| `lightserver-on-p2p enabled port=...` | wallets can reach the lightserver through the P2P port (section 8) |
+| `lightserver-on-p2p enabled port=... noise=on` | wallets can reach the lightserver through the P2P port, plain or encrypted (section 8) |
 | `endpoint-announced url=http://...` | the node told the network where wallets can reach it |

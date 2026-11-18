@@ -27,6 +27,7 @@ Spec: `docs/spec/TWO_PHASE_FINALITY.md`. Model: `formal/two_phase_finality*.tla`
 | S2 | Slash evidence from another chain is rejected. | slash evidence validation | `test_slash_evidence_from_another_chain_is_rejected` |
 | S3 | A finality certificate's canonical hash does not depend on signature order. | certificate hashing | `test_canonical_finality_certificate_hash_is_deterministic_under_signature_reordering` |
 | S4 | Input signing messages (V1 spend, unbond, V2) are fixed bytes: a change invalidates every signature made with them. Their per-transaction parts are hashed once per transaction, so validation stays linear in the input count. | `tx_sighash_parts`, `signing_message_for_input*` (`src/utxo/validate.cpp`) | `test_input_signing_messages_are_unchanged_known_answers` |
+| S5 | The lightserver channel on the P2P port is Noise_NK_25519_ChaChaPoly_SHA256 byte for byte. Its responder key is the X25519 form of the announced endpoint key, and its prologue is `FINALIS-LIGHTSERVER-NOISE-V1 ‖ D`, so only that key's holder on this chain completes a handshake. A failed handshake or frame ends the connection. Not consensus; wallets depend on it. | `src/lightserver/noise_nk.cpp`, `serve_noise_connection` (`src/lightserver/http_proxy.cpp`) | `test_lightserver_noise_nk_matches_the_cacophony_vector`, `test_lightserver_noise_rejects_wrong_key_network_or_tampering`, `test_lightserver_is_served_on_the_p2p_port_and_announced_once_reachable` |
 
 ## Leader randomness (VRF)
 | # | Invariant | Enforced in | Test |
