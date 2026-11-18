@@ -423,9 +423,9 @@ bool Node::init() {
     p2p_.set_on_event([this](int peer_id, p2p::PeerManager::PeerEventType type, const std::string& detail) {
       on_peer_event(peer_id, type, detail);
     });
-    if (lightserver_on_p2p_active()) {
+    if (const auto upstream = lightserver_proxy_upstream(); upstream && lightserver_on_p2p_active()) {
       lightserver::HttpProxyConfig proxy;
-      proxy.upstream_host = *lightserver_proxy_upstream();
+      proxy.upstream_host = *upstream;
       proxy.upstream_port = cfg_.lightserver_port;
       proxy.client_ip_header =
           cfg_.lightserver_client_ip_header.empty() ? net::kDefaultClientIpHeader : cfg_.lightserver_client_ip_header;
@@ -647,10 +647,10 @@ bool Node::start_lightserver_child() {
   }
   // The P2P-port proxy names each client in the client-IP header, so the lightserver must trust it.
   std::string trusted_proxy = cfg_.lightserver_trusted_proxy;
-  if (lightserver_on_p2p_active()) {
-    const std::string upstream = *lightserver_proxy_upstream() + "/32";
+  if (const auto host = lightserver_proxy_upstream(); host && lightserver_on_p2p_active()) {
+    const std::string upstream = *host + "/32";
     const auto listed = net::parse_ipv4_cidr_list(trusted_proxy.empty() ? upstream : trusted_proxy);
-    const bool covered = listed.has_value() && net::ipv4_in_cidrs(*lightserver_proxy_upstream(), *listed);
+    const bool covered = listed.has_value() && net::ipv4_in_cidrs(*host, *listed);
     if (!covered) trusted_proxy = trusted_proxy.empty() ? upstream : trusted_proxy + "," + upstream;
   }
   if (!trusted_proxy.empty()) {
