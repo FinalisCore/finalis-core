@@ -151,6 +151,17 @@ there (log line `dialback-verified` on their side). Your node keeps connecting o
 before. Only nodes that have IPv6 themselves can dial you; the rest still reach you through the
 connections you open.
 
+## 8. Serving wallets
+
+Once other nodes connect in (step 2 says `reachable`), your node also serves wallets and apps on the
+same port: they send it HTTP requests, which it passes to its lightserver, and it announces
+`http://<your address>:<P2P port>/rpc` to the network so they can find it. No other port has to be
+forwarded. Wallets do not need to trust your node: they check its answers against validator
+signatures. Only public read requests and transaction broadcasts are served, rate-limited per client.
+
+A validator does not announce this (it would link its address to a public service) unless
+`ANNOUNCE_AS_VALIDATOR=1`. To turn it off: `PUBLIC_LIGHTSERVER=0` (node flag `--no-lightserver-on-p2p`).
+
 ## Log lines
 
 | log line | meaning |
@@ -163,3 +174,5 @@ connections you open.
 | `dialback-verified endpoint=...` | this node dialed a peer's announced address and found that peer there |
 | `dialback-unreachable endpoint=...` | a peer announced an address nobody answers on (closed port or wrong address) |
 | `dialback-mismatch endpoint=...` | a different node answers at an announced address; the address is not used |
+| `lightserver-on-p2p enabled port=...` | wallets can reach the lightserver through the P2P port (section 8) |
+| `endpoint-announced url=http://...` | the node told the network where wallets can reach it |

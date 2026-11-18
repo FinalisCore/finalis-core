@@ -27,6 +27,7 @@
 #include <string_view>
 
 #ifndef _WIN32
+#include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -34,6 +35,8 @@
 #endif
 
 #include "common/address.hpp"
+#include "common/trusted_proxy.hpp"
+#include "lightserver/http_proxy.hpp"
 #include "codec/bytes.hpp"
 #include "consensus/canonical_derivation.hpp"
 #include "consensus/randomness.hpp"
@@ -420,6 +423,29 @@ bool Node::init() {
     p2p_.set_on_event([this](int peer_id, p2p::PeerManager::PeerEventType type, const std::string& detail) {
       on_peer_event(peer_id, type, detail);
     });
+    if (lightserver_on_p2p_active()) {
+      lightserver::HttpProxyConfig proxy;
+      proxy.upstream_host = *lightserver_proxy_upstream();
+      proxy.upstream_port = cfg_.lightserver_port;
+      proxy.client_ip_header =
+          cfg_.lightserver_client_ip_header.empty() ? net::kDefaultClientIpHeader : cfg_.lightserver_client_ip_header;
+      p2p_.set_foreign_connection_handler(
+          [proxy](net::SocketHandle fd, const std::string& ip, const std::string& first_bytes,
+                  const std::function<bool()>& keep_running) {
+            if (!lightserver::looks_like_http_request(first_bytes)) return false;
+            lightserver::proxy_http_connection(fd, ip, proxy, keep_running);
+            return true;
+          });
+      log_line("lightserver-on-p2p enabled port=" + std::to_string(cfg_.p2p_port) + " upstream=" + proxy.upstream_host +
+               ":" + std::to_string(cfg_.lightserver_port) +
+               " (HTTP requests to the P2P port reach this node's lightserver; --no-lightserver-on-p2p disables)");
+      if (!lightserver_is_public()) {
+        log_line("lightserver-on-p2p note: the lightserver is bound to " + cfg_.lightserver_bind +
+                 " but answers public requests through the P2P port");
+      }
+    } else if (cfg_.lightserver_on_p2p && cfg_.lightserver_mode != LightserverLaunchMode::Disabled && cfg_.listen) {
+      log_line("lightserver-on-p2p disabled reason=lightserver-bind-not-reachable-by-ipv4 bind=" + cfg_.lightserver_bind);
+    }
     // An outbound-only node with a bundled lightserver still listens on loopback: the lightserver
     // relays broadcast_tx over P2P to 127.0.0.1:p2p_port, and without a listener every send fails.
     const bool loopback_relay_listener = !cfg_.listen && cfg_.lightserver_mode != LightserverLaunchMode::Disabled;
@@ -552,6 +578,10 @@ bool Node::start_lightserver_child() {
     log_line("lightserver disabled mode=disabled");
     return true;
   }
+  if (!cfg_.spawn_lightserver_child) {
+    log_line("lightserver child not started (test)");
+    return true;
+  }
 
   {
     std::lock_guard<std::mutex> lk(lightserver_mu_);
@@ -615,9 +645,17 @@ bool Node::start_lightserver_child() {
     args.push_back("--admin-socket");
     args.push_back(cfg_.lightserver_admin_socket);
   }
-  if (!cfg_.lightserver_trusted_proxy.empty()) {
+  // The P2P-port proxy names each client in the client-IP header, so the lightserver must trust it.
+  std::string trusted_proxy = cfg_.lightserver_trusted_proxy;
+  if (lightserver_on_p2p_active()) {
+    const std::string upstream = *lightserver_proxy_upstream() + "/32";
+    const auto listed = net::parse_ipv4_cidr_list(trusted_proxy.empty() ? upstream : trusted_proxy);
+    const bool covered = listed.has_value() && net::ipv4_in_cidrs(*lightserver_proxy_upstream(), *listed);
+    if (!covered) trusted_proxy = trusted_proxy.empty() ? upstream : trusted_proxy + "," + upstream;
+  }
+  if (!trusted_proxy.empty()) {
     args.push_back("--trusted-proxy");
-    args.push_back(cfg_.lightserver_trusted_proxy);
+    args.push_back(trusted_proxy);
   }
   if (!cfg_.lightserver_client_ip_header.empty()) {
     args.push_back("--client-ip-header");
@@ -822,6 +860,19 @@ std::string Node::lightserver_binary_path(bool* sibling_found) const {
   }
   return "finalis-lightserver";
 #endif
+}
+
+std::optional<std::string> Node::lightserver_proxy_upstream() const {
+  const auto& bind = cfg_.lightserver_bind;
+  if (bind.empty() || bind == "0.0.0.0" || bind == "::" || bind == "localhost") return std::string("127.0.0.1");
+  in_addr a4{};
+  if (::inet_pton(AF_INET, bind.c_str(), &a4) == 1) return bind;
+  return std::nullopt;  // a specific IPv6 address: the proxy dials IPv4 only
+}
+
+bool Node::lightserver_on_p2p_active() const {
+  return cfg_.lightserver_on_p2p && cfg_.lightserver_mode != LightserverLaunchMode::Disabled && !cfg_.disable_p2p &&
+         cfg_.listen && lightserver_proxy_upstream().has_value();
 }
 
 bool Node::lightserver_is_public() const {

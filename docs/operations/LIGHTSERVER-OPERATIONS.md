@@ -130,14 +130,24 @@ does. Behind a Cloudflare tunnel, which passes client headers through, use
 A node can announce its lightserver to the network so wallets, the CLI and apps find it without
 editing `SEEDS.json` (`src/p2p/endpoints.hpp`; not consensus):
 
-- `finalis-node --public-lightserver-url <http(s)://host[:port]/...rpc>`. `scripts/start.sh` sets it
-  by default from the host's public IPv4 (`PUBLIC_LIGHTSERVER=auto`; it asks api.ipify.org,
-  ifconfig.me or icanhazip.com), or from `PUBLIC_LIGHTSERVER_URL`; `PUBLIC_LIGHTSERVER=0` announces
-  nothing. A joiner that announces also gets its lightserver port opened in the firewall.
+- **On the P2P port, by default.** A node that runs its lightserver also answers HTTP on its P2P
+  port: an inbound connection whose first bytes are an HTTP request line (not the network magic) is
+  proxied to the local lightserver (`src/lightserver/http_proxy.cpp`), one request per connection,
+  with the client's address in the client-IP header (any copy the client sent is removed; the node
+  adds the proxy address to the lightserver's `--trusted-proxy`, so rate limits apply to the real
+  client). P2P peers on the port are unaffected: a dialing peer sends its VERSION first. Admin
+  methods stay on the admin socket. Once other nodes connect in (`inbound-reachability
+  state=reachable`), the node announces `http://<advertised endpoint>/rpc`, without the self-check
+  below: those connections already proved the address. So a home node needs only its P2P port
+  forwarded. The lightserver is reachable this way even when bound to 127.0.0.1 (logged at
+  startup). `--no-lightserver-on-p2p` (`PUBLIC_LIGHTSERVER=0` in `scripts/start.sh`) turns both off.
+- `finalis-node --public-lightserver-url <http(s)://host[:port]/...rpc>` announces another URL
+  instead, e.g. an HTTPS name (`PUBLIC_LIGHTSERVER_URL`, or `PUBLIC_HTTPS=1` below). A joiner that
+  announces such a URL also gets its lightserver port opened in the firewall.
 - The announcement is signed with a key derived one way from the node key, so it does not reveal a
   validator identity, and it is bound to the chain. Its lightserver's `get_status` reports the key
   as `endpoint_pubkey`.
-- Before gossiping, the node fetches `get_status` from the URL itself and needs its own key back. A
+- Before gossiping a configured URL, the node fetches `get_status` from it and needs its own key back. A
   machine behind NAT without port forwarding, or a URL that reaches another server, is not
   announced (`endpoint-self-check-failed` in the log; retried every 10 min).
 - A registered validator does not announce (`endpoint-withdrawn reason=local-validator`): a

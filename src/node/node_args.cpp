@@ -192,6 +192,8 @@ static std::optional<NodeConfig> parse_args_unchecked(int argc, char** argv, std
       cfg.public_lightserver_url = *v;
     } else if (a == "--announce-endpoint-as-validator") {
       cfg.announce_endpoint_as_validator = true;
+    } else if (a == "--no-lightserver-on-p2p") {
+      cfg.lightserver_on_p2p = false;
     } else if (a == "--lightserver-client-ip-header") {
       auto v = next(a);
       if (!v || !net::is_http_header_name(*v)) return std::nullopt;

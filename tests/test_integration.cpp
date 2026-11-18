@@ -38,7 +38,9 @@
 #include "common/socket_compat.hpp"
 #include "crypto/ed25519.hpp"
 #include "crypto/hash.hpp"
+#include "lightserver/client.hpp"
 #include "lightserver/server.hpp"
+#include "common/trusted_proxy.hpp"
 #include "wallet/confidential_builder.hpp"
 #include "wallet/light_verifier.hpp"
 #include "wallet/verified_balance.hpp"
@@ -6952,6 +6954,135 @@ TEST(test_inbound_reachability_reports_not_seen_until_a_peer_dials_in) {
   }
   // The inbound handshake proves the endpoint after the peer has gone.
   ASSERT_EQ(a.inbound_reachability_for_test(), std::string("reachable"));
+  a.stop();
+}
+
+// Home nodes serve wallets through the port they already forward: an HTTP request to the P2P port
+// reaches the node's lightserver, P2P peers on that port are unaffected, and once a peer has dialed in
+// the node announces http://<advertised endpoint>/rpc without a self-check.
+TEST(test_lightserver_is_served_on_the_p2p_port_and_announced_once_reachable) {
+  const std::string base = unique_test_base("/tmp/finalis_it_lightserver_on_p2p");
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  const std::uint16_t port_a = reserve_test_port();
+  const std::uint16_t port_b = reserve_test_port();
+  const std::uint16_t port_ls = reserve_test_port();
+  ASSERT_TRUE(port_a != 0 && port_b != 0 && port_ls != 0 && port_a != port_b && port_ls != port_a && port_ls != port_b);
+  auto make_cfg = [&](int id, std::uint16_t port) {
+    auto cfg = single_node_cfg(base + "/n" + std::to_string(id), 1);
+    cfg.node_id = id;
+    cfg.genesis_path = base + "/genesis.json";
+    cfg.disable_p2p = false;
+    cfg.listen = true;
+    cfg.bind_ip = "127.0.0.1";
+    cfg.p2p_port = port;
+    cfg.dns_seeds = false;
+    cfg.network.default_seeds.clear();
+    cfg.nat_pmp_enabled = false;
+    cfg.upnp_igd_enabled = false;
+    cfg.stun_servers.clear();
+    return cfg;
+  };
+  auto cfg_a = make_cfg(1, port_a);
+  cfg_a.public_mode = true;
+  cfg_a.external_endpoint = "203.0.113.7:" + std::to_string(port_a);
+  cfg_a.inbound_reachability_grace_ms = 1500;
+  cfg_a.lightserver_mode = node::LightserverLaunchMode::Explicit;
+  cfg_a.lightserver_bind = "127.0.0.1";
+  cfg_a.lightserver_port = port_ls;
+  cfg_a.spawn_lightserver_child = false;  // served below, as the child would be
+  cfg_a.announce_endpoint_as_validator = true;  // node a is the genesis validator
+  ASSERT_TRUE(write_mainnet_genesis_file(cfg_a.genesis_path, 1));
+  keystore::ValidatorKey key;
+  std::string kerr;
+  ASSERT_TRUE(keystore::create_validator_keystore(cfg_a.validator_key_file, cfg_a.validator_passphrase, "mainnet",
+                                                  "sc", deterministic_seed_for_node_id(0), &key, &kerr));
+  node::Node a(cfg_a);
+  ASSERT_TRUE(a.init());
+  a.set_loopback_inbound_counts_for_test(true);
+  a.start();
+
+  lightserver::Config lcfg;
+  lcfg.db_path = cfg_a.db_path;
+  lcfg.bind_ip = "127.0.0.1";
+  lcfg.port = port_ls;
+  lcfg.max_committee = 1;
+  lcfg.tx_relay_host = "127.0.0.1";
+  lcfg.tx_relay_port = port_a;
+  lcfg.trusted_proxies = *net::parse_ipv4_cidr_list("127.0.0.1/32");
+  lightserver::Server ls(lcfg);
+  ASSERT_TRUE(ls.init());
+  ASSERT_TRUE(ls.start());
+
+  const std::string url = "http://127.0.0.1:" + std::to_string(port_a) + "/rpc";
+  std::string err;
+  std::optional<lightserver::RpcStatusView> status;
+  ASSERT_TRUE(wait_for([&]() { return (status = lightserver::rpc_get_status(url, &err)).has_value(); }, ci_timeout_seconds(10)));
+  ASSERT_EQ(status->chain.network_name, cfg_a.network.name);
+  ASSERT_EQ(a.own_endpoint_for_test(), std::nullopt);  // not announced before any peer has dialed in
+
+  auto cfg_b = make_cfg(2, port_b);
+  cfg_b.peers.push_back("127.0.0.1:" + std::to_string(port_a));
+  ASSERT_TRUE(keystore::create_validator_keystore(cfg_b.validator_key_file, cfg_b.validator_passphrase, "mainnet",
+                                                  "sc", deterministic_seed_for_node_id(1), &key, &kerr));
+  {
+    node::Node b(cfg_b);
+    ASSERT_TRUE(b.init());
+    b.start();
+    ASSERT_TRUE(wait_for([&]() { return b.status().established_peers >= 1; }, ci_timeout_seconds(20)));
+    // P2P and HTTP share the port at the same time.
+    ASSERT_TRUE(lightserver::rpc_get_status(url, &err).has_value());
+    const std::string expected = "http://203.0.113.7:" + std::to_string(port_a) + "/rpc";
+    ASSERT_TRUE(wait_for([&]() { return a.own_endpoint_for_test() == std::make_optional(std::make_pair(expected, true)); },
+                         ci_timeout_seconds(20)));
+    b.stop();
+  }
+  ls.stop();
+  a.stop();
+}
+
+TEST(test_lightserver_on_p2p_port_can_be_turned_off) {
+  const std::string base = unique_test_base("/tmp/finalis_it_lightserver_on_p2p_off");
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  const std::uint16_t port_a = reserve_test_port();
+  const std::uint16_t port_ls = reserve_test_port();
+  ASSERT_TRUE(port_a != 0 && port_ls != 0 && port_a != port_ls);
+  auto cfg = single_node_cfg(base + "/n1", 1);
+  cfg.genesis_path = base + "/genesis.json";
+  cfg.disable_p2p = false;
+  cfg.listen = true;
+  cfg.bind_ip = "127.0.0.1";
+  cfg.p2p_port = port_a;
+  cfg.dns_seeds = false;
+  cfg.network.default_seeds.clear();
+  cfg.nat_pmp_enabled = false;
+  cfg.upnp_igd_enabled = false;
+  cfg.stun_servers.clear();
+  cfg.lightserver_mode = node::LightserverLaunchMode::Explicit;
+  cfg.lightserver_port = port_ls;
+  cfg.spawn_lightserver_child = false;
+  cfg.lightserver_on_p2p = false;
+  ASSERT_TRUE(write_mainnet_genesis_file(cfg.genesis_path, 1));
+  keystore::ValidatorKey key;
+  std::string kerr;
+  ASSERT_TRUE(keystore::create_validator_keystore(cfg.validator_key_file, cfg.validator_passphrase, "mainnet", "sc",
+                                                  deterministic_seed_for_node_id(0), &key, &kerr));
+  node::Node a(cfg);
+  ASSERT_TRUE(a.init());
+  a.start();
+  lightserver::Config lcfg;
+  lcfg.db_path = cfg.db_path;
+  lcfg.bind_ip = "127.0.0.1";
+  lcfg.port = port_ls;
+  lcfg.max_committee = 1;
+  lightserver::Server ls(lcfg);
+  ASSERT_TRUE(ls.init());
+  ASSERT_TRUE(ls.start());
+  std::string err;
+  ASSERT_TRUE(lightserver::rpc_get_status("http://127.0.0.1:" + std::to_string(port_ls) + "/rpc", &err).has_value());
+  ASSERT_TRUE(!lightserver::rpc_get_status("http://127.0.0.1:" + std::to_string(port_a) + "/rpc", &err).has_value());
+  ls.stop();
   a.stop();
 }
 

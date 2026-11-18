@@ -599,6 +599,12 @@ bool Node::self_endpoint_suppressed_for_test(const std::string& host, std::uint1
 
 std::optional<p2p::NetAddress> Node::advertised_endpoint_for_test() const { return current_advertised_endpoint(); }
 
+std::optional<std::pair<std::string, bool>> Node::own_endpoint_for_test() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!own_endpoint_.has_value()) return std::nullopt;
+  return std::make_pair(own_endpoint_->url, own_endpoint_verified_);
+}
+
 bool Node::addrman_contains_for_test(const p2p::NetAddress& addr) const {
   std::lock_guard<std::mutex> lk(mu_);
   for (const auto& a : addrman_.all()) {

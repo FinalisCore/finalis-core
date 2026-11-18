@@ -99,6 +99,12 @@ struct NodeConfig {
   std::string public_lightserver_url;
   // Announce it even while this node is a registered validator (off by default; see node_endpoints.cpp).
   bool announce_endpoint_as_validator{false};
+  // Serve the lightserver (when it runs) on the P2P port too: an HTTP request there is proxied to it.
+  // Announced as http://<advertised endpoint>/rpc once peers are seen connecting in, unless
+  // public_lightserver_url names another URL. --no-lightserver-on-p2p turns it off.
+  bool lightserver_on_p2p{true};
+  // Tests: false starts no lightserver child; the test serves lightserver_port itself.
+  bool spawn_lightserver_child{true};
   std::vector<std::string> peers;
   std::vector<std::string> seeds;
   std::string db_path{"~/.finalis/mainnet"};
@@ -420,6 +426,8 @@ class Node {
   bool endpoint_is_obvious_self_for_test(const std::string& host, std::uint16_t port) const;
   bool self_endpoint_suppressed_for_test(const std::string& host, std::uint16_t port) const;
   std::optional<p2p::NetAddress> advertised_endpoint_for_test() const;
+  // URL of this node's own lightserver announcement, and whether it is being gossiped.
+  std::optional<std::pair<std::string, bool>> own_endpoint_for_test() const;
   // Loopback peers count as public for the inbound reachability check (tests run on 127.0.0.1).
   void set_loopback_inbound_counts_for_test(bool on);
   bool addrman_contains_for_test(const p2p::NetAddress& addr) const;
@@ -945,6 +953,11 @@ class Node {
   std::string lightserver_mode_name() const;
   std::string lightserver_binary_path(bool* sibling_found = nullptr) const;
   bool lightserver_is_public() const;
+  // Where the P2P-port proxy reaches the lightserver (an IPv4 literal); nullopt: it cannot.
+  std::optional<std::string> lightserver_proxy_upstream() const;
+  bool lightserver_on_p2p_active() const;
+  // http://<advertised endpoint>/rpc once inbound reachability is proven for that endpoint.
+  std::optional<std::string> auto_lightserver_url_locked() const;
   void arm_round0_deadline_locked(std::uint64_t now_ms);
 
   std::uint64_t now_unix() const;
