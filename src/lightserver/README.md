@@ -19,6 +19,10 @@
 - Through the node's P2P port (`http_proxy.{hpp,cpp}`): the node hands HTTP connections on that port
   to `proxy_http_connection`, which forwards one request to the lightserver with the client's
   address in the client-IP header (client copies removed). See LIGHTSERVER-OPERATIONS.md 3.3.
+- Encrypted through the P2P port (`noise_nk.{hpp,cpp}`, `serve_noise_connection`): Noise NK
+  against the X25519 form of the announced endpoint key, prologue bound to the chain domain, then
+  the same one-request HTTP proxy inside the channel. See
+  [docs/spec/LIGHTSERVER_NOISE.md](../../docs/spec/LIGHTSERVER_NOISE.md).
 - Connections are served by a bounded worker pool (4-8 threads, queue of 64); a full queue gets
   HTTP 503 with `Retry-After`.
 - Public rate limits (token buckets): 100 req/min per IP, `broadcast_tx` 10/min per IP, 1000/min

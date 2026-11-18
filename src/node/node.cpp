@@ -37,6 +37,7 @@
 #include "common/address.hpp"
 #include "common/trusted_proxy.hpp"
 #include "lightserver/http_proxy.hpp"
+#include "lightserver/noise_nk.hpp"
 #include "codec/bytes.hpp"
 #include "consensus/canonical_derivation.hpp"
 #include "consensus/randomness.hpp"
@@ -429,16 +430,39 @@ bool Node::init() {
       proxy.upstream_port = cfg_.lightserver_port;
       proxy.client_ip_header =
           cfg_.lightserver_client_ip_header.empty() ? net::kDefaultClientIpHeader : cfg_.lightserver_client_ip_header;
+      // Wallets that know the announced endpoint key reach the lightserver through Noise NK
+      // (docs/spec/LIGHTSERVER_NOISE.md); the key is the X25519 form of that endpoint key.
+      struct NoiseKey {
+        lightserver::noise::Key32 static_private{};
+        Bytes prologue;
+        ~NoiseKey() { crypto::secure_wipe(static_private); }
+      };
+      std::shared_ptr<const NoiseKey> noise_key;
+      if (endpoint_key_.has_value()) {
+        if (auto priv = lightserver::noise::x25519_private_from_ed25519_seed(endpoint_key_->private_key)) {
+          auto k = std::make_shared<NoiseKey>();
+          k->static_private = *priv;
+          k->prologue = lightserver::noise::prologue_for(consensus_domain_);
+          crypto::secure_wipe(*priv);
+          noise_key = std::move(k);
+        }
+      }
       p2p_.set_foreign_connection_handler(
-          [proxy](net::SocketHandle fd, const std::string& ip, const std::string& first_bytes,
-                  const std::function<bool()>& keep_running) {
+          [proxy, noise_key](net::SocketHandle fd, const std::string& ip, const std::string& first_bytes,
+                             const std::function<bool()>& keep_running) {
+            if (noise_key && first_bytes == lightserver::noise::kWireMagic) {
+              lightserver::serve_noise_connection(fd, ip, proxy, noise_key->static_private, noise_key->prologue,
+                                                  keep_running);
+              return true;
+            }
             if (!lightserver::looks_like_http_request(first_bytes)) return false;
             lightserver::proxy_http_connection(fd, ip, proxy, keep_running);
             return true;
           });
       log_line("lightserver-on-p2p enabled port=" + std::to_string(cfg_.p2p_port) + " upstream=" + proxy.upstream_host +
-               ":" + std::to_string(cfg_.lightserver_port) +
-               " (HTTP requests to the P2P port reach this node's lightserver; --no-lightserver-on-p2p disables)");
+               ":" + std::to_string(cfg_.lightserver_port) + " noise=" + (noise_key ? "on" : "off") +
+               " (HTTP and Noise requests to the P2P port reach this node's lightserver; --no-lightserver-on-p2p "
+               "disables)");
       if (!lightserver_is_public()) {
         log_line("lightserver-on-p2p note: the lightserver is bound to " + cfg_.lightserver_bind +
                  " but answers public requests through the P2P port");

@@ -2,6 +2,8 @@
 
 #include "lightserver/http_proxy.hpp"
 
+#include "lightserver/noise_nk.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -79,14 +81,6 @@ bool send_all(net::SocketHandle fd, const char* data, std::size_t len, Clock::ti
     len -= static_cast<std::size_t>(n);
   }
   return true;
-}
-
-void send_status(net::SocketHandle fd, int code, const char* reason, Clock::time_point deadline) {
-  const std::string body = std::string("{\"error\":\"") + reason + "\"}";
-  const std::string resp = "HTTP/1.1 " + std::to_string(code) + " " + reason +
-                           "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
-                           "\r\nConnection: close\r\n\r\n" + body;
-  (void)send_all(fd, resp.data(), resp.size(), deadline);
 }
 
 net::SocketHandle connect_upstream(const HttpProxyConfig& cfg, Clock::time_point deadline) {
@@ -168,35 +162,162 @@ std::optional<std::string> rewrite_request_head(const std::string& head, const s
   return out;
 }
 
-void proxy_http_connection(net::SocketHandle fd, const std::string& client_ip, const HttpProxyConfig& cfg,
-                           const std::function<bool()>& keep_running) {
-  const auto deadline = Clock::now() + std::chrono::milliseconds(cfg.deadline_ms);
+namespace {
+
+void send_status(ClientChannel& client, int code, const char* reason, Clock::time_point deadline) {
+  const std::string body = std::string("{\"error\":\"") + reason + "\"}";
+  const std::string resp = "HTTP/1.1 " + std::to_string(code) + " " + reason +
+                           "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+                           "\r\nConnection: close\r\n\r\n" + body;
+  (void)client.write_all(resp.data(), resp.size(), deadline);
+}
+
+class PlainChannel final : public ClientChannel {
+ public:
+  explicit PlainChannel(net::SocketHandle fd) : fd_(fd) {}
+  bool wait_readable(std::uint32_t timeout_ms) override { return net::wait_readable(fd_, timeout_ms); }
+  long read(char* buf, std::size_t len, Clock::time_point) override {
+    return static_cast<long>(::recv(fd_, buf, static_cast<int>(std::min<std::size_t>(len, 1 << 20)), 0));
+  }
+  bool write_all(const char* data, std::size_t len, Clock::time_point deadline) override {
+    return send_all(fd_, data, len, deadline);
+  }
+
+ private:
+  net::SocketHandle fd_;
+};
+
+// Reads exactly `len` bytes before the deadline.
+bool recv_exact(net::SocketHandle fd, std::uint8_t* out, std::size_t len, Clock::time_point deadline,
+                const std::function<bool()>& keep_running) {
+  while (len > 0) {
+    if (!wait_readable_until(fd, deadline, keep_running)) return false;
+    const auto n = ::recv(fd, reinterpret_cast<char*>(out), static_cast<int>(len), 0);
+    if (n <= 0) return false;
+    out += n;
+    len -= static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
+// One frame: a 2-byte big-endian length, then that many bytes. nullopt at the end of the stream or
+// on a short read.
+std::optional<Bytes> recv_frame(net::SocketHandle fd, Clock::time_point deadline,
+                                const std::function<bool()>& keep_running) {
+  std::array<std::uint8_t, 2> len_be{};
+  if (!recv_exact(fd, len_be.data(), len_be.size(), deadline, keep_running)) return std::nullopt;
+  const std::size_t len = (static_cast<std::size_t>(len_be[0]) << 8) | len_be[1];
+  Bytes out(len);
+  if (len > 0 && !recv_exact(fd, out.data(), len, deadline, keep_running)) return std::nullopt;
+  return out;
+}
+
+bool send_frame(net::SocketHandle fd, const Bytes& msg, Clock::time_point deadline) {
+  if (msg.size() > noise::kMaxMessageLen) return false;
+  Bytes out;
+  out.reserve(msg.size() + 2);
+  out.push_back(static_cast<std::uint8_t>(msg.size() >> 8));
+  out.push_back(static_cast<std::uint8_t>(msg.size() & 0xff));
+  out.insert(out.end(), msg.begin(), msg.end());
+  return send_all(fd, reinterpret_cast<const char*>(out.data()), out.size(), deadline);
+}
+
+// HTTP bytes inside Noise transport messages, one message per frame.
+class NoiseChannel final : public ClientChannel {
+ public:
+  NoiseChannel(net::SocketHandle fd, const noise::CipherState& send, const noise::CipherState& recv,
+               const std::function<bool()>& keep_running)
+      : fd_(fd), send_(send), recv_(recv), keep_running_(keep_running) {}
+
+  bool wait_readable(std::uint32_t timeout_ms) override {
+    return pos_ < plain_.size() || failed_ || net::wait_readable(fd_, timeout_ms);
+  }
+
+  long read(char* buf, std::size_t len, Clock::time_point deadline) override {
+    if (failed_) return -1;
+    while (pos_ >= plain_.size()) {
+      std::array<std::uint8_t, 2> peek{};
+      // A clean end of stream only between frames.
+      if (!wait_readable_until(fd_, deadline, keep_running_)) return -1;
+      const auto n = ::recv(fd_, reinterpret_cast<char*>(peek.data()), 1, 0);
+      if (n == 0) return 0;
+      if (n < 0 || !recv_exact(fd_, peek.data() + 1, 1, deadline, keep_running_)) return fail();
+      const std::size_t flen = (static_cast<std::size_t>(peek[0]) << 8) | peek[1];
+      Bytes ct(flen);
+      if (flen > 0 && !recv_exact(fd_, ct.data(), flen, deadline, keep_running_)) return fail();
+      auto pt = recv_.decrypt_with_ad({}, ct);
+      if (!pt) return fail();
+      plain_ = std::move(*pt);
+      pos_ = 0;
+    }
+    const auto n = std::min(len, plain_.size() - pos_);
+    std::memcpy(buf, plain_.data() + pos_, n);
+    pos_ += n;
+    return static_cast<long>(n);
+  }
+
+  bool write_all(const char* data, std::size_t len, Clock::time_point deadline) override {
+    while (len > 0) {
+      const auto chunk = std::min(len, noise::kMaxPlaintextLen);
+      const auto ct = send_.encrypt_with_ad({}, Bytes(data, data + chunk));
+      if (!ct || !send_frame(fd_, *ct, deadline)) return false;
+      data += chunk;
+      len -= chunk;
+    }
+    return true;
+  }
+
+ private:
+  long fail() {
+    failed_ = true;
+    return -1;
+  }
+
+  net::SocketHandle fd_;
+  noise::CipherState send_;
+  noise::CipherState recv_;
+  const std::function<bool()>& keep_running_;
+  Bytes plain_;
+  std::size_t pos_{0};
+  bool failed_{false};
+};
+
+}  // namespace
+
+void proxy_http_over(ClientChannel& client, const std::string& client_ip, const HttpProxyConfig& cfg,
+                     Clock::time_point deadline, const std::function<bool()>& keep_running) {
   std::string buffered;
   std::array<char, 16 * 1024> buf{};
   std::size_t head_end = std::string::npos;
   while ((head_end = buffered.find("\r\n\r\n")) == std::string::npos) {
     if (buffered.size() > cfg.max_request_head_bytes) {
-      send_status(fd, 431, "Request Header Fields Too Large", deadline);
-      return close_fd(fd);
+      send_status(client, 431, "Request Header Fields Too Large", deadline);
+      return;
     }
-    if (!wait_readable_until(fd, deadline, keep_running)) return close_fd(fd);
-    const auto n = ::recv(fd, buf.data(), static_cast<int>(buf.size()), 0);
-    if (n <= 0) return close_fd(fd);
+    bool ready = false;
+    while (!ready && keep_running()) {
+      const auto left = remaining_ms(deadline);
+      if (left == 0) return;
+      ready = client.wait_readable(std::min(left, kPollSliceMs));
+    }
+    if (!ready) return;
+    const auto n = client.read(buf.data(), buf.size(), deadline);
+    if (n <= 0) return;
     buffered.append(buf.data(), static_cast<std::size_t>(n));
   }
   if (head_end + 4 > cfg.max_request_head_bytes) {
-    send_status(fd, 431, "Request Header Fields Too Large", deadline);
-    return close_fd(fd);
+    send_status(client, 431, "Request Header Fields Too Large", deadline);
+    return;
   }
   const auto head = rewrite_request_head(buffered.substr(0, head_end + 4), cfg.client_ip_header, client_ip);
   if (!head.has_value()) {
-    send_status(fd, 400, "Bad Request", deadline);
-    return close_fd(fd);
+    send_status(client, 400, "Bad Request", deadline);
+    return;
   }
   const net::SocketHandle up = connect_upstream(cfg, deadline);
   if (!net::valid_socket(up)) {
-    send_status(fd, 503, "Service Unavailable", deadline);
-    return close_fd(fd);
+    send_status(client, 503, "Service Unavailable", deadline);
+    return;
   }
   std::size_t sent_up = head->size() + (buffered.size() - head_end - 4);
   bool ok = sent_up <= cfg.max_request_bytes && send_all(up, head->data(), head->size(), deadline) &&
@@ -212,12 +333,13 @@ void proxy_http_connection(net::SocketHandle fd, const std::string& client_ip, c
       const auto n = ::recv(up, buf.data(), static_cast<int>(buf.size()), 0);
       if (n <= 0) break;
       relayed += static_cast<std::size_t>(n);
-      if (relayed > cfg.max_response_bytes || !send_all(fd, buf.data(), static_cast<std::size_t>(n), deadline)) break;
+      if (relayed > cfg.max_response_bytes || !client.write_all(buf.data(), static_cast<std::size_t>(n), deadline)) break;
       continue;
     }
-    if (client_open && net::wait_readable(fd, slice)) {
-      const auto n = ::recv(fd, buf.data(), static_cast<int>(buf.size()), 0);
-      if (n <= 0) {
+    if (client_open && client.wait_readable(slice)) {
+      const auto n = client.read(buf.data(), buf.size(), deadline);
+      if (n < 0) break;
+      if (n == 0) {
         client_open = false;
         (void)net::shutdown_socket_write(up);
         continue;
@@ -227,6 +349,38 @@ void proxy_http_connection(net::SocketHandle fd, const std::string& client_ip, c
     }
   }
   close_fd(up);
+}
+
+void proxy_http_connection(net::SocketHandle fd, const std::string& client_ip, const HttpProxyConfig& cfg,
+                           const std::function<bool()>& keep_running) {
+  const auto deadline = Clock::now() + std::chrono::milliseconds(cfg.deadline_ms);
+  PlainChannel client(fd);
+  proxy_http_over(client, client_ip, cfg, deadline, keep_running);
+  close_fd(fd);
+}
+
+void serve_noise_connection(net::SocketHandle fd, const std::string& client_ip, const HttpProxyConfig& cfg,
+                            const std::array<std::uint8_t, 32>& static_private, const Bytes& prologue,
+                            const std::function<bool()>& keep_running) {
+  const auto deadline = Clock::now() + std::chrono::milliseconds(cfg.deadline_ms);
+  // The handshake, then one request inside the channel; any failure just closes the connection.
+  [&]() {
+    std::array<std::uint8_t, noise::kWireMagic.size()> magic{};
+    if (!recv_exact(fd, magic.data(), magic.size(), deadline, keep_running) ||
+        !std::equal(magic.begin(), magic.end(), noise::kWireMagic.begin())) {
+      return;
+    }
+    auto hs = noise::Handshake::responder(static_private, prologue);
+    if (!hs) return;
+    const auto m1 = recv_frame(fd, deadline, keep_running);
+    if (!m1 || !hs->read_message1(*m1)) return;
+    const auto m2 = hs->write_message2({});
+    if (!m2 || !send_frame(fd, *m2, deadline)) return;
+    const auto cs = hs->split();
+    if (!cs) return;
+    NoiseChannel client(fd, cs->first, cs->second, keep_running);
+    proxy_http_over(client, client_ip, cfg, deadline, keep_running);
+  }();
   close_fd(fd);
 }
 

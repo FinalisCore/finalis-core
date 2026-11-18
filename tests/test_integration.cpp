@@ -40,6 +40,8 @@
 #include "crypto/hash.hpp"
 #include "lightserver/client.hpp"
 #include "lightserver/server.hpp"
+#include "lightserver/noise_nk.hpp"
+#include "p2p/endpoints.hpp"
 #include "common/trusted_proxy.hpp"
 #include "wallet/confidential_builder.hpp"
 #include "wallet/light_verifier.hpp"
@@ -6957,6 +6959,76 @@ TEST(test_inbound_reachability_reports_not_seen_until_a_peer_dials_in) {
   a.stop();
 }
 
+// A wallet's request over Noise NK to a node's P2P port (docs/spec/LIGHTSERVER_NOISE.md): the full
+// decrypted HTTP response, or nullopt if the handshake or a frame failed.
+static std::optional<std::string> noise_http_post_for_test(std::uint16_t port, const lightserver::noise::Key32& server_pub,
+                                                           const Bytes& prologue, const std::string& body) {
+  namespace noise = lightserver::noise;
+  const net::SocketHandle fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(port);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    net::close_socket(fd);
+    return std::nullopt;
+  }
+  auto send_bytes = [&](const Bytes& b) { return ::send(fd, reinterpret_cast<const char*>(b.data()), b.size(), 0) == static_cast<ssize_t>(b.size()); };
+  auto frame = [](const Bytes& m) {
+    Bytes out{static_cast<std::uint8_t>(m.size() >> 8), static_cast<std::uint8_t>(m.size() & 0xff)};
+    out.insert(out.end(), m.begin(), m.end());
+    return out;
+  };
+  Bytes in;
+  auto fill = [&](std::size_t n) {
+    std::array<char, 4096> buf{};
+    while (in.size() < n) {
+      if (!net::wait_readable(fd, 10'000)) return false;
+      const auto r = ::recv(fd, buf.data(), buf.size(), 0);
+      if (r <= 0) return false;
+      in.insert(in.end(), buf.data(), buf.data() + r);
+    }
+    return true;
+  };
+  auto next_frame = [&]() -> std::optional<Bytes> {
+    if (!fill(2)) return std::nullopt;
+    const std::size_t len = (static_cast<std::size_t>(in[0]) << 8) | in[1];
+    if (!fill(2 + len)) return std::nullopt;
+    Bytes out(in.begin() + 2, in.begin() + 2 + static_cast<std::ptrdiff_t>(len));
+    in.erase(in.begin(), in.begin() + 2 + static_cast<std::ptrdiff_t>(len));
+    return out;
+  };
+  std::optional<std::string> result;
+  auto hs = noise::Handshake::initiator(server_pub, prologue);
+  Bytes hello(noise::kWireMagic.begin(), noise::kWireMagic.end());
+  const auto f1 = frame(*hs->write_message1({}));
+  hello.insert(hello.end(), f1.begin(), f1.end());
+  std::optional<Bytes> m2;
+  if (send_bytes(hello) && (m2 = next_frame()) && hs->read_message2(*m2)) {
+    auto cs = hs->split();
+    const std::string req = "POST /rpc HTTP/1.1\r\nHost: node\r\nContent-Type: application/json\r\nContent-Length: " +
+                            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    const auto ct = cs->first.encrypt_with_ad({}, Bytes(req.begin(), req.end()));
+    if (send_bytes(frame(*ct))) {
+      std::string resp;
+      for (;;) {
+        if (in.empty() && !fill(1)) break;  // the node closes after the answer
+        const auto f = next_frame();
+        if (!f) break;
+        const auto pt = cs->second.decrypt_with_ad({}, *f);
+        if (!pt) {
+          resp.clear();
+          break;
+        }
+        resp.append(pt->begin(), pt->end());
+      }
+      if (!resp.empty()) result = resp;
+    }
+  }
+  net::close_socket(fd);
+  return result;
+}
+
 // Home nodes serve wallets through the port they already forward: an HTTP request to the P2P port
 // reaches the node's lightserver, P2P peers on that port are unaffected, and once a peer has dialed in
 // the node announces http://<advertised endpoint>/rpc without a self-check.
@@ -6997,6 +7069,10 @@ TEST(test_lightserver_is_served_on_the_p2p_port_and_announced_once_reachable) {
   std::string kerr;
   ASSERT_TRUE(keystore::create_validator_keystore(cfg_a.validator_key_file, cfg_a.validator_passphrase, "mainnet",
                                                   "sc", deterministic_seed_for_node_id(0), &key, &kerr));
+  // What a wallet learns from the announcement: the endpoint key, derived from the node key.
+  const auto endpoint_kp = p2p::derive_endpoint_keypair(Bytes(key.privkey.begin(), key.privkey.end()));
+  ASSERT_TRUE(endpoint_kp.has_value());
+  const auto endpoint_x25519 = *lightserver::noise::x25519_public_from_ed25519(endpoint_kp->public_key);
   node::Node a(cfg_a);
   ASSERT_TRUE(a.init());
   a.set_loopback_inbound_counts_for_test(true);
@@ -7032,6 +7108,20 @@ TEST(test_lightserver_is_served_on_the_p2p_port_and_announced_once_reachable) {
     ASSERT_TRUE(wait_for([&]() { return b.status().established_peers >= 1; }, ci_timeout_seconds(20)));
     // P2P and HTTP share the port at the same time.
     ASSERT_TRUE(lightserver::rpc_get_status(url, &err).has_value());
+    // And Noise, pinned to the endpoint key alone: only that key's holder answers.
+    const std::string get_status = R"({"jsonrpc":"2.0","id":1,"method":"get_status","params":{}})";
+    const auto prologue = lightserver::noise::prologue_for(a.consensus_domain_for_test());
+    const auto sealed = noise_http_post_for_test(port_a, endpoint_x25519, prologue, get_status);
+    ASSERT_TRUE(sealed.has_value());
+    ASSERT_TRUE(sealed->rfind("HTTP/1.1 200", 0) == 0);
+    ASSERT_TRUE(sealed->find(cfg_a.network.name) != std::string::npos);
+    auto wrong = endpoint_x25519;
+    wrong[0] ^= 0x40;
+    ASSERT_TRUE(!noise_http_post_for_test(port_a, wrong, prologue, get_status).has_value());
+    Hash32 other_net = a.consensus_domain_for_test();
+    other_net[0] ^= 1;
+    ASSERT_TRUE(!noise_http_post_for_test(port_a, endpoint_x25519, lightserver::noise::prologue_for(other_net), get_status)
+                     .has_value());
     const std::string expected = "http://203.0.113.7:" + std::to_string(port_a) + "/rpc";
     ASSERT_TRUE(wait_for([&]() { return a.own_endpoint_for_test() == std::make_optional(std::make_pair(expected, true)); },
                          ci_timeout_seconds(20)));

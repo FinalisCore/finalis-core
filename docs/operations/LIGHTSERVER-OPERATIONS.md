@@ -141,6 +141,12 @@ editing `SEEDS.json` (`src/p2p/endpoints.hpp`; not consensus):
   below: those connections already proved the address. So a home node needs only its P2P port
   forwarded. The lightserver is reachable this way even when bound to 127.0.0.1 (logged at
   startup). `--no-lightserver-on-p2p` (`PUBLIC_LIGHTSERVER=0` in `scripts/start.sh`) turns both off.
+- **Encrypted, without a certificate.** The same port also accepts Noise NK
+  (`docs/spec/LIGHTSERVER_NOISE.md`): a wallet that knows the announced endpoint key sends `FNK1`,
+  runs the handshake against that key and sends its HTTP request inside the channel. Only the
+  node holding the key can read the request or answer it, so the app can use a home node's
+  `http://` endpoint without exposing which addresses it asks about. The startup line
+  `lightserver-on-p2p enabled ... noise=on` shows it is active; it needs no configuration.
 - `finalis-node --public-lightserver-url <http(s)://host[:port]/...rpc>` announces another URL
   instead, e.g. an HTTPS name (`PUBLIC_LIGHTSERVER_URL`, or `PUBLIC_HTTPS=1` below). A joiner that
   announces such a URL also gets its lightserver port opened in the firewall.
