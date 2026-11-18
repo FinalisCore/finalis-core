@@ -332,6 +332,7 @@ add_library(finalis_core
   src/node/node_validator_ops.cpp
   src/lightserver/client.cpp
   src/lightserver/server.cpp
+  src/lightserver/http_proxy.cpp
 )
 
 target_include_directories(finalis_core PUBLIC src)
@@ -622,6 +623,7 @@ add_executable(finalis-tests
   tests/test_storage_faults.cpp
   tests/support/storage_fault_injection.cpp
   tests/test_lightserver.cpp
+  tests/test_http_proxy.cpp
   tests/test_explorer.cpp
   tests/test_nodetest.cpp
 )

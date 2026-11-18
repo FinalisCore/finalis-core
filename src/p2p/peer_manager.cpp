@@ -2,7 +2,9 @@
 
 #include "p2p/peer_manager.hpp"
 
+#include <array>
 #include <chrono>
+#include <thread>
 #include <cerrno>
 #include <cstring>
 #include <exception>
@@ -191,6 +193,15 @@ void PeerManager::stop() {
   }
 
   if (accept_thread_.joinable()) accept_thread_.join();
+  // Classifier threads can still admit peers: join them before the peers are collected.
+  std::vector<ReaderThread> classify_threads;
+  {
+    std::lock_guard<std::mutex> lk(classify_threads_mu_);
+    classify_threads.swap(classify_threads_);
+  }
+  for (auto& t : classify_threads) {
+    if (t.thread.joinable()) t.thread.join();
+  }
 
   std::vector<std::shared_ptr<PeerConn>> peers;
   {
@@ -442,18 +453,8 @@ void PeerManager::accept_loop(net::SocketHandle listen_fd) {
       continue;
     }
     const auto peer_port = static_cast<std::uint16_t>(std::stoul(portbuf));
-    bool allowed = true;
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      std::size_t inbound = 0;
-      for (const auto& [_, p] : peers_) {
-        if (p->inbound) ++inbound;
-      }
-      if (inbound >= limits_.max_inbound) allowed = false;
-    }
-    if (!allowed) {
-      net::shutdown_socket(fd);
-      net::close_socket(fd);
+    if (!foreign_handler_) {
+      admit_inbound_peer(fd, ipbuf, peer_port);
       continue;
     }
     if (accept_filter_ && !accept_filter_(std::string(ipbuf))) {
@@ -461,8 +462,90 @@ void PeerManager::accept_loop(net::SocketHandle listen_fd) {
       net::close_socket(fd);
       continue;
     }
-    start_peer(fd, std::string(ipbuf) + ":" + std::to_string(peer_port), ipbuf, true);
+    std::lock_guard<std::mutex> lk(classify_threads_mu_);
+    // One address cannot hold the slots that P2P peers also pass through.
+    auto& from_ip = classifying_per_ip_[ipbuf];
+    if (classifying_.load() >= max_foreign_pending_ || from_ip >= kMaxForeignPendingPerIp) {
+      if (from_ip == 0) classifying_per_ip_.erase(ipbuf);
+      net::shutdown_socket(fd);
+      net::close_socket(fd);
+      continue;
+    }
+    ++from_ip;
+    classifying_.fetch_add(1);
+    for (auto it = classify_threads_.begin(); it != classify_threads_.end();) {
+      if (it->done->load()) {
+        if (it->thread.joinable()) it->thread.join();
+        it = classify_threads_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    classify_threads_.push_back(ReaderThread{std::thread([this, fd, ip = std::string(ipbuf), peer_port, done]() {
+                                               classify_inbound(fd, ip, peer_port);
+                                               {
+                                                 std::lock_guard<std::mutex> ip_lk(classify_threads_mu_);
+                                                 if (auto it = classifying_per_ip_.find(ip);
+                                                     it != classifying_per_ip_.end() && --it->second == 0) {
+                                                   classifying_per_ip_.erase(it);
+                                                 }
+                                               }
+                                               classifying_.fetch_sub(1);
+                                               done->store(true);
+                                             }),
+                                             done});
   }
+}
+
+void PeerManager::admit_inbound_peer(net::SocketHandle fd, const std::string& ip, std::uint16_t port) {
+  bool allowed = true;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::size_t inbound = 0;
+    for (const auto& [_, p] : peers_) {
+      if (p->inbound) ++inbound;
+    }
+    if (inbound >= limits_.max_inbound) allowed = false;
+  }
+  if (!allowed || (accept_filter_ && !accept_filter_(ip)) || !running_) {
+    net::shutdown_socket(fd);
+    net::close_socket(fd);
+    return;
+  }
+  start_peer(fd, ip + ":" + std::to_string(port), ip, true);
+}
+
+// A dialing peer sends its VERSION at once, so its first bytes are this network's magic. Anything
+// else may be for the foreign handler. Waiting costs a P2P peer one round trip at most.
+void PeerManager::classify_inbound(net::SocketHandle fd, const std::string& ip, std::uint16_t port) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kSniffTimeoutMs);
+  std::array<char, 4> head{};
+  std::size_t got = 0;
+  bool closed = false;
+  while (running_ && got < head.size() && std::chrono::steady_clock::now() < deadline) {
+    if (!net::wait_readable(fd, 200)) continue;
+    const auto n = ::recv(fd, head.data(), static_cast<int>(head.size()), MSG_PEEK);
+    if (n <= 0) {
+      closed = true;
+      break;
+    }
+    if (static_cast<std::size_t>(n) == got) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));  // partial head: wait for more
+    }
+    got = static_cast<std::size_t>(n);
+  }
+  if (closed || !running_) {
+    net::shutdown_socket(fd);
+    net::close_socket(fd);
+    return;
+  }
+  std::array<char, 4> magic{};
+  for (int i = 0; i < 4; ++i) magic[i] = static_cast<char>((magic_ >> (8 * i)) & 0xff);
+  if (got == head.size() && head != magic) {
+    if (foreign_handler_(fd, ip, std::string(head.data(), got), [this]() { return running_.load(); })) return;
+  }
+  admit_inbound_peer(fd, ip, port);
 }
 
 void PeerManager::start_peer(net::SocketHandle fd, const std::string& endpoint, const std::string& ip, bool inbound) {

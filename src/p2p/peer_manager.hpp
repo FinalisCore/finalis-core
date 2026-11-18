@@ -71,6 +71,21 @@ class PeerManager {
   void set_read_timeout_override(ReadTimeoutOverride fn) { read_timeout_override_ = std::move(fn); }
   using AcceptFilter = std::function<bool(const std::string& ip)>;
   void set_accept_filter(AcceptFilter fn) { accept_filter_ = std::move(fn); }
+  // Inbound connections whose first 4 bytes are not this network's magic are offered to this handler
+  // (the node serves its lightserver over HTTP this way). It returns true when it took the connection,
+  // which it must close; false leaves it to the P2P path as before. `keep_running` turns false on stop().
+  // Unset (the default), connections go to the P2P path at once without waiting for bytes.
+  using ForeignConnectionHandler = std::function<bool(net::SocketHandle fd, const std::string& ip,
+                                                      const std::string& first_bytes,
+                                                      const std::function<bool()>& keep_running)>;
+  // Set before start_listener(). At most `max_pending` connections are being classified or handled at once.
+  void set_foreign_connection_handler(ForeignConnectionHandler fn, std::size_t max_pending = 64) {
+    foreign_handler_ = std::move(fn);
+    max_foreign_pending_ = max_pending;
+  }
+  // Wait for a silent inbound connection's first bytes; after it, the connection is treated as P2P.
+  static constexpr std::uint32_t kSniffTimeoutMs = 5'000;
+  static constexpr std::size_t kMaxForeignPendingPerIp = 8;
   bool send_to(int peer_id, std::uint16_t msg_type, const Bytes& payload, bool low_priority = false);
   void broadcast(std::uint16_t msg_type, const Bytes& payload);
   void disconnect_peer(int peer_id);
@@ -111,6 +126,8 @@ class PeerManager {
   };
 
   void accept_loop(net::SocketHandle listen_fd);
+  void classify_inbound(net::SocketHandle fd, const std::string& ip, std::uint16_t port);
+  void admit_inbound_peer(net::SocketHandle fd, const std::string& ip, std::uint16_t port);
   void start_peer(net::SocketHandle fd, const std::string& endpoint, const std::string& ip, bool inbound);
   void read_loop(const std::shared_ptr<PeerConn>& p);
   void write_loop(const std::shared_ptr<PeerConn>& p);
@@ -139,6 +156,12 @@ class PeerManager {
   std::condition_variable reader_wait_cv_;
   mutable std::mutex reader_threads_mu_;
   std::vector<ReaderThread> reader_threads_;
+  ForeignConnectionHandler foreign_handler_;
+  std::size_t max_foreign_pending_{64};
+  std::atomic<std::size_t> classifying_{0};
+  mutable std::mutex classify_threads_mu_;
+  std::vector<ReaderThread> classify_threads_;
+  std::map<std::string, std::size_t> classifying_per_ip_;  // guarded by classify_threads_mu_
 };
 
 }  // namespace finalis::p2p

@@ -16,6 +16,9 @@
   checked on Linux): additionally `validator_onboarding_status` / `validator_onboarding_start`
   (keystore unlock). On TCP these answer `method not found`. `--no-admin-socket` disables it.
   Clients use `unix:///var/run/finalis/<network>/admin.sock` (`lightserver::default_admin_rpc_url(network)`).
+- Through the node's P2P port (`http_proxy.{hpp,cpp}`): the node hands HTTP connections on that port
+  to `proxy_http_connection`, which forwards one request to the lightserver with the client's
+  address in the client-IP header (client copies removed). See LIGHTSERVER-OPERATIONS.md 3.3.
 - Connections are served by a bounded worker pool (4-8 threads, queue of 64); a full queue gets
   HTTP 503 with `Retry-After`.
 - Public rate limits (token buckets): 100 req/min per IP, `broadcast_tx` 10/min per IP, 1000/min

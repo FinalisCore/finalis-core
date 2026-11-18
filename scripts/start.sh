@@ -47,11 +47,12 @@ if [[ "${PUBLIC_HTTPS}" == "1" ]]; then BEHIND_PROXY=1; fi
 if [[ "${BEHIND_PROXY}" == "1" ]]; then DEFAULT_PUBLIC_BIND=127.0.0.1; else DEFAULT_PUBLIC_BIND=0.0.0.0; fi
 LIGHTSERVER_BIND="${LIGHTSERVER_BIND:-${DEFAULT_PUBLIC_BIND}}"
 WITH_LIGHTSERVER="${WITH_LIGHTSERVER:-1}"
-# Public lightserver discovery: the node announces this URL to the network so wallets and apps find
-# it (it checks first that the URL reaches its own lightserver; a registered validator never announces
-# unless ANNOUNCE_AS_VALIDATOR=1). PUBLIC_LIGHTSERVER=auto derives http://<public IPv4>:<port>/rpc when
-# the lightserver listens publicly; set PUBLIC_LIGHTSERVER_URL (e.g. an https:// name) to choose it,
-# or PUBLIC_LIGHTSERVER=0 to announce nothing.
+# Public lightserver discovery: the node serves its lightserver on the P2P port too and, once other
+# nodes are seen connecting in, announces http://<its address>:<P2P port>/rpc so wallets and apps find
+# it; nothing beyond the P2P port has to be forwarded. A registered validator never announces unless
+# ANNOUNCE_AS_VALIDATOR=1. PUBLIC_LIGHTSERVER_URL (e.g. an https:// name) announces that URL instead,
+# after the node checks it reaches its own lightserver. PUBLIC_LIGHTSERVER=0 neither serves the
+# lightserver on the P2P port nor announces anything.
 PUBLIC_LIGHTSERVER="${PUBLIC_LIGHTSERVER:-auto}"
 PUBLIC_LIGHTSERVER_URL="${PUBLIC_LIGHTSERVER_URL:-}"
 ANNOUNCE_AS_VALIDATOR="${ANNOUNCE_AS_VALIDATOR:-0}"
@@ -374,20 +375,7 @@ resolve_public_lightserver_url() {
     log "Public lightserver URL: ${PUBLIC_LIGHTSERVER_URL} (announced once reachable)."
     return 0
   fi
-  # Behind a proxy the public name is the operator's (PUBLIC_LIGHTSERVER_URL=https://...); a loopback
-  # listener is not reachable from outside.
-  if [[ "${BEHIND_PROXY}" == "1" || "${LIGHTSERVER_BIND}" == 127.* || "${LIGHTSERVER_BIND}" == "localhost" ]]; then
-    log "Not announcing the lightserver (local-only; set PUBLIC_LIGHTSERVER_URL to announce a public name)."
-    return 0
-  fi
-  local ip
-  ip="$(detect_public_ipv4)"
-  if [[ -z "${ip}" ]]; then
-    log "Not announcing the lightserver (no public IPv4 found; set PUBLIC_LIGHTSERVER_URL to announce one)."
-    return 0
-  fi
-  PUBLIC_LIGHTSERVER_URL="http://${ip}:${LIGHTSERVER_PORT}/rpc"
-  log "Public lightserver URL: ${PUBLIC_LIGHTSERVER_URL} (announced once the node sees it reach its own lightserver)."
+  log "Lightserver also served on the P2P port ${P2P_PORT}; announced as http://<public address>:${P2P_PORT}/rpc once other nodes connect in."
 }
 
 setup_public_https() {
@@ -972,11 +960,13 @@ build_node_command() {
     if [[ "${BEHIND_PROXY}" == "1" ]]; then
       args+=("--lightserver-trusted-proxy" "${TRUSTED_PROXY}" "--lightserver-client-ip-header" "${CLIENT_IP_HEADER}")
     fi
-    if [[ -n "${PUBLIC_LIGHTSERVER_URL}" ]]; then
+    if [[ "${PUBLIC_LIGHTSERVER}" == "0" ]]; then
+      args+=("--no-lightserver-on-p2p")
+    elif [[ -n "${PUBLIC_LIGHTSERVER_URL}" ]]; then
       args+=("--public-lightserver-url" "${PUBLIC_LIGHTSERVER_URL}")
-      if [[ "${ANNOUNCE_AS_VALIDATOR}" == "1" ]]; then
-        args+=("--announce-endpoint-as-validator")
-      fi
+    fi
+    if [[ "${PUBLIC_LIGHTSERVER}" != "0" && "${ANNOUNCE_AS_VALIDATOR}" == "1" ]]; then
+      args+=("--announce-endpoint-as-validator")
     fi
   fi
 

@@ -94,7 +94,24 @@ void Node::maintain_endpoints() {
       log_line("endpoint-announce-disabled reason=url-not-public url=" + cfg_.public_lightserver_url);
       cfg_.public_lightserver_url.clear();
     }
-    bool may_announce = endpoint_key_.has_value() && !cfg_.public_lightserver_url.empty();
+    // A configured URL wins; otherwise the P2P port once peers are seen reaching it.
+    std::string url = cfg_.public_lightserver_url;
+    bool auto_url = false;
+    if (url.empty()) {
+      if (auto derived = auto_lightserver_url_locked();
+          derived.has_value() && p2p::valid_endpoint_url(*derived, endpoints_allow_private())) {
+        url = *derived;
+        auto_url = true;
+      }
+    }
+    if (own_endpoint_.has_value() && own_endpoint_->url != url) {
+      log_line("endpoint-withdrawn reason=url-changed old=" + own_endpoint_->url + " new=" + (url.empty() ? "none" : url));
+      own_endpoint_.reset();
+      own_endpoint_verified_ = false;
+      endpoints_dirty_ = true;
+      last_endpoint_persist_ms_ = 0;
+    }
+    bool may_announce = endpoint_key_.has_value() && !url.empty();
     if (may_announce && !cfg_.announce_endpoint_as_validator) {
       const auto info = validators_.get(local_key_.public_key);
       if (info.has_value() && info->status != consensus::ValidatorStatus::BANNED) {
@@ -111,13 +128,15 @@ void Node::maintain_endpoints() {
     if (may_announce &&
         (!own_endpoint_.has_value() || now >= own_endpoint_->issued_unix + p2p::kEndpointReannounceSeconds)) {
       const bool was_verified = own_endpoint_.has_value() && own_endpoint_verified_;
-      own_endpoint_ = p2p::sign_endpoint_announcement(consensus_domain_, *endpoint_key_, cfg_.public_lightserver_url, now);
+      own_endpoint_ = p2p::sign_endpoint_announcement(consensus_domain_, *endpoint_key_, url, now);
       if (own_endpoint_.has_value()) {
         endpoints_dirty_ = true;
         last_endpoint_persist_ms_ = 0;  // stored now, so the self-check finds the key
-        // A refresh of a URL already seen working goes out at once.
-        own_endpoint_verified_ = was_verified;
-        if (was_verified) to_announce = own_endpoint_;
+        // A refresh of a URL already seen working goes out at once. The P2P-port URL needs no
+        // self-check: peers connecting in from outside already proved that address reaches this node,
+        // and a self-check from inside a home network fails on routers without NAT loopback.
+        own_endpoint_verified_ = was_verified || auto_url;
+        if (own_endpoint_verified_) to_announce = own_endpoint_;
         next_endpoint_self_check_ms_ = nms + kEndpointSelfCheckDelayMs;
       }
     }
@@ -181,6 +200,14 @@ void Node::maintain_endpoints() {
   if (pull_peer.has_value()) {
     (void)p2p_.send_to(*pull_peer, p2p::MsgType::GET_ENDPOINTS, p2p::ser_get_endpoints(p2p::GetEndpointsMsg{}), true);
   }
+}
+
+std::optional<std::string> Node::auto_lightserver_url_locked() const {
+  if (!lightserver_on_p2p_active() || inbound_reachability_logged_ != "reachable") return std::nullopt;
+  const auto advertised = advertised_endpoint_locked();
+  if (!advertised.has_value() || advertised->key() != inbound_reach_endpoint_) return std::nullopt;
+  const bool v6 = advertised->ip.find(':') != std::string::npos;
+  return "http://" + (v6 ? "[" + advertised->ip + "]" : advertised->ip) + ":" + std::to_string(advertised->port) + "/rpc";
 }
 
 void Node::persist_endpoints_locked() {
