@@ -1071,6 +1071,7 @@ storage::NodeRuntimeStatusSnapshot Node::build_runtime_status_snapshot_locked(st
     snapshot.stun_endpoint_candidate = stun_candidate_endpoint_->key();
   }
   update_inbound_reachability_locked(&snapshot);
+  fill_reachability_advice_fields_locked(&snapshot);
   snapshot.abstaining_heights.assign(abstain_heights_.begin(), abstain_heights_.end());
   {
     auto diag = quorum_diagnosis_locked(now_ms);

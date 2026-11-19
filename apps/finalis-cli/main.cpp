@@ -50,6 +50,7 @@
 #include "genesis/genesis.hpp"
 #include "common/keystore.hpp"
 #include "lightserver/client.hpp"
+#include "node/reachability_advice.hpp"
 #include "onboarding/validator_onboarding.hpp"
 #include "p2p/framing.hpp"
 #include "p2p/messages.hpp"
@@ -1257,6 +1258,61 @@ std::uint64_t unix_now_seconds() {
       std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
+// Whether other nodes can connect in, why not, and what to do (node/reachability_advice.hpp), from the
+// node's runtime status in its database. Exit 0 reachable, 2 waiting, 3 not reachable, 1 no status.
+int run_reachability_command(const std::string& db_path, bool as_json) {
+  const auto resolved = std::filesystem::path(expand_user(db_path));
+  finalis::storage::DB db;
+  if (!db.open_readonly(resolved.string())) {
+    std::cerr << "reachability: cannot open " << resolved.string() << " (is the node set up there? --db <dir>)\n";
+    return 1;
+  }
+  const auto runtime = db.get_node_runtime_status_snapshot();
+  if (!runtime.has_value()) {
+    std::cerr << "reachability: no status in " << resolved.string() << " yet; start the node and try again in a minute\n";
+    return 1;
+  }
+  const auto advice = finalis::node::reachability_advice(*runtime);
+  const std::uint64_t age_s =
+      runtime->captured_at_unix_ms == 0 ? 0 : (unix_now_seconds() * 1000 - std::min<std::uint64_t>(runtime->captured_at_unix_ms, unix_now_seconds() * 1000)) / 1000;
+  const bool stale = age_s > 120;
+  if (as_json) {
+    std::ostringstream j;
+    j << "{\"verdict\":\"" << finalis::minijson::escape(advice.verdict) << "\",\"summary\":\""
+      << finalis::minijson::escape(advice.summary) << "\",\"steps\":[";
+    for (std::size_t i = 0; i < advice.steps.size(); ++i) {
+      j << (i ? "," : "") << "\"" << finalis::minijson::escape(advice.steps[i]) << "\"";
+    }
+    j << "],\"wallets\":\"" << finalis::minijson::escape(advice.wallets) << "\",\"advertised_endpoint\":\""
+      << finalis::minijson::escape(runtime->advertised_endpoint) << "\",\"advertised_endpoint_source\":\""
+      << finalis::minijson::escape(runtime->advertised_endpoint_source) << "\",\"inbound_reachability\":\""
+      << finalis::minijson::escape(runtime->inbound_reachability) << "\",\"public_inbound_connected\":"
+      << runtime->public_inbound_connected << ",\"router_mapping_protocol\":\""
+      << finalis::minijson::escape(runtime->router_mapping_protocol) << "\",\"router_mapping_endpoint\":\""
+      << finalis::minijson::escape(runtime->router_mapping_endpoint) << "\",\"router_mapping_error\":\""
+      << finalis::minijson::escape(runtime->router_mapping_error) << "\",\"upnp_mapping_endpoint\":\""
+      << finalis::minijson::escape(runtime->upnp_mapping_endpoint) << "\",\"upnp_mapping_error\":\""
+      << finalis::minijson::escape(runtime->upnp_mapping_error) << "\",\"ipv6_pinhole_endpoint\":\""
+      << finalis::minijson::escape(runtime->ipv6_pinhole_endpoint) << "\",\"ipv6_pinhole_error\":\""
+      << finalis::minijson::escape(runtime->ipv6_pinhole_error) << "\",\"lightserver_announce_state\":\""
+      << finalis::minijson::escape(runtime->lightserver_announce_state) << "\",\"lightserver_announced_url\":\""
+      << finalis::minijson::escape(runtime->lightserver_announced_url) << "\",\"status_age_seconds\":" << age_s
+      << ",\"status_stale\":" << (stale ? "true" : "false") << "}";
+    std::cout << j.str() << "\n";
+    return advice.exit_code;
+  }
+  if (stale) {
+    std::cout << "Note: this status is " << age_s / 60 << " minutes old. Is the node running?\n\n";
+  }
+  std::cout << advice.summary << "\n";
+  if (!advice.steps.empty()) {
+    std::cout << "\nWhat to do:\n";
+    for (std::size_t i = 0; i < advice.steps.size(); ++i) std::cout << "  " << (i + 1) << ". " << advice.steps[i] << "\n";
+  }
+  if (!advice.wallets.empty()) std::cout << "\nWallets: " << advice.wallets << "\n";
+  return advice.exit_code;
+}
+
 bool append_unique_code(std::vector<std::string>* out, const std::string& code) {
   if (!out || code.empty()) return false;
   if (std::find(out->begin(), out->end(), code) != out->end()) return false;
@@ -1532,6 +1588,7 @@ void print_user_cli_help(std::ostream& os) {
      << "  finalis-cli send --to <addr> (--amount <coins> | --amount-units <u64> | --max) [--fee <u64>] [--rpc <url>] [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--pass <pass>]\n"
      << "  finalis-cli onboarding-register [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--validator-file <path>] [--rpc <url>] [--pass <pass>] [--fee <u64>]\n"
      << "  finalis-cli upgrade-status [--rpc <url>]\n"
+     << "  finalis-cli reachability [--db ~/.finalis/" << net << "] [--json]  # can other nodes connect in, and what to do if not (exit 0 reachable, 2 waiting, 3 not reachable)\n"
      << "  finalis-cli update-status [--state-file " << finalis::kDefaultUpdateNoticePath << "]  # is a newer signed release out? (notify only; exit 10 = update available)\n"
      << "  finalis-cli release-keygen --out <file> --pass-prompt\n"
      << "  finalis-cli release-manifest --version X.Y.Z --network <name> [--rules-fingerprint <fp>] [--upgrade-id <hex32>]... --out manifest.txt <artifact files...>\n"
@@ -2034,6 +2091,17 @@ int run_cli(int argc, char** argv) {
       else if (a == "--json") as_json = true;
     }
     return run_sync_doctor_command(db_path, tail, as_json);
+  }
+
+  if (cmd == "reachability") {
+    std::string db_path = default_db_path();
+    bool as_json = false;
+    for (int i = 2; i < argc; ++i) {
+      std::string a = argv[i];
+      if (a == "--db" && i + 1 < argc) db_path = argv[++i];
+      else if (a == "--json") as_json = true;
+    }
+    return run_reachability_command(db_path, as_json);
   }
 
   if (cmd == "validator_doctor" || cmd == "operator_doctor") {

@@ -627,6 +627,18 @@ std::string Node::inbound_reachability_for_test() {
   return snapshot.inbound_reachability;
 }
 
+storage::NodeRuntimeStatusSnapshot Node::reachability_snapshot_for_test() {
+  std::lock_guard<std::mutex> lk(mu_);
+  storage::NodeRuntimeStatusSnapshot snapshot;
+  if (auto advertised = advertised_endpoint_locked(); advertised.has_value()) {
+    snapshot.advertised_endpoint_present = true;
+    snapshot.advertised_endpoint = advertised->key();
+  }
+  update_inbound_reachability_locked(&snapshot);
+  fill_reachability_advice_fields_locked(&snapshot);
+  return snapshot;
+}
+
 std::optional<FrontierProposal> Node::build_frontier_proposal_for_test(std::uint64_t height, std::uint32_t round) {
   std::lock_guard<std::mutex> lk(mu_);
   last_test_hook_error_.clear();

@@ -6999,14 +6999,22 @@ TEST(test_pcp_router_mapping_is_announced) {
   cfg.pcp_ipv4_server_port_for_test = router.port();
   ASSERT_TRUE(make_port_mapping_node_key(cfg));
   std::optional<p2p::NetAddress> advertised;
+  storage::NodeRuntimeStatusSnapshot snapshot;
   {
     node::Node n(cfg);
     ASSERT_TRUE(n.init());
     n.start();
     advertised = wait_advertised(n, [](const p2p::NetAddress&) { return true; }, ci_timeout_seconds(20));
+    snapshot = n.reachability_snapshot_for_test();
     n.stop();
   }
   ASSERT_TRUE(pcp_requests.load() >= 1);
+  // What finalis-cli reachability reads.
+  ASSERT_EQ(snapshot.advertised_endpoint_source, std::string("pcp"));
+  ASSERT_EQ(snapshot.router_mapping_protocol, std::string("pcp"));
+  ASSERT_EQ(snapshot.router_mapping_endpoint, std::string("203.0.113.9:4711"));
+  ASSERT_TRUE(snapshot.listen_public);
+  ASSERT_EQ(snapshot.p2p_port, p2p_port);
   ASSERT_TRUE(advertised.has_value());
   ASSERT_EQ(advertised->key(), std::string("203.0.113.9:4711"));
 }
@@ -7084,6 +7092,7 @@ TEST(test_pcp_ipv6_pinhole_is_announced_once_the_ipv4_address_is_not_reached) {
   ASSERT_TRUE(make_port_mapping_node_key(cfg));
   std::optional<p2p::NetAddress> first;
   std::optional<p2p::NetAddress> later;
+  storage::NodeRuntimeStatusSnapshot snapshot;
   {
     node::Node n(cfg);
     ASSERT_TRUE(n.init());
@@ -7091,6 +7100,7 @@ TEST(test_pcp_ipv6_pinhole_is_announced_once_the_ipv4_address_is_not_reached) {
     first = wait_advertised(n, [](const p2p::NetAddress&) { return true; }, ci_timeout_seconds(20));
     later = wait_advertised(n, [](const p2p::NetAddress& a) { return a.ip.find(':') != std::string::npos; },
                             ci_timeout_seconds(20));
+    snapshot = n.reachability_snapshot_for_test();
     n.stop();
   }
   ASSERT_TRUE(pinholes.load() >= 1);
@@ -7099,6 +7109,9 @@ TEST(test_pcp_ipv6_pinhole_is_announced_once_the_ipv4_address_is_not_reached) {
   ASSERT_TRUE(later.has_value());
   ASSERT_EQ(later->ip, std::string("2001:db8::5"));
   ASSERT_EQ(later->port, p2p_port);
+  ASSERT_EQ(snapshot.advertised_endpoint_source, std::string("ipv6-pinhole"));
+  ASSERT_EQ(snapshot.ipv6_pinhole_endpoint, "[2001:db8::5]:" + std::to_string(p2p_port));
+  ASSERT_EQ(snapshot.router_mapping_endpoint, "100.64.7.8:" + std::to_string(p2p_port));
 }
 
 // A listener that no peer dials in to reports not_seen after the grace period; once a peer completes

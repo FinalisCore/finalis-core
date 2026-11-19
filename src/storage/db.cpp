@@ -1078,6 +1078,15 @@ Bytes serialize_node_runtime_status_snapshot(const NodeRuntimeStatusSnapshot& sn
   w.varbytes(Bytes(snapshot.inbound_reachability.begin(), snapshot.inbound_reachability.end()));
   w.u64le(snapshot.public_inbound_connected);
   w.u64le(snapshot.last_public_inbound_unix_ms);
+  w.u8(snapshot.listen_public ? 1 : 0);
+  w.u32le(snapshot.p2p_port);
+  for (const auto* str : {&snapshot.advertised_endpoint_source, &snapshot.router_mapping_protocol,
+                          &snapshot.router_mapping_endpoint, &snapshot.router_mapping_error,
+                          &snapshot.upnp_mapping_endpoint, &snapshot.upnp_mapping_error, &snapshot.ipv6_pinhole_endpoint,
+                          &snapshot.ipv6_pinhole_error, &snapshot.lightserver_announce_state,
+                          &snapshot.lightserver_announced_url}) {
+    w.varbytes(Bytes(str->begin(), str->end()));
+  }
   return w.take();
 }
 
@@ -1336,6 +1345,21 @@ std::optional<NodeRuntimeStatusSnapshot> parse_node_runtime_status_snapshot(cons
         snapshot.inbound_reachability = std::string(reachability->begin(), reachability->end());
         snapshot.public_inbound_connected = *public_inbound;
         snapshot.last_public_inbound_unix_ms = *last_public_inbound;
+        if (r.eof()) return true;
+        auto listen_public = r.u8();
+        auto p2p_port = r.u32le();
+        if (!listen_public || !p2p_port) return false;
+        snapshot.listen_public = (*listen_public != 0);
+        snapshot.p2p_port = *p2p_port;
+        for (auto* str : {&snapshot.advertised_endpoint_source, &snapshot.router_mapping_protocol,
+                          &snapshot.router_mapping_endpoint, &snapshot.router_mapping_error,
+                          &snapshot.upnp_mapping_endpoint, &snapshot.upnp_mapping_error, &snapshot.ipv6_pinhole_endpoint,
+                          &snapshot.ipv6_pinhole_error, &snapshot.lightserver_announce_state,
+                          &snapshot.lightserver_announced_url}) {
+          auto v = r.varbytes();
+          if (!v || v->size() > 256) return false;
+          str->assign(v->begin(), v->end());
+        }
         return r.eof();
       })) {
     return std::nullopt;

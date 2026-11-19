@@ -447,6 +447,8 @@ class Node {
   bool addrman_contains_for_test(const p2p::NetAddress& addr) const;
   std::string instance_id_for_test() const;
   std::string inbound_reachability_for_test();
+  // The reachability fields of the runtime status (finalis-cli reachability), built now.
+  storage::NodeRuntimeStatusSnapshot reachability_snapshot_for_test();
   std::optional<FrontierProposal> build_frontier_proposal_for_test(std::uint64_t height, std::uint32_t round);
   std::string last_test_hook_error_for_test() const;
   // Replaces the process exit, and holds the node lock as a freeze would.
@@ -938,6 +940,7 @@ class Node {
   void update_inbound_reachability_locked(storage::NodeRuntimeStatusSnapshot* snapshot);
   void maybe_refresh_nat_pmp_external_endpoint(std::uint64_t now_ms);
   void refresh_ipv4_port_mapping(std::uint64_t now_ms);
+  void fill_reachability_advice_fields_locked(storage::NodeRuntimeStatusSnapshot* snapshot) const;
   void refresh_ipv6_pinhole(std::uint64_t now_ms);
   void maybe_refresh_upnp_igd_external_endpoint(std::uint64_t now_ms);
   void maybe_refresh_stun_external_endpoint(std::uint64_t now_ms);
@@ -1339,6 +1342,9 @@ class Node {
   std::thread port_mapping_thread_;
   std::atomic<bool> port_mapping_active_{false};
   bool pcp_ipv4_nat_pmp_only_{false};  // the router answered PCP in NAT-PMP format
+  std::string ipv4_mapping_protocol_;  // pcp or nat-pmp: what made nat_pmp_external_endpoint_
+  std::string pcp_ipv6_last_error_;
+  std::string lightserver_announce_state_{"off"};  // see NodeRuntimeStatusSnapshot
   p2p::pcp::Nonce pcp_ipv4_nonce_{};
   std::optional<p2p::NetAddress> pcp_ipv6_endpoint_;
   std::string pcp_ipv6_client_ip_;  // the address the pinhole is for; another one is a new mapping
