@@ -112,17 +112,19 @@ void Node::maintain_endpoints() {
       last_endpoint_persist_ms_ = 0;
     }
     bool may_announce = endpoint_key_.has_value() && !url.empty();
-    if (may_announce && !cfg_.announce_endpoint_as_validator) {
+    bool validator_holds_announcement = false;
+    if (endpoint_key_.has_value() && !cfg_.announce_endpoint_as_validator) {
       const auto info = validators_.get(local_key_.public_key);
-      if (info.has_value() && info->status != consensus::ValidatorStatus::BANNED) {
-        may_announce = false;
-        if (own_endpoint_.has_value()) {
-          own_endpoint_.reset();
-          own_endpoint_verified_ = false;
-          endpoints_dirty_ = true;
-          last_endpoint_persist_ms_ = 0;
-          log_line("endpoint-withdrawn reason=local-validator (pass --announce-endpoint-as-validator to announce)");
-        }
+      validator_holds_announcement = info.has_value() && info->status != consensus::ValidatorStatus::BANNED;
+    }
+    if (may_announce && validator_holds_announcement) {
+      may_announce = false;
+      if (own_endpoint_.has_value()) {
+        own_endpoint_.reset();
+        own_endpoint_verified_ = false;
+        endpoints_dirty_ = true;
+        last_endpoint_persist_ms_ = 0;
+        log_line("endpoint-withdrawn reason=local-validator (pass --announce-endpoint-as-validator to announce)");
       }
     }
     if (may_announce &&
@@ -156,6 +158,17 @@ void Node::maintain_endpoints() {
         self_check_url = own_endpoint_->url;
         self_check_expected = hex_encode(Bytes(endpoint_key_->public_key.begin(), endpoint_key_->public_key.end()));
       }
+    }
+    if (own_endpoint_.has_value()) {
+      lightserver_announce_state_ = own_endpoint_verified_          ? "announced"
+                                    : endpoint_self_check_detail_.empty() ? "checking"
+                                                                          : "check-failed";
+    } else if (!endpoint_key_.has_value() || (cfg_.public_lightserver_url.empty() && !lightserver_on_p2p_active())) {
+      lightserver_announce_state_ = "off";
+    } else if (validator_holds_announcement) {
+      lightserver_announce_state_ = "validator-not-announcing";
+    } else {
+      lightserver_announce_state_ = "waiting-for-inbound";
     }
     const auto before = endpoints_.size();
     endpoints_.expire(now);

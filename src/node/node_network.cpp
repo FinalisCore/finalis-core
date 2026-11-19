@@ -2635,7 +2635,7 @@ void Node::update_inbound_reachability_locked(storage::NodeRuntimeStatusSnapshot
                " hint=no peer has connected in to this address. The node still works over its outbound "
                "connections. To accept peers, forward TCP port " + std::to_string(cfg_.p2p_port) +
                " on the router to this machine, or enable UPnP/NAT-PMP/PCP; behind carrier-grade NAT only IPv6 can work "
-               "(see docs/operations/HOME_NODE.md section 7)");
+               "(see docs/operations/HOME_NODE.md section 7). finalis-cli reachability tells what to do for this node");
     } else {
       log_line("inbound-reachability state=" + state + " endpoint=" + key +
                " public_inbound=" + std::to_string(public_inbound));
@@ -2647,6 +2647,39 @@ void Node::update_inbound_reachability_locked(storage::NodeRuntimeStatusSnapshot
     snapshot->public_inbound_connected = public_inbound;
     snapshot->last_public_inbound_unix_ms = last_public_inbound_unix_ms_;
   }
+}
+
+void Node::fill_reachability_advice_fields_locked(storage::NodeRuntimeStatusSnapshot* snapshot) const {
+  snapshot->listen_public = cfg_.listen && cfg_.public_mode && !cfg_.disable_p2p;
+  snapshot->p2p_port = cfg_.p2p_port;
+  const auto bracketed = [](const p2p::NetAddress& a) {
+    return a.ip.find(':') != std::string::npos ? "[" + a.ip + "]:" + std::to_string(a.port) : a.key();
+  };
+  if (nat_pmp_external_endpoint_.has_value()) {
+    snapshot->router_mapping_protocol = ipv4_mapping_protocol_;
+    snapshot->router_mapping_endpoint = nat_pmp_external_endpoint_->key();
+  }
+  snapshot->router_mapping_error = nat_pmp_last_success_ ? "" : nat_pmp_last_error_code_;
+  if (upnp_igd_external_endpoint_.has_value()) snapshot->upnp_mapping_endpoint = upnp_igd_external_endpoint_->key();
+  snapshot->upnp_mapping_error = upnp_igd_last_success_ ? "" : upnp_igd_last_error_code_;
+  if (pcp_ipv6_endpoint_.has_value()) snapshot->ipv6_pinhole_endpoint = bracketed(*pcp_ipv6_endpoint_);
+  snapshot->ipv6_pinhole_error = pcp_ipv6_last_error_;
+  const auto advertised = advertised_endpoint_locked();
+  if (!advertised.has_value()) {
+    snapshot->advertised_endpoint_source.clear();
+  } else if (advertised_endpoint_from_config(cfg_).has_value()) {
+    snapshot->advertised_endpoint_source = "config";
+  } else if (nat_pmp_external_endpoint_ == advertised) {
+    snapshot->advertised_endpoint_source = ipv4_mapping_protocol_;
+  } else if (upnp_igd_external_endpoint_ == advertised) {
+    snapshot->advertised_endpoint_source = "upnp";
+  } else if (pcp_ipv6_endpoint_ == advertised) {
+    snapshot->advertised_endpoint_source = "ipv6-pinhole";
+  } else {
+    snapshot->advertised_endpoint_source = "stun";
+  }
+  snapshot->lightserver_announce_state = lightserver_announce_state_;
+  if (own_endpoint_.has_value()) snapshot->lightserver_announced_url = own_endpoint_->url;
 }
 
 void Node::maybe_refresh_nat_pmp_external_endpoint(std::uint64_t now_ms) {
@@ -2781,6 +2814,7 @@ void Node::refresh_ipv4_port_mapping(std::uint64_t now_ms) {
   nat_pmp_consecutive_failures_ = 0;
   const bool changed = !nat_pmp_external_endpoint_.has_value() || !(*nat_pmp_external_endpoint_ == *mapped);
   nat_pmp_external_endpoint_ = *mapped;
+  ipv4_mapping_protocol_ = protocol;
   nat_pmp_last_success_ = true;
   nat_pmp_last_error_code_.clear();
   nat_pmp_last_success_ms_ = now_ms;
@@ -2861,6 +2895,7 @@ void Node::refresh_ipv6_pinhole(std::uint64_t now_ms) {
   std::lock_guard<std::mutex> lk(mu_);
   if (!why.empty() || !outcome.has_value()) {
     if (why.empty()) why = "pcp_no_answer";
+    pcp_ipv6_last_error_ = why;
     const auto retry_ms = port_mapping_retry_ms(++pcp_ipv6_consecutive_failures_, cfg_.stun_refresh_interval_ms);
     pcp_ipv6_next_refresh_ms_ = now_ms + retry_ms;
     if (should_log_port_mapping_failure(pcp_ipv6_consecutive_failures_)) {
@@ -2873,6 +2908,7 @@ void Node::refresh_ipv6_pinhole(std::uint64_t now_ms) {
   const p2p::NetAddress pinhole{p2p::pcp::format_ip(r.external_ip), r.external_port};
   const bool changed = !pcp_ipv6_endpoint_.has_value() || !(*pcp_ipv6_endpoint_ == pinhole);
   pcp_ipv6_consecutive_failures_ = 0;
+  pcp_ipv6_last_error_.clear();
   pcp_ipv6_endpoint_ = pinhole;
   pcp_ipv6_expires_ms_ = now_ms + static_cast<std::uint64_t>(r.lifetime_secs) * 1000ULL;
   pcp_ipv6_next_refresh_ms_ = now_ms + std::max<std::uint64_t>(1'000, static_cast<std::uint64_t>(r.lifetime_secs) * 500ULL);

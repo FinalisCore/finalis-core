@@ -323,6 +323,7 @@ add_library(finalis_core
   src/p2p/peer_manager.cpp
   src/node/node.cpp
   src/node/node_internal.cpp
+  src/node/reachability_advice.cpp
   src/node/node_test_hooks.cpp
   src/node/node_args.cpp
   src/node/node_state.cpp
@@ -578,6 +579,7 @@ add_executable(finalis-tests
   tests/test_codec.cpp
   tests/test_release_manifest.cpp
   tests/test_pcp.cpp
+  tests/test_reachability_advice.cpp
   tests/test_chain_id.cpp
   tests/test_crypto.cpp
   tests/test_confidential_tx.cpp

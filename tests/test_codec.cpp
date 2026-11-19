@@ -370,8 +370,9 @@ TEST(test_node_runtime_status_snapshot_roundtrip_preserves_availability_fallback
   ASSERT_TRUE(with->upgrade_required_id == snapshot.upgrade_required_id);
   const auto bytes = db.get(storage::key_node_runtime_status_snapshot());
   ASSERT_TRUE(bytes.has_value());
-  // Trailing inbound reachability fields (empty string: 1 + 8 + 8 bytes), then the upgrade (40).
-  ASSERT_TRUE(db.put(storage::key_node_runtime_status_snapshot(), Bytes(bytes->begin(), bytes->end() - 17 - 40)));
+  // Trailing reachability-advice fields (flag, port, ten empty strings: 1 + 4 + 10), the inbound
+  // reachability fields (empty string: 1 + 8 + 8 bytes), then the upgrade (40).
+  ASSERT_TRUE(db.put(storage::key_node_runtime_status_snapshot(), Bytes(bytes->begin(), bytes->end() - 15 - 17 - 40)));
   const auto old = db.get_node_runtime_status_snapshot();
   ASSERT_TRUE(old.has_value());
   ASSERT_EQ(old->upgrade_required_height, 0u);
@@ -389,6 +390,30 @@ TEST(test_node_runtime_status_snapshot_roundtrip_preserves_availability_fallback
   ASSERT_EQ(reach->public_inbound_connected, 3u);
   ASSERT_EQ(reach->last_public_inbound_unix_ms, 1'763'000'000'000ULL);
   ASSERT_EQ(reach->upgrade_required_height, 4097u);
+
+  snapshot.listen_public = true;
+  snapshot.p2p_port = 19540;
+  snapshot.advertised_endpoint_source = "ipv6-pinhole";
+  snapshot.router_mapping_protocol = "pcp";
+  snapshot.router_mapping_endpoint = "100.64.7.8:19540";
+  snapshot.router_mapping_error = "";
+  snapshot.upnp_mapping_endpoint = "";
+  snapshot.upnp_mapping_error = "upnp_discovery_failed";
+  snapshot.ipv6_pinhole_endpoint = "[2001:db8::5]:19540";
+  snapshot.ipv6_pinhole_error = "";
+  snapshot.lightserver_announce_state = "announced";
+  snapshot.lightserver_announced_url = "http://[2001:db8::5]:19540/rpc";
+  ASSERT_TRUE(db.put_node_runtime_status_snapshot(snapshot));
+  const auto advice = db.get_node_runtime_status_snapshot();
+  ASSERT_TRUE(advice.has_value());
+  ASSERT_TRUE(advice->listen_public);
+  ASSERT_EQ(advice->p2p_port, 19540u);
+  ASSERT_EQ(advice->advertised_endpoint_source, std::string("ipv6-pinhole"));
+  ASSERT_EQ(advice->router_mapping_endpoint, std::string("100.64.7.8:19540"));
+  ASSERT_EQ(advice->upnp_mapping_error, std::string("upnp_discovery_failed"));
+  ASSERT_EQ(advice->ipv6_pinhole_endpoint, std::string("[2001:db8::5]:19540"));
+  ASSERT_EQ(advice->lightserver_announced_url, std::string("http://[2001:db8::5]:19540/rpc"));
+  ASSERT_EQ(advice->inbound_reachability, std::string("not_seen"));
 }
 
 TEST(test_adaptive_epoch_telemetry_db_roundtrip_and_summary) {

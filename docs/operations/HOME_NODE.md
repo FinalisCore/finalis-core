@@ -17,7 +17,26 @@ connections makes it harder to cut off.
 ## 2. Is my node reachable?
 
 The node tells you. About 30 minutes after it starts, it knows whether any node on the internet
-has connected in to it:
+has connected in to it. From v2.3.5 one command gives the answer, the reason and the next step
+(what the router said to UPnP, PCP and NAT-PMP, double NAT, carrier-grade NAT, IPv6), and whether
+the node serves wallets:
+
+```bash
+finalis-cli reachability --testnet          # exit 0 reachable, 2 waiting, 3 not reachable
+finalis-cli reachability --testnet --json   # the same, plus every field it used
+```
+
+Example, on a router that has UPnP switched off:
+
+```
+Announced 203.0.113.7:19540 (seen from outside by STUN, not opened by the router); waiting for a first node to connect in (usually minutes, at most 30).
+
+What to do:
+  1. The router did not open the port (UPnP: upnp_add_port_mapping_failed, PCP/NAT-PMP: nat_pmp_external_addr_timeout). Turn on UPnP (on some routers "UPnP/PCP") in its settings, or forward TCP 19540 to this computer by hand (HOME_NODE.md section 3).
+  2. Allow the port in this computer's firewall: sudo ufw allow 19540/tcp (Windows: see testnet/README.md, Open ports).
+```
+
+Older versions, or without the CLI, ask the node's status directly:
 
 ```bash
 curl -s http://127.0.0.1:19544/rpc -d '{"jsonrpc":"2.0","id":1,"method":"get_status","params":{}}' \

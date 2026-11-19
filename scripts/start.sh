@@ -1209,6 +1209,11 @@ EOF
   ${s} systemctl enable "${SERVICE_NAME}" >/dev/null || true
   ${s} systemctl restart "${SERVICE_NAME}"
   log "Installed and restarted ${SERVICE_NAME}.service"
+  if [[ "${PUBLIC_NODE}" == "1" ]]; then
+    local net_arg=""
+    [[ "${FINALIS_NETWORK}" == "testnet" ]] && net_arg=" --testnet"
+    log "Can other nodes connect in? In a few minutes run: ${PWD}/${BUILD_DIR}/finalis-cli reachability${net_arg} --db ${DB_DIR}"
+  fi
   if have systemd-analyze; then
     ${s} systemd-analyze security "${SERVICE_NAME}" --no-pager 2>/dev/null | tail -1 || true
   fi

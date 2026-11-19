@@ -148,6 +148,22 @@ struct NodeRuntimeStatusSnapshot {
   std::string inbound_reachability;
   std::uint64_t public_inbound_connected{0};
   std::uint64_t last_public_inbound_unix_ms{0};
+  // How the node got its announced endpoint and what the router said (finalis-cli reachability turns
+  // these into advice, node/reachability_advice.hpp). Errors are the last failure codes, "" after success.
+  bool listen_public{false};
+  std::uint32_t p2p_port{0};
+  std::string advertised_endpoint_source;  // config, pcp, nat-pmp, upnp, ipv6-pinhole, stun, or ""
+  std::string router_mapping_protocol;     // pcp or nat-pmp, when the router mapped the port
+  std::string router_mapping_endpoint;
+  std::string router_mapping_error;
+  std::string upnp_mapping_endpoint;
+  std::string upnp_mapping_error;
+  std::string ipv6_pinhole_endpoint;
+  std::string ipv6_pinhole_error;
+  // Serving wallets on the P2P port (node_endpoints.cpp): off, validator-not-announcing,
+  // waiting-for-inbound, checking, check-failed, announced.
+  std::string lightserver_announce_state;
+  std::string lightserver_announced_url;
   // Heights at which the node abstains from signing because its consensus safety state was unreadable.
   std::vector<std::uint64_t> abstaining_heights;
   // Quorum diagnosis for the next height. halt_reason is empty while the chain finalizes, otherwise
