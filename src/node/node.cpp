@@ -572,6 +572,7 @@ void Node::stop() {
   outbound_dial_stop_.store(true);
   if (outbound_dial_thread_.joinable()) outbound_dial_thread_.join();
   if (dialback_thread_.joinable()) dialback_thread_.join();
+  if (port_mapping_thread_.joinable()) port_mapping_thread_.join();
   if (restart_debug_) log_line("restart-debug event-loop-joined");
   if (endpoint_self_check_thread_.joinable()) endpoint_self_check_thread_.join();
   if (restart_debug_) log_line("restart-debug round-timer-cancelled");

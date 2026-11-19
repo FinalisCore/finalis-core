@@ -14,6 +14,10 @@
   the network magic is offered to it (the node serves HTTP for its lightserver this way). A dialing
   peer sends VERSION first, so P2P peers wait at most one round trip; a silent connection is treated
   as P2P after 5 s. At most 64 connections are classified or handled at once.
+- Router port control (`pcp.{hpp,cpp}`): PCP (RFC 6887) MAP requests and answers, finding the IPv6
+  default router and a stable global address in `/proc`, and one request/answer exchange. The node
+  (`node_network.cpp`) uses it for an IPv4 mapping, with NAT-PMP as the fallback, and an IPv6 firewall
+  pinhole; which endpoint it announces is `choose_advertised_endpoint` (`node_internal.cpp`).
 
 ## Non-Goals
 

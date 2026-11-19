@@ -33,6 +33,7 @@
 #include "p2p/addrman.hpp"
 #include "p2p/dialback.hpp"
 #include "p2p/endpoints.hpp"
+#include "p2p/pcp.hpp"
 #include "p2p/peer_manager.hpp"
 #include "common/chain_id.hpp"
 #include "common/network.hpp"
@@ -83,6 +84,19 @@ struct NodeConfig {
   bool nat_pmp_enabled{true};
   std::uint32_t nat_pmp_timeout_ms{750};
   std::uint32_t nat_pmp_refresh_margin_ms{30'000};
+  // PCP (RFC 6887), the router service NAT-PMP runs on (UDP 5351): an IPv4 port mapping (NAT-PMP when
+  // the router answers only that) and an IPv6 firewall pinhole for p2p_port. Off when nat_pmp_enabled is.
+  // The pinhole address is announced only without a usable IPv4 mapping and once no peer reached the
+  // STUN IPv4 address (node_network.cpp, choose_advertised_endpoint).
+  bool pcp_enabled{true};
+  std::uint32_t pcp_lifetime_seconds{3600};
+  // Tests: the PCP/NAT-PMP server to use instead of the default routers, its port, and the IPv6
+  // source address for pinhole requests.
+  std::string pcp_ipv4_server_for_test;
+  std::string pcp_ipv6_server_for_test;
+  std::string pcp_ipv6_client_for_test;
+  std::uint16_t pcp_ipv4_server_port_for_test{0};
+  std::uint16_t pcp_ipv6_server_port_for_test{0};
   bool upnp_igd_enabled{true};
   std::uint32_t upnp_igd_timeout_ms{1'500};
   std::uint32_t upnp_igd_refresh_margin_ms{30'000};
@@ -923,6 +937,8 @@ class Node {
   // Updates the tracker and logs state changes; fills the snapshot's inbound_* fields.
   void update_inbound_reachability_locked(storage::NodeRuntimeStatusSnapshot* snapshot);
   void maybe_refresh_nat_pmp_external_endpoint(std::uint64_t now_ms);
+  void refresh_ipv4_port_mapping(std::uint64_t now_ms);
+  void refresh_ipv6_pinhole(std::uint64_t now_ms);
   void maybe_refresh_upnp_igd_external_endpoint(std::uint64_t now_ms);
   void maybe_refresh_stun_external_endpoint(std::uint64_t now_ms);
   // Dial-back verification of announced endpoints (p2p/dialback.hpp): closes finished probes,
@@ -1319,6 +1335,19 @@ class Node {
   std::uint64_t nat_pmp_mapping_expires_ms_{0};
   std::uint64_t nat_pmp_next_refresh_ms_{0};
   std::uint32_t nat_pmp_consecutive_failures_{0};
+  // PCP/NAT-PMP requests wait on the router, so they run here, not on the event loop.
+  std::thread port_mapping_thread_;
+  std::atomic<bool> port_mapping_active_{false};
+  bool pcp_ipv4_nat_pmp_only_{false};  // the router answered PCP in NAT-PMP format
+  p2p::pcp::Nonce pcp_ipv4_nonce_{};
+  std::optional<p2p::NetAddress> pcp_ipv6_endpoint_;
+  std::string pcp_ipv6_client_ip_;  // the address the pinhole is for; another one is a new mapping
+  p2p::pcp::Nonce pcp_ipv6_nonce_{};
+  std::uint64_t pcp_ipv6_expires_ms_{0};
+  std::uint64_t pcp_ipv6_next_refresh_ms_{0};
+  std::uint32_t pcp_ipv6_consecutive_failures_{0};
+  // The STUN IPv4 endpoint that stayed not_seen: while STUN reports it, the pinhole is announced instead.
+  std::string stun_not_seen_key_;
   std::optional<p2p::NetAddress> upnp_igd_external_endpoint_;
   bool upnp_igd_last_success_{false};
   std::string upnp_igd_last_error_code_;

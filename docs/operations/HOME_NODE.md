@@ -50,16 +50,20 @@ could also mean that no other node happened to try your address yet.
 Go through these in order. Stop when the status says `reachable`.
 
 **a. Let the node ask the router.** The node asks your router to forward the port by itself, using
-UPnP and NAT-PMP. Most home routers support one of them. Look in the log:
+UPnP, PCP and NAT-PMP (v2.3.5 and later: PCP first, NAT-PMP when the router only knows that).
+Most home routers support one of them. Look in the log:
 
 ```
-upnp-igd-refresh status=ok endpoint=203.0.113.7:19540        # worked
-nat-pmp-refresh status=ok gateway=192.168.1.1 endpoint=...    # worked
-upnp-igd-refresh status=failed reason=...                     # router said no, or has UPnP off
+upnp-igd-refresh status=ok endpoint=203.0.113.7:19540                 # worked
+pcp-refresh family=ipv4 status=ok gateway=192.168.1.1 endpoint=...    # worked
+nat-pmp-refresh status=ok gateway=192.168.1.1 endpoint=...            # worked
+upnp-igd-refresh status=failed reason=...                             # router said no, or has UPnP off
+... announced=no reason=router-address-not-public                     # see c and section 7
 ```
 
-If both fail, check the router's admin page for a "UPnP" setting and turn it on, or forward the
-port by hand (b).
+If all fail, check the router's admin page for a "UPnP" setting (on some routers "UPnP/PCP" or
+"allow changes to security settings") and turn it on, or forward the port by hand (b).
+`--no-pcp` keeps UPnP and NAT-PMP only; `--no-nat-pmp` turns off PCP too.
 
 **b. Forward the port by hand.** Give the computer a fixed LAN address, then forward TCP 19540 to it.
 Step by step: [testnet/README.md → Open ports, "Your home router"](../../testnet/README.md#open-ports).
@@ -140,11 +144,19 @@ This is the way out of carrier-grade NAT for many homes: the ISP shares the IPv4
 gives every customer a public IPv6 address. Check: `curl -6 https://ifconfig.co` prints an
 address starting with `2` or `3`. Then:
 
-1. Allow TCP 19540 for IPv6 in the computer's firewall (`ufw allow 19540/tcp` covers both with ufw's default settings), and in
-   the router's IPv6 firewall ("IPv6 firewall", "allow incoming", or "pinhole" for this computer).
-   There is no port forwarding for IPv6: the computer's address is public, the router only filters.
-2. Start the node with that address:
-   `EXTERNAL_ENDPOINT=[<your IPv6 address>]:19540 FINALIS_NETWORK=testnet bash scripts/start.sh`.
+1. Allow TCP 19540 for IPv6 in the computer's firewall (`ufw allow 19540/tcp` covers both with ufw's default settings).
+2. The router's IPv6 firewall must let TCP 19540 in to this computer. There is no port forwarding for
+   IPv6: the computer's address is public, the router only filters.
+   - **Automatic (v2.3.5 and later, Linux):** the node asks the router with PCP to open that "pinhole"
+     for its stable IPv6 address (not a temporary privacy address). Log:
+     `pcp-refresh family=ipv6 status=ok gateway=fe80::1 endpoint=[2001:db8::5]:19540`. The node keeps
+     announcing its IPv4 address while it can, and switches to the pinhole once no peer reached the
+     IPv4 address for 30 minutes (`advertise-ipv6-pinhole reason=ipv4-not-reached`), which is what
+     happens behind carrier-grade NAT. A router that maps only its own 100.64.x.x address is not
+     announced at all.
+   - **By hand:** in the router's IPv6 firewall ("IPv6 firewall", "allow incoming", or "pinhole" for
+     this computer), then start the node with that address:
+     `EXTERNAL_ENDPOINT=[<your IPv6 address>]:19540 FINALIS_NETWORK=testnet bash scripts/start.sh`.
 
 Other nodes then check the address before they use it: they dial it once and look for your node
 there (log line `dialback-verified` on their side). Your node keeps connecting out over IPv4 as

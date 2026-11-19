@@ -251,6 +251,22 @@ bool advertised_endpoint_likely_public(const p2p::NetAddress& addr) {
   return true;
 }
 
+std::optional<p2p::NetAddress> choose_advertised_endpoint(const std::optional<p2p::NetAddress>& router_mapping,
+                                                          const std::optional<p2p::NetAddress>& upnp_mapping,
+                                                          const std::optional<p2p::NetAddress>& stun,
+                                                          const std::optional<p2p::NetAddress>& ipv6_pinhole,
+                                                          const std::string& stun_not_seen_key) {
+  // A router behind carrier-grade NAT maps its own WAN address (100.64.0.0/10), which nobody can dial.
+  if (router_mapping.has_value() && advertised_endpoint_likely_public(*router_mapping)) return router_mapping;
+  if (upnp_mapping.has_value() && advertised_endpoint_likely_public(*upnp_mapping)) return upnp_mapping;
+  if (ipv6_pinhole.has_value()) {
+    if (!stun.has_value() || stun->ip.find(':') != std::string::npos || stun->key() == stun_not_seen_key) {
+      return ipv6_pinhole;
+    }
+  }
+  return stun;
+}
+
 std::string inbound_reachability_state(bool endpoint_announced, std::uint64_t announced_since_ms,
                                        std::uint64_t last_public_inbound_ms, std::size_t public_inbound_connected,
                                        std::uint64_t now_ms, std::uint64_t grace_ms) {

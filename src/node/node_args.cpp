@@ -137,6 +137,14 @@ static std::optional<NodeConfig> parse_args_unchecked(int argc, char** argv, std
       auto v = next(a);
       if (!v) return std::nullopt;
       cfg.nat_pmp_refresh_margin_ms = std::max<std::uint32_t>(1'000, static_cast<std::uint32_t>(std::stoul(*v)));
+    } else if (a == "--pcp") {
+      cfg.pcp_enabled = true;
+    } else if (a == "--no-pcp") {
+      cfg.pcp_enabled = false;
+    } else if (a == "--pcp-lifetime-seconds") {
+      auto v = next(a);
+      if (!v) return std::nullopt;
+      cfg.pcp_lifetime_seconds = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::stoul(*v)), 120, 86'400);
     } else if (a == "--upnp-igd") {
       cfg.upnp_igd_enabled = true;
     } else if (a == "--no-upnp-igd") {

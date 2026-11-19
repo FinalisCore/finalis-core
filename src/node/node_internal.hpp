@@ -100,6 +100,14 @@ bool is_local_only_bind(const std::string& host);
 bool is_unroutable_ip_literal(const std::string& ip);
 bool endpoint_fingerprint_safe(const std::string& endpoint);
 bool advertised_endpoint_likely_public(const p2p::NetAddress& addr);
+// The endpoint to announce: a router's IPv4 mapping (PCP/NAT-PMP, then UPnP) when it is a public
+// address, else the PCP IPv6 pinhole when STUN found no endpoint, an IPv6 one, or one no peer reached
+// (stun_not_seen_key), else the STUN endpoint.
+std::optional<p2p::NetAddress> choose_advertised_endpoint(const std::optional<p2p::NetAddress>& router_mapping,
+                                                          const std::optional<p2p::NetAddress>& upnp_mapping,
+                                                          const std::optional<p2p::NetAddress>& stun,
+                                                          const std::optional<p2p::NetAddress>& ipv6_pinhole,
+                                                          const std::string& stun_not_seen_key);
 // "none" (nothing announced), "reachable" (a public peer is connected in, or completed an inbound
 // handshake since the endpoint was announced), "waiting" (announced less than grace_ms ago) or
 // "not_seen" (announced at least grace_ms ago and no peer has dialed in since).

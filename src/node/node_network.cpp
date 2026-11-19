@@ -20,6 +20,7 @@
 
 #ifndef _WIN32
 #include <ifaddrs.h>
+#include <net/if.h>
 #include <sys/types.h>
 #endif
 
@@ -27,6 +28,7 @@
 #include "common/socket_compat.hpp"
 #include "common/version.hpp"
 #include "crypto/hash.hpp"
+#include "crypto/secure_memory.hpp"
 #include "utxo/confidential_tx.hpp"
 
 namespace finalis::node {
@@ -318,7 +320,8 @@ std::optional<std::string> linux_default_gateway_ipv4() {
 
 std::optional<p2p::NetAddress> nat_pmp_map_tcp_endpoint(const std::string& gateway_ip, std::uint16_t private_port,
                                                          std::uint16_t requested_public_port, std::uint32_t lifetime_secs,
-                                                         std::uint32_t timeout_ms, std::string* err) {
+                                                         std::uint32_t timeout_ms, std::string* err,
+                                                         std::uint16_t server_port = p2p::pcp::kServerPort) {
   if (!net::ensure_sockets()) {
     if (err) *err = "nat_pmp_socket_init_failed";
     return std::nullopt;
@@ -333,7 +336,7 @@ std::optional<p2p::NetAddress> nat_pmp_map_tcp_endpoint(const std::string& gatew
 
   sockaddr_in gw{};
   gw.sin_family = AF_INET;
-  gw.sin_port = htons(5351);
+  gw.sin_port = htons(server_port);
   if (::inet_pton(AF_INET, gateway_ip.c_str(), &gw.sin_addr) != 1) {
     net::close_socket(fd);
     if (err) *err = "nat_pmp_gateway_invalid";
@@ -2579,10 +2582,8 @@ void Node::maybe_run_dialback(std::uint64_t now_ms) {
 std::optional<p2p::NetAddress> Node::advertised_endpoint_locked() const {
   if (auto configured = advertised_endpoint_from_config(cfg_); configured.has_value()) return configured;
   if (!cfg_.listen || !cfg_.public_mode || cfg_.disable_p2p) return std::nullopt;
-  if (nat_pmp_external_endpoint_.has_value()) return nat_pmp_external_endpoint_;
-  if (upnp_igd_external_endpoint_.has_value()) return upnp_igd_external_endpoint_;
-  if (stun_external_endpoint_.has_value()) return stun_external_endpoint_;
-  return std::nullopt;
+  return choose_advertised_endpoint(nat_pmp_external_endpoint_, upnp_igd_external_endpoint_, stun_external_endpoint_,
+                                    pcp_ipv6_endpoint_, stun_not_seen_key_);
 }
 
 std::optional<p2p::NetAddress> Node::current_advertised_endpoint() const {
@@ -2618,13 +2619,23 @@ void Node::update_inbound_reachability_locked(storage::NodeRuntimeStatusSnapshot
   const std::string state =
       inbound_reachability_state(!key.empty(), inbound_reach_since_ms_, last_public_inbound_ms_, public_inbound, now,
                                  cfg_.inbound_reachability_grace_ms);
+  // No peer reached the STUN IPv4 address: announce the IPv6 pinhole instead while STUN reports it.
+  if (state == "not_seen" && stun_external_endpoint_.has_value() && key == stun_external_endpoint_->key() &&
+      stun_not_seen_key_ != key) {
+    stun_not_seen_key_ = key;
+    if (pcp_ipv6_endpoint_.has_value()) {
+      log_line("advertise-ipv6-pinhole reason=ipv4-not-reached stun=" + key + " endpoint=[" + pcp_ipv6_endpoint_->ip +
+               "]:" + std::to_string(pcp_ipv6_endpoint_->port));
+    }
+  }
   if (state != inbound_reachability_logged_) {
     if (state == "not_seen") {
       log_line("inbound-reachability state=not_seen endpoint=" + key + " minutes=" +
                std::to_string(cfg_.inbound_reachability_grace_ms / 60000) +
                " hint=no peer has connected in to this address. The node still works over its outbound "
                "connections. To accept peers, forward TCP port " + std::to_string(cfg_.p2p_port) +
-               " on the router to this machine, or enable UPnP/NAT-PMP; behind carrier-grade NAT this is not possible");
+               " on the router to this machine, or enable UPnP/NAT-PMP/PCP; behind carrier-grade NAT only IPv6 can work "
+               "(see docs/operations/HOME_NODE.md section 7)");
     } else {
       log_line("inbound-reachability state=" + state + " endpoint=" + key +
                " public_inbound=" + std::to_string(public_inbound));
@@ -2644,16 +2655,40 @@ void Node::maybe_refresh_nat_pmp_external_endpoint(std::uint64_t now_ms) {
   if (!cfg_.external_endpoint.empty()) return;
   if (cfg_.p2p_port == 0) return;
 
+  bool ipv4_due = false;
+  bool ipv6_due = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (nat_pmp_external_endpoint_.has_value() && nat_pmp_mapping_expires_ms_ != 0 &&
         now_ms > nat_pmp_mapping_expires_ms_ + std::max<std::uint32_t>(5'000, cfg_.nat_pmp_timeout_ms)) {
       nat_pmp_external_endpoint_.reset();
     }
-    if (nat_pmp_next_refresh_ms_ != 0 && now_ms < nat_pmp_next_refresh_ms_) return;
+    if (pcp_ipv6_endpoint_.has_value() && now_ms > pcp_ipv6_expires_ms_ + std::max<std::uint32_t>(5'000, cfg_.nat_pmp_timeout_ms)) {
+      log_line("pcp-refresh family=ipv6 status=expired endpoint=[" + pcp_ipv6_endpoint_->ip + "]:" +
+               std::to_string(pcp_ipv6_endpoint_->port));
+      pcp_ipv6_endpoint_.reset();
+    }
+    ipv4_due = nat_pmp_next_refresh_ms_ == 0 || now_ms >= nat_pmp_next_refresh_ms_;
+    ipv6_due = cfg_.pcp_enabled && (pcp_ipv6_next_refresh_ms_ == 0 || now_ms >= pcp_ipv6_next_refresh_ms_);
   }
+  if ((!ipv4_due && !ipv6_due) || port_mapping_active_.exchange(true)) return;
+  if (port_mapping_thread_.joinable()) port_mapping_thread_.join();
+  port_mapping_thread_ = std::thread([this, now_ms, ipv4_due, ipv6_due]() {
+    if (ipv4_due) refresh_ipv4_port_mapping(now_ms);
+    if (ipv6_due && !outbound_dial_stop_.load()) refresh_ipv6_pinhole(now_ms);
+    port_mapping_active_.store(false);
+  });
+}
 
-  auto gateway = linux_default_gateway_ipv4();
+// PCP MAP first; NAT-PMP when the router answers in that format, does not answer, or PCP is off.
+void Node::refresh_ipv4_port_mapping(std::uint64_t now_ms) {
+  const std::uint16_t server_port = cfg_.pcp_ipv4_server_port_for_test != 0 ? cfg_.pcp_ipv4_server_port_for_test : p2p::pcp::kServerPort;
+  // A test that fakes only the IPv6 router must not reach the real IPv4 one.
+  const bool test_routers = !cfg_.pcp_ipv4_server_for_test.empty() || !cfg_.pcp_ipv6_server_for_test.empty();
+  auto gateway = test_routers ? (cfg_.pcp_ipv4_server_for_test.empty()
+                                     ? std::nullopt
+                                     : std::optional<std::string>(cfg_.pcp_ipv4_server_for_test))
+                              : linux_default_gateway_ipv4();
   if (!gateway.has_value()) {
     std::lock_guard<std::mutex> lk(mu_);
     nat_pmp_last_attempt_ms_ = now_ms;
@@ -2668,32 +2703,184 @@ void Node::maybe_refresh_nat_pmp_external_endpoint(std::uint64_t now_ms) {
     return;
   }
 
+  std::optional<p2p::NetAddress> mapped;
+  std::uint32_t lease_secs = 0;
+  std::string protocol;
+  std::string pcp_error;
+  bool try_nat_pmp = !cfg_.pcp_enabled;
+  bool nat_pmp_only = false;
+  p2p::pcp::Nonce nonce{};
+  std::optional<p2p::NetAddress> previous;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    nat_pmp_only = pcp_ipv4_nat_pmp_only_;
+    if (std::all_of(pcp_ipv4_nonce_.begin(), pcp_ipv4_nonce_.end(), [](std::uint8_t b) { return b == 0; })) {
+      (void)crypto::secure_random_bytes(pcp_ipv4_nonce_.data(), pcp_ipv4_nonce_.size());
+    }
+    nonce = pcp_ipv4_nonce_;
+    previous = nat_pmp_external_endpoint_;
+  }
+  if (cfg_.pcp_enabled && nat_pmp_only) try_nat_pmp = true;
+  if (cfg_.pcp_enabled && !nat_pmp_only) {
+    p2p::pcp::MapRequest req;
+    req.nonce = nonce;
+    req.internal_port = cfg_.p2p_port;
+    req.suggested_external_port = cfg_.p2p_port;
+    req.suggested_external_ip = p2p::pcp::ipv4_mapped(0);
+    if (previous.has_value()) {
+      if (auto ip = p2p::pcp::parse_ip(previous->ip); ip.has_value() && p2p::pcp::is_ipv4_mapped(*ip)) {
+        req.suggested_external_ip = *ip;
+        req.suggested_external_port = previous->port;
+      }
+    }
+    req.lifetime_secs = std::max<std::uint32_t>(120, cfg_.pcp_lifetime_seconds);
+    const auto outcome = p2p::pcp::request_map(*gateway, 0, server_port, "", req, cfg_.nat_pmp_timeout_ms);
+    switch (outcome.kind) {
+      case p2p::pcp::MapOutcome::Kind::Mapped:
+        mapped = p2p::NetAddress{p2p::pcp::format_ip(outcome.response.external_ip), outcome.response.external_port};
+        lease_secs = outcome.response.lifetime_secs;
+        protocol = "pcp";
+        break;
+      case p2p::pcp::MapOutcome::Kind::NatPmpServer:
+        nat_pmp_only = true;
+        try_nat_pmp = true;
+        log_line("pcp-refresh family=ipv4 status=unsupported gateway=" + *gateway + " fallback=nat-pmp");
+        break;
+      case p2p::pcp::MapOutcome::Kind::Timeout:
+        try_nat_pmp = true;
+        pcp_error = outcome.error;
+        break;
+      default:
+        pcp_error = outcome.error;
+        break;
+    }
+  }
   std::string error;
-  const std::uint32_t lease_secs = std::max<std::uint32_t>(120, cfg_.stun_refresh_interval_ms / 1000U);
-  auto mapped = nat_pmp_map_tcp_endpoint(*gateway, cfg_.p2p_port, cfg_.p2p_port, lease_secs, cfg_.nat_pmp_timeout_ms, &error);
+  if (!mapped.has_value() && try_nat_pmp) {
+    lease_secs = std::max<std::uint32_t>(120, cfg_.stun_refresh_interval_ms / 1000U);
+    mapped = nat_pmp_map_tcp_endpoint(*gateway, cfg_.p2p_port, cfg_.p2p_port, lease_secs, cfg_.nat_pmp_timeout_ms, &error,
+                                      server_port);
+    protocol = "nat-pmp";
+  }
+
   std::lock_guard<std::mutex> lk(mu_);
+  pcp_ipv4_nat_pmp_only_ = nat_pmp_only;
   nat_pmp_last_attempt_ms_ = now_ms;
   if (!mapped.has_value()) {
     nat_pmp_last_success_ = false;
-    nat_pmp_last_error_code_ = error.empty() ? "nat_pmp_map_failed" : error;
+    nat_pmp_last_error_code_ = !error.empty() ? error : (!pcp_error.empty() ? pcp_error : "nat_pmp_map_failed");
     const auto retry_ms = port_mapping_retry_ms(++nat_pmp_consecutive_failures_, cfg_.stun_refresh_interval_ms);
     nat_pmp_next_refresh_ms_ = now_ms + retry_ms;
     if (should_log_port_mapping_failure(nat_pmp_consecutive_failures_)) {
       log_line("nat-pmp-refresh status=failed gateway=" + *gateway + " reason=" + nat_pmp_last_error_code_ +
+               (pcp_error.empty() || pcp_error == nat_pmp_last_error_code_ ? "" : " pcp=" + pcp_error) +
                " failures=" + std::to_string(nat_pmp_consecutive_failures_) + " next_retry_s=" + std::to_string(retry_ms / 1000));
     }
     return;
   }
   nat_pmp_consecutive_failures_ = 0;
+  const bool changed = !nat_pmp_external_endpoint_.has_value() || !(*nat_pmp_external_endpoint_ == *mapped);
   nat_pmp_external_endpoint_ = *mapped;
   nat_pmp_last_success_ = true;
   nat_pmp_last_error_code_.clear();
   nat_pmp_last_success_ms_ = now_ms;
   nat_pmp_mapping_expires_ms_ = now_ms + static_cast<std::uint64_t>(lease_secs) * 1000ULL;
-  const std::uint64_t margin_ms = std::min<std::uint64_t>(
-      std::max<std::uint32_t>(1'000, cfg_.nat_pmp_refresh_margin_ms), static_cast<std::uint64_t>(lease_secs) * 500ULL);
-  nat_pmp_next_refresh_ms_ = nat_pmp_mapping_expires_ms_ > margin_ms ? nat_pmp_mapping_expires_ms_ - margin_ms : now_ms + 1'000;
-  log_line("nat-pmp-refresh status=ok gateway=" + *gateway + " endpoint=" + nat_pmp_external_endpoint_->key());
+  if (protocol == "pcp") {
+    // Renew at half the granted lifetime (RFC 6887 section 11.2.1).
+    nat_pmp_next_refresh_ms_ = now_ms + std::max<std::uint64_t>(1'000, static_cast<std::uint64_t>(lease_secs) * 500ULL);
+  } else {
+    const std::uint64_t margin_ms = std::min<std::uint64_t>(
+        std::max<std::uint32_t>(1'000, cfg_.nat_pmp_refresh_margin_ms), static_cast<std::uint64_t>(lease_secs) * 500ULL);
+    nat_pmp_next_refresh_ms_ =
+        nat_pmp_mapping_expires_ms_ > margin_ms ? nat_pmp_mapping_expires_ms_ - margin_ms : now_ms + 1'000;
+  }
+  if (!changed && protocol == "pcp") return;  // a renewal; the first success was logged
+  const bool usable = advertised_endpoint_likely_public(*mapped);
+  log_line((protocol == "pcp" ? "pcp-refresh family=ipv4" : "nat-pmp-refresh") + std::string(" status=ok gateway=") +
+           *gateway + " endpoint=" + mapped->key() + " lifetime_s=" + std::to_string(lease_secs) +
+           (usable ? "" : " announced=no reason=router-address-not-public (carrier-grade NAT or a second router)"));
+}
+
+// An IPv6 pinhole: the address is already public, PCP only opens the router's firewall for it.
+void Node::refresh_ipv6_pinhole(std::uint64_t now_ms) {
+  const std::uint16_t server_port = cfg_.pcp_ipv6_server_port_for_test != 0 ? cfg_.pcp_ipv6_server_port_for_test : p2p::pcp::kServerPort;
+  std::string server;
+  std::uint32_t scope_id = 0;
+  std::string client;
+  std::string why;
+  if (!cfg_.pcp_ipv6_server_for_test.empty()) {
+    server = cfg_.pcp_ipv6_server_for_test;
+    client = cfg_.pcp_ipv6_client_for_test;
+  } else if (!cfg_.pcp_ipv4_server_for_test.empty()) {
+    why = "no_test_ipv6_router";  // a test that fakes only the IPv4 router
+  } else {
+#ifdef _WIN32
+    why = "unsupported_platform";
+#else
+    const auto slurp = [](const char* path) {
+      std::ifstream in(path);
+      std::ostringstream ss;
+      ss << in.rdbuf();
+      return ss.str();
+    };
+    const auto route = p2p::pcp::default_ipv6_route(slurp("/proc/net/ipv6_route"));
+    if (!route.has_value()) {
+      why = "no_ipv6_default_route";
+    } else if (auto addr = p2p::pcp::stable_global_ipv6(slurp("/proc/net/if_inet6"), route->ifname); !addr.has_value()) {
+      why = "no_global_ipv6_address";
+    } else {
+      server = route->gateway;
+      scope_id = ::if_nametoindex(route->ifname.c_str());
+      client = *addr;
+    }
+#endif
+  }
+  std::optional<p2p::pcp::MapOutcome> outcome;
+  if (why.empty()) {
+    p2p::pcp::MapRequest req;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (client != pcp_ipv6_client_ip_ ||
+          std::all_of(pcp_ipv6_nonce_.begin(), pcp_ipv6_nonce_.end(), [](std::uint8_t b) { return b == 0; })) {
+        (void)crypto::secure_random_bytes(pcp_ipv6_nonce_.data(), pcp_ipv6_nonce_.size());
+        pcp_ipv6_client_ip_ = client;
+      }
+      req.nonce = pcp_ipv6_nonce_;
+    }
+    if (auto c = p2p::pcp::parse_ip(client); c.has_value() && !p2p::pcp::is_ipv4_mapped(*c)) {
+      req.client_ip = *c;
+      req.suggested_external_ip = *c;
+    }
+    req.internal_port = cfg_.p2p_port;
+    req.suggested_external_port = cfg_.p2p_port;
+    req.lifetime_secs = std::max<std::uint32_t>(120, cfg_.pcp_lifetime_seconds);
+    outcome = p2p::pcp::request_map(server, scope_id, server_port, client, req, cfg_.nat_pmp_timeout_ms);
+    if (outcome->kind != p2p::pcp::MapOutcome::Kind::Mapped) why = outcome->error;
+  }
+
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!why.empty() || !outcome.has_value()) {
+    if (why.empty()) why = "pcp_no_answer";
+    const auto retry_ms = port_mapping_retry_ms(++pcp_ipv6_consecutive_failures_, cfg_.stun_refresh_interval_ms);
+    pcp_ipv6_next_refresh_ms_ = now_ms + retry_ms;
+    if (should_log_port_mapping_failure(pcp_ipv6_consecutive_failures_)) {
+      log_line("pcp-refresh family=ipv6 status=failed reason=" + why + (server.empty() ? "" : " gateway=" + server) +
+               " failures=" + std::to_string(pcp_ipv6_consecutive_failures_) + " next_retry_s=" + std::to_string(retry_ms / 1000));
+    }
+    return;
+  }
+  const auto& r = outcome->response;
+  const p2p::NetAddress pinhole{p2p::pcp::format_ip(r.external_ip), r.external_port};
+  const bool changed = !pcp_ipv6_endpoint_.has_value() || !(*pcp_ipv6_endpoint_ == pinhole);
+  pcp_ipv6_consecutive_failures_ = 0;
+  pcp_ipv6_endpoint_ = pinhole;
+  pcp_ipv6_expires_ms_ = now_ms + static_cast<std::uint64_t>(r.lifetime_secs) * 1000ULL;
+  pcp_ipv6_next_refresh_ms_ = now_ms + std::max<std::uint64_t>(1'000, static_cast<std::uint64_t>(r.lifetime_secs) * 500ULL);
+  if (changed) {
+    log_line("pcp-refresh family=ipv6 status=ok gateway=" + server + " endpoint=[" + pinhole.ip + "]:" +
+             std::to_string(pinhole.port) +
+             " lifetime_s=" + std::to_string(r.lifetime_secs));
+  }
 }
 
 void Node::maybe_refresh_upnp_igd_external_endpoint(std::uint64_t now_ms) {

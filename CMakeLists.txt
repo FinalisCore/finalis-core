@@ -319,6 +319,7 @@ add_library(finalis_core
   src/p2p/endpoints.cpp
   src/p2p/hardening.cpp
   src/p2p/messages.cpp
+  src/p2p/pcp.cpp
   src/p2p/peer_manager.cpp
   src/node/node.cpp
   src/node/node_internal.cpp
@@ -576,6 +577,7 @@ add_executable(finalis-tests
   tests/test_main.cpp
   tests/test_codec.cpp
   tests/test_release_manifest.cpp
+  tests/test_pcp.cpp
   tests/test_chain_id.cpp
   tests/test_crypto.cpp
   tests/test_confidential_tx.cpp
