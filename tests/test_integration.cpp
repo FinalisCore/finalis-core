@@ -51,6 +51,8 @@
 #include "node/node.hpp"
 #include "node/node_internal.hpp"
 #include "p2p/framing.hpp"
+#include "p2p/pcp.hpp"
+#include "support/fake_udp_server.hpp"
 #include "p2p/messages.hpp"
 #include "storage/db.hpp"
 #include "consensus/monetary.hpp"
@@ -6898,6 +6900,205 @@ TEST(test_stun_endpoint_announces_p2p_port_not_the_stun_mapped_udp_port) {
   ASSERT_TRUE(advertised.has_value());
   ASSERT_EQ(advertised->ip, std::string("203.0.113.7"));
   ASSERT_EQ(advertised->port, p2p_port);
+}
+
+// --- PCP (RFC 6887) and the NAT-PMP fallback, against fake routers on loopback ---
+namespace {
+namespace pcp = finalis::p2p::pcp;
+
+// A PCP router's MAP answer to `req`, MAP data copied from the request.
+Bytes pcp_map_answer(const Bytes& req, std::uint8_t result, std::uint32_t lifetime, const std::string& ip,
+                     std::uint16_t port) {
+  Bytes r(pcp::kMapMessageSize, 0);
+  r[0] = pcp::kVersion;
+  r[1] = 0x80 | pcp::kOpcodeMap;
+  r[3] = result;
+  for (int i = 0; i < 4; ++i) r[4 + i] = static_cast<std::uint8_t>(lifetime >> (24 - 8 * i));
+  std::copy(req.begin() + 24, req.begin() + 44, r.begin() + 24);
+  r[42] = static_cast<std::uint8_t>(port >> 8);
+  r[43] = static_cast<std::uint8_t>(port);
+  const auto a = *pcp::parse_ip(ip);
+  std::copy(a.begin(), a.end(), r.begin() + 44);
+  return r;
+}
+
+// A STUN server that maps every request to ip:port (XOR-MAPPED-ADDRESS, IPv4).
+std::vector<Bytes> stun_answer(const Bytes& req, std::uint32_t ip, std::uint16_t port) {
+  if (req.size() < 20 || req[0] != 0x00 || req[1] != 0x01) return {};
+  Bytes resp(32, 0);
+  resp[0] = 0x01;
+  resp[1] = 0x01;
+  resp[3] = 12;
+  for (int i = 4; i < 20; ++i) resp[i] = req[i];
+  resp[21] = 0x20;
+  resp[23] = 8;
+  resp[25] = 0x01;
+  const std::uint16_t xport = static_cast<std::uint16_t>(port ^ 0x2112);
+  resp[26] = static_cast<std::uint8_t>(xport >> 8);
+  resp[27] = static_cast<std::uint8_t>(xport);
+  const std::uint32_t xip = ip ^ 0x2112A442u;
+  for (int i = 0; i < 4; ++i) resp[28 + i] = static_cast<std::uint8_t>(xip >> (24 - 8 * i));
+  return {resp};
+}
+
+node::NodeConfig port_mapping_node_cfg(const std::string& base, std::uint16_t p2p_port) {
+  auto cfg = single_node_cfg(base, 1);
+  cfg.disable_p2p = false;
+  cfg.listen = true;
+  cfg.public_mode = true;
+  cfg.bind_ip = "127.0.0.1";
+  cfg.p2p_port = p2p_port;
+  cfg.dns_seeds = false;
+  cfg.network.default_seeds.clear();
+  cfg.nat_pmp_enabled = true;  // with a test router set, only the fakes are asked
+  cfg.upnp_igd_enabled = false;
+  cfg.stun_servers.clear();
+  return cfg;
+}
+
+bool make_port_mapping_node_key(const node::NodeConfig& cfg) {
+  if (!write_mainnet_genesis_file(cfg.genesis_path, 1)) return false;
+  keystore::ValidatorKey key;
+  std::string kerr;
+  return keystore::create_validator_keystore(cfg.validator_key_file, cfg.validator_passphrase, "mainnet", "sc",
+                                             deterministic_seed_for_node_id(0), &key, &kerr);
+}
+
+std::optional<p2p::NetAddress> wait_advertised(node::Node& n, const std::function<bool(const p2p::NetAddress&)>& want,
+                                               std::chrono::seconds timeout) {
+  std::optional<p2p::NetAddress> seen;
+  (void)wait_for([&]() {
+    seen = n.advertised_endpoint_for_test();
+    return seen.has_value() && want(*seen);
+  }, timeout);
+  return seen;
+}
+
+bool ipv6_udp_loopback_available() {
+  finalis::test::FakeUdpServer probe(true, [](const Bytes&) { return std::vector<Bytes>{}; });
+  return probe.port() != 0;
+}
+}  // namespace
+
+// A router that speaks PCP maps the P2P port, and that mapping is announced, off the event loop.
+TEST(test_pcp_router_mapping_is_announced) {
+  const std::string base = unique_test_base("/tmp/finalis_it_pcp_ipv4");
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  const std::uint16_t p2p_port = reserve_test_port();
+  ASSERT_TRUE(p2p_port != 0);
+  std::atomic<int> pcp_requests{0};
+  finalis::test::FakeUdpServer router(false, [&](const Bytes& req) -> std::vector<Bytes> {
+    if (req.size() != pcp::kMapMessageSize || req[0] != pcp::kVersion || req[1] != pcp::kOpcodeMap) return {};
+    ++pcp_requests;
+    return {pcp_map_answer(req, 0, 600, "203.0.113.9", 4711)};
+  });
+  ASSERT_TRUE(router.port() != 0);
+  auto cfg = port_mapping_node_cfg(base, p2p_port);
+  cfg.pcp_ipv4_server_for_test = "127.0.0.1";
+  cfg.pcp_ipv4_server_port_for_test = router.port();
+  ASSERT_TRUE(make_port_mapping_node_key(cfg));
+  std::optional<p2p::NetAddress> advertised;
+  {
+    node::Node n(cfg);
+    ASSERT_TRUE(n.init());
+    n.start();
+    advertised = wait_advertised(n, [](const p2p::NetAddress&) { return true; }, ci_timeout_seconds(20));
+    n.stop();
+  }
+  ASSERT_TRUE(pcp_requests.load() >= 1);
+  ASSERT_TRUE(advertised.has_value());
+  ASSERT_EQ(advertised->key(), std::string("203.0.113.9:4711"));
+}
+
+// A router that answers PCP in NAT-PMP format gets NAT-PMP, and that mapping is announced.
+TEST(test_pcp_falls_back_to_nat_pmp_when_the_router_only_speaks_nat_pmp) {
+  const std::string base = unique_test_base("/tmp/finalis_it_pcp_natpmp");
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  const std::uint16_t p2p_port = reserve_test_port();
+  ASSERT_TRUE(p2p_port != 0);
+  std::atomic<int> pcp_requests{0};
+  std::atomic<int> nat_pmp_maps{0};
+  finalis::test::FakeUdpServer router(false, [&](const Bytes& req) -> std::vector<Bytes> {
+    if (req.size() >= 2 && req[0] != 0) {  // PCP: "unsupported version" in NAT-PMP format (RFC 6886 3.5)
+      ++pcp_requests;
+      return {Bytes{0, static_cast<std::uint8_t>(0x80 | req[1]), 0, 1, 0, 0, 0, 5}};
+    }
+    if (req.size() == 2 && req[1] == 0) return {Bytes{0, 128, 0, 0, 0, 0, 0, 5, 203, 0, 113, 21}};
+    if (req.size() == 12 && req[1] == 2) {
+      ++nat_pmp_maps;
+      return {Bytes{0, 130, 0, 0, 0, 0, 0, 5, req[4], req[5], 0x12, 0x34, 0, 0, 0x02, 0x58}};
+    }
+    return {};
+  });
+  ASSERT_TRUE(router.port() != 0);
+  auto cfg = port_mapping_node_cfg(base, p2p_port);
+  cfg.pcp_ipv4_server_for_test = "127.0.0.1";
+  cfg.pcp_ipv4_server_port_for_test = router.port();
+  ASSERT_TRUE(make_port_mapping_node_key(cfg));
+  std::optional<p2p::NetAddress> advertised;
+  {
+    node::Node n(cfg);
+    ASSERT_TRUE(n.init());
+    n.start();
+    advertised = wait_advertised(n, [](const p2p::NetAddress&) { return true; }, ci_timeout_seconds(20));
+    n.stop();
+  }
+  ASSERT_TRUE(pcp_requests.load() == 1);
+  ASSERT_TRUE(nat_pmp_maps.load() >= 1);
+  ASSERT_TRUE(advertised.has_value());
+  ASSERT_EQ(advertised->key(), std::string("203.0.113.21:4660"));
+}
+
+// Behind carrier-grade NAT: the router maps only its 100.64/10 address (not announced), STUN's IPv4
+// address is announced until no peer reaches it, then the PCP IPv6 pinhole is announced instead.
+TEST(test_pcp_ipv6_pinhole_is_announced_once_the_ipv4_address_is_not_reached) {
+  if (!ipv6_udp_loopback_available()) return;  // no IPv6 loopback here
+  const std::string base = unique_test_base("/tmp/finalis_it_pcp_ipv6");
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  const std::uint16_t p2p_port = reserve_test_port();
+  ASSERT_TRUE(p2p_port != 0);
+  constexpr std::uint32_t kStunIp = (198u << 24) | (51u << 16) | (100u << 8) | 7u;  // 198.51.100.7
+  finalis::test::FakeUdpServer stun(false, [&](const Bytes& req) { return stun_answer(req, kStunIp, p2p_port); });
+  finalis::test::FakeUdpServer router_v4(false, [&](const Bytes& req) -> std::vector<Bytes> {
+    if (req.size() != pcp::kMapMessageSize || req[0] != pcp::kVersion) return {};
+    return {pcp_map_answer(req, 0, 600, "100.64.7.8", p2p_port)};
+  });
+  std::atomic<int> pinholes{0};
+  finalis::test::FakeUdpServer router_v6(true, [&](const Bytes& req) -> std::vector<Bytes> {
+    if (req.size() != pcp::kMapMessageSize || req[0] != pcp::kVersion) return {};
+    ++pinholes;
+    return {pcp_map_answer(req, 0, 600, "2001:db8::5", p2p_port)};
+  });
+  ASSERT_TRUE(stun.port() != 0 && router_v4.port() != 0 && router_v6.port() != 0);
+  auto cfg = port_mapping_node_cfg(base, p2p_port);
+  cfg.stun_servers = {"127.0.0.1:" + std::to_string(stun.port())};
+  cfg.pcp_ipv4_server_for_test = "127.0.0.1";
+  cfg.pcp_ipv6_server_for_test = "::1";
+  cfg.pcp_ipv6_client_for_test = "::1";
+  cfg.pcp_ipv4_server_port_for_test = router_v4.port();
+  cfg.pcp_ipv6_server_port_for_test = router_v6.port();
+  cfg.inbound_reachability_grace_ms = 1500;
+  ASSERT_TRUE(make_port_mapping_node_key(cfg));
+  std::optional<p2p::NetAddress> first;
+  std::optional<p2p::NetAddress> later;
+  {
+    node::Node n(cfg);
+    ASSERT_TRUE(n.init());
+    n.start();
+    first = wait_advertised(n, [](const p2p::NetAddress&) { return true; }, ci_timeout_seconds(20));
+    later = wait_advertised(n, [](const p2p::NetAddress& a) { return a.ip.find(':') != std::string::npos; },
+                            ci_timeout_seconds(20));
+    n.stop();
+  }
+  ASSERT_TRUE(pinholes.load() >= 1);
+  ASSERT_TRUE(first.has_value());
+  ASSERT_EQ(first->key(), "198.51.100.7:" + std::to_string(p2p_port));
+  ASSERT_TRUE(later.has_value());
+  ASSERT_EQ(later->ip, std::string("2001:db8::5"));
+  ASSERT_EQ(later->port, p2p_port);
 }
 
 // A listener that no peer dials in to reports not_seen after the grace period; once a peer completes
