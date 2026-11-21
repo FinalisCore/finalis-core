@@ -1790,7 +1790,7 @@ void Node::on_transition(int peer_id, const Bytes& payload, const Hash32& payloa
     const bool duplicate_accepted = accepted_block_payloads_.contains(payload_id);
     const std::uint64_t next_height = finalized_height_ + 1;
     if (duplicate_accepted && proposal->transition.height < next_height) {
-      log_line("sync-recv-drop peer_id=" + std::to_string(peer_id) +
+      log_trace("sync-recv-drop peer_id=" + std::to_string(peer_id) +
                " type=TRANSITION reason=duplicate-accepted payload_id=" + short_hash_hex(payload_id) +
                " height=" + std::to_string(proposal->transition.height) + " next_height=" +
                std::to_string(next_height));
@@ -1846,10 +1846,13 @@ void Node::on_transition(int peer_id, const Bytes& payload, const Hash32& payloa
     }
     if (accepted) accepted_block_payloads_.insert(payload_id);
     if (!accepted) {
-      log_line("sync-recv-drop peer_id=" + std::to_string(peer_id) +
-               " type=TRANSITION reason=not-accepted path=" + acceptance_path + " payload_id=" +
-               short_hash_hex(payload_id) + " height=" + std::to_string(proposal->transition.height) +
-               " has_cert=" + (b->certificate.has_value() ? "yes" : "no"));
+      const std::string drop_line =
+          "sync-recv-drop peer_id=" + std::to_string(peer_id) + " type=TRANSITION reason=not-accepted path=" +
+          acceptance_path + " payload_id=" + short_hash_hex(payload_id) + " height=" +
+          std::to_string(proposal->transition.height) + " has_cert=" + (b->certificate.has_value() ? "yes" : "no");
+      // Below the tip it is the duplicate already reported above: trace only.
+      if (proposal->transition.height < finalized_height_) log_trace(drop_line);
+      else log_line(drop_line);
     }
   }
   return;
@@ -1868,8 +1871,10 @@ void Node::on_propose(int peer_id, const Bytes& payload, const Hash32& payload_i
            " height=" + std::to_string(p->height) + " round=" + std::to_string(p->round));
   {
     std::lock_guard<std::mutex> lk(mu_);
+    // Routine for a non-validator: peers run one block ahead right after each block, and every vote
+    // in that window is deferred (~70 lines per block on a follower). Trace only.
     if (bootstrap_sync_incomplete_locked(peer_id)) {
-      log_line("defer-consensus peer_id=" + std::to_string(peer_id) + " type=PROPOSE reason=bootstrap-sync-incomplete" +
+      log_trace("defer-consensus peer_id=" + std::to_string(peer_id) + " type=PROPOSE reason=bootstrap-sync-incomplete" +
                " local_height=" + std::to_string(finalized_height_));
       return;
     }
@@ -1932,7 +1937,7 @@ void Node::on_vote(int peer_id, const Bytes& payload, const Hash32& payload_id) 
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (bootstrap_sync_incomplete_locked(peer_id)) {
-      log_line("defer-consensus peer_id=" + std::to_string(peer_id) + " type=VOTE reason=bootstrap-sync-incomplete" +
+      log_trace("defer-consensus peer_id=" + std::to_string(peer_id) + " type=VOTE reason=bootstrap-sync-incomplete" +
                " local_height=" + std::to_string(finalized_height_));
       return;
     }
@@ -1959,7 +1964,7 @@ void Node::on_prevote(int peer_id, const Bytes& payload, const Hash32& payload_i
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (bootstrap_sync_incomplete_locked(peer_id)) {
-      log_line("defer-consensus peer_id=" + std::to_string(peer_id) + " type=PREVOTE reason=bootstrap-sync-incomplete" +
+      log_trace("defer-consensus peer_id=" + std::to_string(peer_id) + " type=PREVOTE reason=bootstrap-sync-incomplete" +
                " local_height=" + std::to_string(finalized_height_));
       return;
     }
@@ -1985,7 +1990,7 @@ void Node::on_timeout_vote(int peer_id, const Bytes& payload, const Hash32& payl
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (bootstrap_sync_incomplete_locked(peer_id)) {
-      log_line("defer-consensus peer_id=" + std::to_string(peer_id) +
+      log_trace("defer-consensus peer_id=" + std::to_string(peer_id) +
                " type=TIMEOUT_VOTE reason=bootstrap-sync-incomplete" +
                " local_height=" + std::to_string(finalized_height_));
       return;
@@ -2169,7 +2174,7 @@ Node::ProposeHandlingResult Node::handle_propose_result(const p2p::ProposeMsg& m
     // Prevotes (the pol's included) and precommits may have arrived before the body.
     on_candidate_body_locked(transition);
     if (finalized_height_ >= msg.height) {
-      log_line("proposal-local-vote-skip height=" + std::to_string(msg.height) + " round=" + std::to_string(msg.round) +
+      log_trace("proposal-local-vote-skip height=" + std::to_string(msg.height) + " round=" + std::to_string(msg.round) +
                " transition=" + short_hash_hex(transition_id) + " reason=already-finalized");
       return ProposeHandlingResult::Accepted;
     }
@@ -2248,9 +2253,13 @@ Node::ProposeHandlingResult Node::handle_propose_result(const p2p::ProposeMsg& m
       if (!local_is_committee_member) vote_reason = "not-committee-member";
       else if (already_prevoted) vote_reason = "already-prevoted";
       else if (vote_reason.empty()) vote_reason = "not-votable";
-      log_line("proposal-local-vote-skip height=" + std::to_string(msg.height) + " round=" + std::to_string(msg.round) +
-               " transition=" + short_hash_hex(transition_id) + " current_round=" + std::to_string(current_round_) +
-               " committee_member=" + std::string(local_is_committee_member ? "yes" : "no") + " reason=" + vote_reason);
+      const std::string skip_line =
+          "proposal-local-vote-skip height=" + std::to_string(msg.height) + " round=" + std::to_string(msg.round) +
+          " transition=" + short_hash_hex(transition_id) + " current_round=" + std::to_string(current_round_) +
+          " committee_member=" + std::string(local_is_committee_member ? "yes" : "no") + " reason=" + vote_reason;
+      // Not a member, or already prevoted (every re-broadcast of the proposal): routine, trace only.
+      if (!local_is_committee_member || already_prevoted) log_trace(skip_line);
+      else log_line(skip_line);
     }
 #ifdef FINALIS_CHAOS_BYZANTINE
     }
@@ -2642,9 +2651,17 @@ bool Node::handle_frontier_block_locked(const FrontierProposal& proposal,
     const bool is_current_tip = transition.height == finalized_height_ && transition_id == finalized_identity_.id;
     if (is_current_tip) clear_sync_request_for_height(transition.height);
     if (!is_current_tip) {
-      log_reject("stale-or-mismatch-height",
-                 " local_height=" + std::to_string(finalized_height_) +
-                     " local_transition=" + short_hash_hex(finalized_identity_.id));
+      const std::string extra = " local_height=" + std::to_string(finalized_height_) +
+                                " local_transition=" + short_hash_hex(finalized_identity_.id);
+      // Below the tip: a duplicate that arrived after this node applied the height, routine during
+      // sync (trace). At the tip height with another id: a conflicting block, always logged.
+      if (transition.height < finalized_height_) {
+        log_trace("frontier-block-reject height=" + std::to_string(transition.height) + " round=" +
+                  std::to_string(transition.round) + " transition=" + short_hash_hex(transition_id) +
+                  " reason=stale-or-mismatch-height" + extra);
+      } else {
+        log_reject("stale-or-mismatch-height", extra);
+      }
     }
     return is_current_tip;
   }

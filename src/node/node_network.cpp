@@ -915,7 +915,7 @@ void Node::on_peer_event(int peer_id, p2p::PeerManager::PeerEventType type, cons
     // send_to raises this event on the same thread, so nothing on this path may take mu_: scoring
     // here froze the validator for good during a transaction burst.
   } else if (type == p2p::PeerManager::PeerEventType::MESSAGE_RX) {
-    log_line("peer-message-rx peer_id=" + std::to_string(peer_id) + " " + detail);
+    log_trace("peer-message-rx peer_id=" + std::to_string(peer_id) + " " + detail);
   }
 }
 
@@ -1046,7 +1046,7 @@ void Node::handle_message(int peer_id, std::uint16_t msg_type, const Bytes& payl
 
   const Hash32 payload_id = message_payload_id(payload);
   if (msg_type == p2p::MsgType::TRANSITION) {
-    log_line("sync-recv-entry peer_id=" + std::to_string(peer_id) + " type=TRANSITION payload_id=" +
+    log_trace("sync-recv-entry peer_id=" + std::to_string(peer_id) + " type=TRANSITION payload_id=" +
              short_hash_hex(payload_id) + " payload_size=" + std::to_string(payload.size()));
   }
   bool known_invalid = false;
@@ -1080,7 +1080,8 @@ void Node::handle_message(int peer_id, std::uint16_t msg_type, const Bytes& payl
     return;
   }
   if (rate_limited) {
-    log_line("sync-recv-drop peer_id=" + std::to_string(peer_id) + " type=" + std::string(msg_type_name(msg_type)) +
+    // Routine while syncing; a peer that keeps it up is scored, and bans are logged.
+    log_trace("sync-recv-drop peer_id=" + std::to_string(peer_id) + " type=" + std::string(msg_type_name(msg_type)) +
              " reason=rate-limited payload_size=" + std::to_string(payload.size()));
     if (rate_limit_drop_is_scored(msg_type)) score_peer(peer_id, p2p::MisbehaviorReason::RATE_LIMIT, "msg-rate");
     return;
@@ -2290,7 +2291,7 @@ bool Node::maybe_request_forward_sync_block_locked(int preferred_peer_id) {
 
       if (outstanding == requested_sync_heights_.end()) requested_sync_heights_[height] = tms;
       requested_sync_height_peers_[{height, peer_id}] = tms;
-      log_line("request-sync-next-height peer_id=" + std::to_string(peer_id) + " next_height=" +
+      log_trace("request-sync-next-height peer_id=" + std::to_string(peer_id) + " next_height=" +
                std::to_string(height) + " fanout=" + std::to_string(fanout));
       (void)p2p_.send_to(peer_id, p2p::MsgType::GET_TRANSITION_BY_HEIGHT,
                          p2p::ser_get_transition_by_height(p2p::GetTransitionByHeightMsg{height}), true);

@@ -30,6 +30,11 @@ QuorumDiagnosis diagnose_quorum(const std::string& state, std::size_t peers, con
                                 const std::map<PubKey32, std::uint64_t>& other_rules_seen_ms, std::uint64_t now_ms);
 // One operator-readable line; empty when the chain is not blocked.
 std::string quorum_blocked_log_line(std::uint64_t height, const QuorumDiagnosis& d);
+// Waiting for quorum is the normal state between blocks. A wait is worth a log line only once the next
+// block is overdue: more than the minimum block interval plus one round timeout since the last
+// finalization.
+bool quorum_wait_is_overdue(std::uint64_t now_ms, std::uint64_t last_finalized_progress_ms,
+                            std::uint64_t min_block_interval_ms, std::uint64_t round_timeout_ms);
 // Records a locked-in upgrade this binary does not implement; from its activation height on it is the
 // halt reason, whatever else the quorum shows (SIGNALED_ACTIVATION §3.6).
 void apply_upgrade_required(std::uint64_t next_height, const Hash32& id, std::uint64_t activation_height,

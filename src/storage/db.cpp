@@ -199,6 +199,11 @@ rocksdb::Options build_rocksdb_options() {
   // its compactions) at the cost of slightly worse negative-lookup performance there.
   options.optimize_filters_for_hits = true;
 
+  // 7. Bound RocksDB's own text info log. Each open rotates LOG to LOG.old.*, and RocksDB keeps up to
+  // 1000 of them by default, so every restart left one behind for good.
+  options.keep_log_file_num = kRocksDbKeepInfoLogFiles;
+  options.max_log_file_size = kRocksDbMaxInfoLogFileBytes;
+
   return options;
 }
 #endif
@@ -1916,6 +1921,9 @@ bool DB::open_secondary(const std::string& path, const std::string& secondary_pa
   rocksdb::Options options = build_rocksdb_options();
   options.create_if_missing = false;
   options.max_open_files = -1;  // required by secondary instances
+  // The lightserver catches up before every request, and each catch-up that finds new writes logs
+  // "Last sequence is N" at info level: the log grew with request count. Keep warnings and errors.
+  options.info_log_level = rocksdb::InfoLogLevel::WARN_LEVEL;
   std::unique_ptr<rocksdb::DB> raw;
   auto s = open_rocksdb_secondary(options, path_, secondary, &raw);
   if (s.ok()) rocks_->db = std::move(raw);

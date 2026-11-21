@@ -1456,7 +1456,9 @@ void Node::event_loop() {
           std::cout << "\n";
         }
         const auto diag = quorum_diagnosis_locked(now_ms);
-        if (runtime_logs_enabled()) {
+        if (runtime_logs_enabled() &&
+            detail::quorum_wait_is_overdue(now_ms, last_finalized_progress_ms_, cfg_.network.min_block_interval_ms,
+                                           cfg_.network.round_timeout_ms)) {
           if (const auto blocked = detail::quorum_blocked_log_line(h, diag); !blocked.empty()) log_line(blocked);
         }
         // Always, like the startup warnings: the operator must act before the activation height.

@@ -361,6 +361,21 @@ TEST(test_quorum_diagnosis_names_missing_signers_and_other_rules) {
 
 // Signaled activation §3.6: a locked-in upgrade this binary lacks is reported before its activation
 // and is the halt reason from then on, whatever the quorum shows.
+// quorum-blocked used to be logged on every status summary, about 4 times per healthy block (1,926
+// lines a day on a testnet host). Only an overdue block is worth a line.
+TEST(test_quorum_wait_logged_only_when_block_overdue) {
+  constexpr std::uint64_t min_interval = 180'000;
+  constexpr std::uint64_t round_timeout = 30'000;
+  constexpr std::uint64_t last = 5'000'000;
+  using node::detail::quorum_wait_is_overdue;
+  ASSERT_TRUE(!quorum_wait_is_overdue(last + 1'000, last, min_interval, round_timeout));        // just finalized
+  ASSERT_TRUE(!quorum_wait_is_overdue(last + min_interval, last, min_interval, round_timeout));  // normal wait
+  ASSERT_TRUE(!quorum_wait_is_overdue(last + min_interval + round_timeout, last, min_interval, round_timeout));
+  ASSERT_TRUE(quorum_wait_is_overdue(last + min_interval + round_timeout + 1, last, min_interval, round_timeout));
+  ASSERT_TRUE(quorum_wait_is_overdue(last + 4 * 3'600'000ULL, last, min_interval, round_timeout));  // a real stall
+  ASSERT_TRUE(!quorum_wait_is_overdue(last - 1, last, min_interval, round_timeout));  // clock behind: never
+}
+
 TEST(test_quorum_diagnosis_reports_upgrade_required) {
   std::vector<PubKey32> committee(3);
   for (std::size_t i = 0; i < committee.size(); ++i) committee[i].fill(static_cast<std::uint8_t>(0x20 + i));

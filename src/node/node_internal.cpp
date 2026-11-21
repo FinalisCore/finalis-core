@@ -1159,6 +1159,12 @@ QuorumDiagnosis diagnose_quorum(const std::string& state, std::size_t peers, con
   return d;
 }
 
+bool quorum_wait_is_overdue(std::uint64_t now_ms, std::uint64_t last_finalized_progress_ms,
+                            std::uint64_t min_block_interval_ms, std::uint64_t round_timeout_ms) {
+  if (now_ms < last_finalized_progress_ms) return false;
+  return now_ms - last_finalized_progress_ms > min_block_interval_ms + round_timeout_ms;
+}
+
 std::string quorum_blocked_log_line(std::uint64_t height, const QuorumDiagnosis& d) {
   if (d.halt_reason.empty()) return {};
   std::ostringstream oss;
