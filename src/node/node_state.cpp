@@ -639,7 +639,8 @@ bool Node::persist_finalized_frontier_record(const consensus::CanonicalFrontierR
       batch.put_rejected_tx(txid, height);
       continue;
     }
-    batch.put_tx_index(txid, height, tx_index++, ordered_record);
+    // The bytes are the finalized record written above: the index stores where it is, not a copy.
+    batch.put_tx_index_record(txid, height, tx_index++, seq);
     if (identity->timed) {
       // An escrowed envelope: its fee input is spent here and its change created here.
       const auto timed = TxTimed::parse(ordered_record);

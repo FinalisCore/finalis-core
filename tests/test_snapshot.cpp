@@ -59,7 +59,7 @@ std::string export_minimal_snapshot(const std::string& stem, const Hash32& genes
 
 TEST(test_snapshot_manifest_serialize_roundtrip) {
   storage::SnapshotManifest manifest;
-  manifest.format_version = 2;
+  manifest.format_version = 3;
   manifest.genesis_hash.fill(0x11);
   manifest.genesis_artifact_id.fill(0x22);
   manifest.finalized_height = 42;
@@ -186,7 +186,9 @@ TEST(test_snapshot_import_rejects_genesis_mismatch_without_writing) {
   err.clear();
   ASSERT_TRUE(!storage::import_snapshot_bundle(dst, snapshot_path, node_genesis, &imported, &err));
   ASSERT_TRUE(err.find("snapshot genesis mismatch; reject import") != std::string::npos);
-  ASSERT_TRUE(dst.scan_prefix("").empty());
+  auto written = dst.scan_prefix("");
+  written.erase(storage::key_storage_format());  // recorded by open, before the import
+  ASSERT_TRUE(written.empty());
 }
 
 // Everything fast start loads into the consensus state travels in the snapshot: without committee

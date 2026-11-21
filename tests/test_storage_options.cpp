@@ -213,4 +213,92 @@ TEST(test_storage_compresses_every_level_with_supported_codecs) {
   std::filesystem::remove_all(dir, ec);
 }
 
+// A finalized transaction's bytes were stored in its finalized record (IR:<seq>) and again in its tx
+// index (X:<txid>). The index now stores where the record is, and reads the bytes from it: about a
+// third of a testnet-3 database. Timed-settlement bodies have no record of their own and keep their
+// bytes inline.
+TEST(test_tx_index_points_at_finalized_record_instead_of_copying_bytes) {
+  const std::string dir = finalis::test::unique_test_base("/tmp/finalis_storage_options_txref");
+  std::filesystem::create_directories(dir);
+  storage::DB db;
+  ASSERT_TRUE(db.open(dir));
+  Hash32 txid{};
+  txid.fill(0x61);
+  Bytes tx_bytes(400, 0x00);
+  for (std::size_t i = 0; i < tx_bytes.size(); ++i) tx_bytes[i] = static_cast<std::uint8_t>(i * 7 + 3);
+  {
+    storage::DB::Batch batch(db);
+    ASSERT_TRUE(batch.put_ingress_record(41, tx_bytes));
+    batch.put_tx_index_record(txid, 12, 3, 41);
+    ASSERT_TRUE(db.write_batch(batch));
+  }
+  const auto raw = db.get(storage::key_txidx(txid));
+  ASSERT_TRUE(raw.has_value());
+  ASSERT_TRUE(raw->size() < 32);  // a location, not a copy
+  const auto loc = db.get_tx_index(txid);
+  ASSERT_TRUE(loc.has_value());
+  ASSERT_EQ(loc->height, 12u);
+  ASSERT_EQ(loc->tx_index, 3u);
+  ASSERT_TRUE(loc->tx_bytes == tx_bytes);
+  ASSERT_TRUE(db.get_ingress_bytes(txid) == std::optional<Bytes>(tx_bytes));
+
+  // Inline form, as for a timed-settlement body.
+  Hash32 body_txid{};
+  body_txid.fill(0x62);
+  ASSERT_TRUE(db.put_tx_index(body_txid, 13, 0, Bytes{0x0a, 0x0b}));
+  ASSERT_TRUE(db.get_tx_index(body_txid)->tx_bytes == (Bytes{0x0a, 0x0b}));
+
+  // An index that points at a record this DB lacks reads as absent, never as other bytes.
+  Hash32 dangling{};
+  dangling.fill(0x63);
+  {
+    storage::DB::Batch batch(db);
+    batch.put_tx_index_record(dangling, 14, 0, 999);
+    ASSERT_TRUE(db.write_batch(batch));
+  }
+  ASSERT_TRUE(!db.get_tx_index(dangling).has_value());
+  db.close();
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+// The tx index format changed with no migration (no chain to migrate before mainnet). A database
+// written before it must be refused with a clear reason, not misread.
+TEST(test_storage_refuses_database_from_before_current_format) {
+  const std::string dir = finalis::test::unique_test_base("/tmp/finalis_storage_options_format");
+  std::filesystem::create_directories(dir);
+  {
+    storage::DB db;
+    ASSERT_TRUE(db.open(dir));  // a new database records the current format
+    ASSERT_TRUE(db.get(storage::key_storage_format()).has_value());
+    // Make it look like a database from an older release: chain data, no format record.
+    ASSERT_TRUE(db.put(storage::key_genesis_hash(), Bytes(32, 0x11)));
+    ASSERT_TRUE(db.erase(storage::key_storage_format()));
+    db.close();
+  }
+  {
+    storage::DB db;
+    std::string error;
+    ASSERT_TRUE(!db.open(dir, &error));
+    ASSERT_TRUE(error.find("resync") != std::string::npos);
+    storage::DB ro;
+    std::string ro_error;
+    ASSERT_TRUE(!ro.open_readonly(dir, &ro_error));
+    ASSERT_TRUE(ro_error.find("resync") != std::string::npos);
+  }
+  {
+    // A format record from a newer release is refused too.
+    storage::DB db;
+    ASSERT_TRUE(db.open(dir + "-newer"));
+    ASSERT_TRUE(db.put(storage::key_storage_format(), Bytes{0xff, 0xff, 0x00, 0x00}));
+    db.close();
+    std::string error;
+    ASSERT_TRUE(!db.open(dir + "-newer", &error));
+    ASSERT_TRUE(error.find("newer") != std::string::npos);
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::remove_all(dir + "-newer", ec);
+}
+
 #endif

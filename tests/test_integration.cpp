@@ -3051,6 +3051,9 @@ TEST(test_tx_finalized_and_visible_on_all_nodes) {
   for (const auto& n : nodes) {
     ASSERT_TRUE(!n->has_raw_ingress_bytes_for_test(txid));
     ASSERT_TRUE(n->ingress_bytes_for_test(txid) == std::optional<Bytes>(tx_bytes));
+    // The tx index stores where the finalized record is, not another copy of it.
+    const auto index_size = n->raw_tx_index_size_for_test(txid);
+    ASSERT_TRUE(index_size.has_value() && *index_size < 32 && *index_size < tx_bytes.size());
   }
 }
 

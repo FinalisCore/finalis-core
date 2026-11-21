@@ -50,6 +50,24 @@ node::NodeConfig make_cfg(const std::string& db_path) {
 
 }  // namespace
 
+// A database from before the current storage format cannot be fixed by restarting: init fails with
+// the operator-action flag, which finalis-node turns into exit 78 so systemd stops restarting it.
+TEST(test_node_init_on_old_format_database_requires_operator_action) {
+  const std::string path = unique_test_base("/tmp/finalis_node_old_format_db");
+  std::filesystem::remove_all(path);
+  {
+    storage::DB db;
+    ASSERT_TRUE(db.open(path));
+    ASSERT_TRUE(db.put(storage::key_genesis_hash(), Bytes(32, 0x22)));
+    ASSERT_TRUE(db.erase(storage::key_storage_format()));
+    db.close();
+  }
+  node::Node n(make_cfg(path));
+  ASSERT_TRUE(!n.init());
+  ASSERT_TRUE(n.init_requires_operator_action());
+  std::filesystem::remove_all(path);
+}
+
 TEST(test_timed_settlement_row_keeps_outcome_and_only_a_real_body) {
   consensus::TimedSettlementRecord record;
   record.timed_txid.fill(0x11);

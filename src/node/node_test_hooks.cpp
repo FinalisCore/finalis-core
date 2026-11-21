@@ -298,6 +298,13 @@ std::optional<Bytes> Node::ingress_bytes_for_test(const Hash32& txid) const {
   return db_.get_ingress_bytes(txid);
 }
 
+std::optional<std::size_t> Node::raw_tx_index_size_for_test(const Hash32& txid) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto raw = db_.get(storage::key_txidx(txid));
+  if (!raw.has_value()) return std::nullopt;
+  return raw->size();
+}
+
 bool Node::has_utxo_for_test(const OutPoint& op, TxOut* out) const {
   std::lock_guard<std::mutex> lk(mu_);
   auto it = utxos_.find(op);

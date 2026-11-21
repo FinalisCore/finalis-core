@@ -372,6 +372,8 @@ class Node {
   // reader gets for it (that copy, or the finalized tx index).
   bool has_raw_ingress_bytes_for_test(const Hash32& txid) const;
   std::optional<Bytes> ingress_bytes_for_test(const Hash32& txid) const;
+  // Size of the stored tx index value of `txid` (a location, not a copy, for a finalized record).
+  std::optional<std::size_t> raw_tx_index_size_for_test(const Hash32& txid) const;
   // Chain domain this node signs consensus messages under (consensus_chain_domain). Throws before init().
   const Hash32& consensus_domain_for_test() const;
   std::string proposer_path_for_next_height_for_test() const;

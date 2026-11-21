@@ -1410,6 +1410,7 @@ std::string key_finality_certificate_height(std::uint64_t height) {
   return "FC:H:" + hex_encode(w.data());
 }
 std::string key_tip() { return "T:"; }
+std::string key_storage_format() { return "DBFORMAT"; }
 std::string key_genesis_hash() { return "G:"; }
 std::string key_genesis_artifact() { return "GB:"; }
 std::string key_genesis_json() { return "G:J"; }
@@ -1710,10 +1711,29 @@ bool DB::Batch::set_finalized_frontier_height(std::uint64_t height) {
   return true;
 }
 
+namespace {
+// Tx index value: height, position, then where the bytes are.
+constexpr std::uint8_t kTxIndexInlineBytes = 0;     // varbytes follow (timed-settlement bodies)
+constexpr std::uint8_t kTxIndexFinalizedRecord = 1;  // u64 seq of IR:<seq> follows
+}  // namespace
+
+void DB::Batch::put_tx_index_record(const Hash32& txid, std::uint64_t height, std::uint32_t tx_index,
+                                    std::uint64_t ingress_seq) {
+  codec::ByteWriter w;
+  w.u64le(height);
+  w.u32le(tx_index);
+  w.u8(kTxIndexFinalizedRecord);
+  w.u64le(ingress_seq);
+  put(key_txidx(txid), w.take());
+  // The finalized record now holds the bytes; the certified-ingress copy is redundant.
+  erase(key_ingress_bytes(txid));
+}
+
 void DB::Batch::put_tx_index(const Hash32& txid, std::uint64_t height, std::uint32_t tx_index, const Bytes& tx_bytes) {
   codec::ByteWriter w;
   w.u64le(height);
   w.u32le(tx_index);
+  w.u8(kTxIndexInlineBytes);
   w.varbytes(tx_bytes);
   put(key_txidx(txid), w.take());
   // The index now holds the bytes; the certified-ingress copy is redundant (get_ingress_bytes).
@@ -1869,6 +1889,52 @@ bool DB::write_batch_durable(Batch& batch, std::string* error) {
 }
 // --- end DB::Batch ----------------------------------------------------------
 
+bool DB::check_storage_format(bool may_write, std::string* error) {
+  needs_resync_ = false;
+  const auto fail = [&](const std::string& why) {
+    needs_resync_ = true;
+    if (error) {
+      *error = "database " + path_ + ": " + why +
+               ", so it needs a resync: stop the node, keep keystore/, peers.dat and addrman.dat, move the "
+               "rest of the directory aside and start again (docs/operations/QUICK_START.md, section 8)";
+    }
+    close();
+    return false;
+  };
+  if (const auto stored = get(key_storage_format()); stored.has_value()) {
+    std::uint32_t version = 0;
+    if (!codec::parse_exact(*stored, [&](codec::ByteReader& r) {
+          auto v = r.u32le();
+          if (!v) return false;
+          version = *v;
+          return true;
+        })) {
+      return fail("unreadable storage format record");
+    }
+    if (version > kStorageFormatVersion) {
+      return fail("written by a newer release (storage format " + std::to_string(version) + ", this release reads " +
+                  std::to_string(kStorageFormatVersion) + ")");
+    }
+    if (version < kStorageFormatVersion) {
+      return fail("storage format " + std::to_string(version) + " is older than this release's " +
+                  std::to_string(kStorageFormatVersion));
+    }
+    return true;
+  }
+  if (get(key_genesis_hash()).has_value() || get(key_tip()).has_value()) {
+    return fail("written by a release before storage format " + std::to_string(kStorageFormatVersion));
+  }
+  if (!may_write) return true;  // empty: nothing to misread
+  codec::ByteWriter w;
+  w.u32le(kStorageFormatVersion);
+  if (!put(key_storage_format(), w.take())) {
+    if (error) *error = "database " + path_ + ": cannot record the storage format";
+    close();
+    return false;
+  }
+  return true;
+}
+
 bool DB::open(const std::string& path, std::string* error) {
   path_ = expand_user_home(path);
   (void)ensure_private_dir(path_);
@@ -1886,7 +1952,7 @@ bool DB::open(const std::string& path, std::string* error) {
     return false;
   }
   rocks_->db = std::move(raw);
-  return true;
+  return check_storage_format(/*may_write=*/true, error);
 #else
   std::error_code ec;
   std::filesystem::create_directories(path_, ec);
@@ -1894,7 +1960,7 @@ bool DB::open(const std::string& path, std::string* error) {
     if (error) *error = "in-memory fallback store: load_file failed";
     return false;
   }
-  return true;
+  return check_storage_format(/*may_write=*/true, error);
 #endif
 }
 
@@ -1916,7 +1982,7 @@ bool DB::open_readonly(const std::string& path, std::string* error) {
     return false;
   }
   rocks_->db = std::move(raw);
-  return true;
+  return check_storage_format(/*may_write=*/false, error);
 #else
   std::error_code ec;
   std::filesystem::create_directories(path_, ec);
@@ -1924,7 +1990,7 @@ bool DB::open_readonly(const std::string& path, std::string* error) {
     if (error) *error = "in-memory fallback store: load_file failed";
     return false;
   }
-  return true;
+  return check_storage_format(/*may_write=*/false, error);
 #endif
 }
 
@@ -1952,7 +2018,7 @@ bool DB::open_secondary(const std::string& path, const std::string& secondary_pa
     return false;
   }
   secondary_ = true;
-  return true;
+  return check_storage_format(/*may_write=*/false, error);
 #else
   (void)secondary_path;
   return open_readonly(path, error);
@@ -2629,6 +2695,7 @@ bool DB::put_tx_index(const Hash32& txid, std::uint64_t height, std::uint32_t tx
   codec::ByteWriter w;
   w.u64le(height);
   w.u32le(tx_index);
+  w.u8(kTxIndexInlineBytes);
   w.varbytes(tx_bytes);
   // The index now holds the bytes; the certified-ingress copy is redundant (get_ingress_bytes).
   return put(key_txidx(txid), w.take()) && erase(key_ingress_bytes(txid));
@@ -2729,17 +2796,32 @@ std::optional<DB::TxLocation> DB::get_tx_index(const Hash32& txid) const {
   auto b = get(key_txidx(txid));
   if (!b.has_value()) return std::nullopt;
   TxLocation out;
+  std::optional<std::uint64_t> record_seq;
   if (!codec::parse_exact(*b, [&](codec::ByteReader& r) {
         auto h = r.u64le();
         auto i = r.u32le();
-        auto tx = r.varbytes();
-        if (!h || !i || !tx) return false;
+        auto kind = r.u8();
+        if (!h || !i || !kind) return false;
         out.height = *h;
         out.tx_index = *i;
+        if (*kind == kTxIndexFinalizedRecord) {
+          auto seq = r.u64le();
+          if (!seq) return false;
+          record_seq = *seq;
+          return true;
+        }
+        if (*kind != kTxIndexInlineBytes) return false;
+        auto tx = r.varbytes();
+        if (!tx) return false;
         out.tx_bytes = *tx;
         return true;
       })) {
     return std::nullopt;
+  }
+  if (record_seq.has_value()) {
+    auto record = get_ingress_record(*record_seq);
+    if (!record.has_value()) return std::nullopt;  // never another transaction's bytes
+    out.tx_bytes = std::move(*record);
   }
   return out;
 }

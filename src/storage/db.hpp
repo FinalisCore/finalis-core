@@ -292,6 +292,10 @@ struct TimedSettlementRow {
 inline constexpr std::size_t kRocksDbKeepInfoLogFiles = 3;
 inline constexpr std::size_t kRocksDbMaxInfoLogFileBytes = 4 * 1024 * 1024;
 
+// On-disk format of this database. 2: the tx index stores the location of a finalized record instead
+// of a copy of its bytes. No migration: an older database is refused and must be resynced.
+inline constexpr std::uint32_t kStorageFormatVersion = 2;
+
 class DB {
  public:
   DB();
@@ -340,6 +344,9 @@ class DB {
     // Unchecked: thin wrappers reusing the same key/serialization helpers the
     // single-op methods use, so encoding can't drift between the two paths.
     void put_tx_index(const Hash32& txid, std::uint64_t height, std::uint32_t tx_index, const Bytes& tx_bytes);
+    // The same index entry for a transaction whose bytes are the finalized record IR:<ingress_seq>: it
+    // stores the location only, and get_tx_index reads the bytes from the record.
+    void put_tx_index_record(const Hash32& txid, std::uint64_t height, std::uint32_t tx_index, std::uint64_t ingress_seq);
     // A transaction carried by the finalized slice at `height` but rejected by frontier execution.
     // It has no tx index entry: it moved no funds.
     void put_rejected_tx(const Hash32& txid, std::uint64_t height);
@@ -402,6 +409,8 @@ class DB {
   // a bare `false` return can't carry. Optional and defaulted so none of the
   // existing call sites across the codebase need to change.
   bool open(const std::string& path, std::string* error = nullptr);
+  // The last open failed because the database is from another storage format: an operator must resync.
+  bool needs_resync() const { return needs_resync_; }
   bool open_readonly(const std::string& path, std::string* error = nullptr);
   // Read-only follower of a DB another process has open for writing. Reads see the state as of
   // the last catch_up_with_primary(); `secondary_path` holds the follower's own info log.
@@ -557,6 +566,11 @@ class DB {
   std::vector<ScriptHistoryEntry> get_script_history(const Hash32& scripthash) const;
 
  private:
+  // After an open: a database with chain data but no format record, or another format, is refused
+  // (resync). A new database records the current format when `may_write`.
+  bool check_storage_format(bool may_write, std::string* error);
+  bool needs_resync_{false};
+
   std::string path_;
   bool readonly_{false};
   bool secondary_{false};
@@ -586,6 +600,8 @@ std::string key_tip();
 std::string key_upgrade_record(const Hash32& upgrade_id);
 std::string key_upgrade_record_prefix();
 std::string key_genesis_hash();
+std::string key_storage_format();
+std::string key_txidx(const Hash32& txid);
 std::string key_genesis_artifact();
 std::string key_genesis_json();
 std::string key_root_index(const std::string& kind, std::uint64_t height);
