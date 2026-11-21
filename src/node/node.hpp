@@ -368,6 +368,10 @@ class Node {
   std::vector<std::pair<OutPoint, TxOut>> find_utxos_by_pubkey_hash_for_test(
       const std::array<std::uint8_t, 20>& pkh) const;
   bool has_utxo_for_test(const OutPoint& op, TxOut* out = nullptr) const;
+  // Whether the certified-ingress copy (IB:) of `txid` is still stored, and the bytes every ingress
+  // reader gets for it (that copy, or the finalized tx index).
+  bool has_raw_ingress_bytes_for_test(const Hash32& txid) const;
+  std::optional<Bytes> ingress_bytes_for_test(const Hash32& txid) const;
   // Chain domain this node signs consensus messages under (consensus_chain_domain). Throws before init().
   const Hash32& consensus_domain_for_test() const;
   std::string proposer_path_for_next_height_for_test() const;

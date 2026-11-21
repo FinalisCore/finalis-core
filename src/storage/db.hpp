@@ -604,6 +604,7 @@ std::string key_ingress_record_prefix();
 std::string key_finalized_ingress_tip();
 std::string key_ingress_certificate_prefix();
 std::string key_ingress_bytes_prefix();
+std::string key_ingress_bytes(const Hash32& txid);
 std::string key_frontier_transition(const Hash32& id);
 std::string key_frontier_transition_prefix();
 std::string key_finalized_frontier_height();

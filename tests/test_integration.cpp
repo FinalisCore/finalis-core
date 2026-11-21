@@ -3045,6 +3045,13 @@ TEST(test_tx_finalized_and_visible_on_all_nodes) {
     }
     return true;
   }, ci_timeout_seconds(240)));
+  // Final on every node: the certified-ingress copy is gone, and ingress readers (serving ranges to
+  // peers, duplicate checks) still get the exact bytes, from the tx index.
+  const auto tx_bytes = tx->serialize();
+  for (const auto& n : nodes) {
+    ASSERT_TRUE(!n->has_raw_ingress_bytes_for_test(txid));
+    ASSERT_TRUE(n->ingress_bytes_for_test(txid) == std::optional<Bytes>(tx_bytes));
+  }
 }
 
 TEST(test_epoch_ticket_challenge_anchor_ignores_pending_mempool_state) {

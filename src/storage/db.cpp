@@ -16,6 +16,7 @@
 
 #ifdef SC_HAS_ROCKSDB
 #include <rocksdb/cache.h>
+#include <rocksdb/convenience.h>
 #include <rocksdb/db.h>
 #include <rocksdb/env.h>
 #include <rocksdb/rate_limiter.h>
@@ -173,6 +174,22 @@ rocksdb::Options build_rocksdb_options() {
   // instead of ad hoc individual knobs that can drift out of a sane combination.
   const auto memtable_budget_mb = rocksdb_target_memtable_budget_mb();
   options.OptimizeLevelStyleCompaction(memtable_budget_mb * 1024ULL * 1024ULL);
+
+  // 2b. Compress every level. The bundle above leaves levels 0 and 1 uncompressed, and at this level
+  // base that is most of a young chain. A fast codec everywhere, the dense one at the bottom where data
+  // settles. Only codecs this RocksDB build links: asking for a missing one makes Open fail.
+  {
+    const auto supported = rocksdb::GetSupportedCompressions();
+    const auto has = [&](rocksdb::CompressionType t) {
+      return std::find(supported.begin(), supported.end(), t) != supported.end();
+    };
+    const rocksdb::CompressionType fast = has(rocksdb::kLZ4Compression)      ? rocksdb::kLZ4Compression
+                                          : has(rocksdb::kSnappyCompression) ? rocksdb::kSnappyCompression
+                                                                             : rocksdb::kNoCompression;
+    options.compression = fast;
+    options.compression_per_level.assign(static_cast<std::size_t>(options.num_levels), fast);
+    options.bottommost_compression = has(rocksdb::kZSTD) ? rocksdb::kZSTD : fast;
+  }
 
   // 3. Explicit, bounded soft-throttle: slowdown triggers well before stop, and
   // delayed_write_rate is set so "slow" means a known rate, not an unbounded stall.
@@ -1699,6 +1716,8 @@ void DB::Batch::put_tx_index(const Hash32& txid, std::uint64_t height, std::uint
   w.u32le(tx_index);
   w.varbytes(tx_bytes);
   put(key_txidx(txid), w.take());
+  // The index now holds the bytes; the certified-ingress copy is redundant (get_ingress_bytes).
+  erase(key_ingress_bytes(txid));
 }
 
 void DB::Batch::put_rejected_tx(const Hash32& txid, std::uint64_t height) {
@@ -2611,7 +2630,8 @@ bool DB::put_tx_index(const Hash32& txid, std::uint64_t height, std::uint32_t tx
   w.u64le(height);
   w.u32le(tx_index);
   w.varbytes(tx_bytes);
-  return put(key_txidx(txid), w.take());
+  // The index now holds the bytes; the certified-ingress copy is redundant (get_ingress_bytes).
+  return put(key_txidx(txid), w.take()) && erase(key_ingress_bytes(txid));
 }
 
 std::optional<std::uint64_t> DB::get_rejected_tx_height(const Hash32& txid) const {
@@ -2862,15 +2882,24 @@ std::optional<Bytes> DB::get_ingress_certificate(std::uint32_t lane, std::uint64
 
 bool DB::put_ingress_bytes(const Hash32& txid, const Bytes& tx_bytes) {
   const auto key = key_ingress_bytes(txid);
-  if (auto existing = get(key); existing.has_value() && *existing != tx_bytes) {
-    std::cerr << "finalized-state-invariant-violation source=db-write-ingress-bytes txid="
-              << hex_encode(Bytes(txid.begin(), txid.end())) << "\n";
-    return false;
+  if (auto existing = get_ingress_bytes(txid); existing.has_value()) {
+    if (*existing != tx_bytes) {
+      std::cerr << "finalized-state-invariant-violation source=db-write-ingress-bytes txid="
+                << hex_encode(Bytes(txid.begin(), txid.end())) << "\n";
+      return false;
+    }
+    if (get_tx_index(txid).has_value()) return true;  // finalized: the index already holds them
   }
   return put(key, tx_bytes);
 }
 
-std::optional<Bytes> DB::get_ingress_bytes(const Hash32& txid) const { return get(key_ingress_bytes(txid)); }
+// A certified transaction's bytes live under IB: until it is finalized, then only in its tx index:
+// put_tx_index drops the IB: copy. Callers see one store either way.
+std::optional<Bytes> DB::get_ingress_bytes(const Hash32& txid) const {
+  if (auto bytes = get(key_ingress_bytes(txid)); bytes.has_value()) return bytes;
+  if (auto loc = get_tx_index(txid); loc.has_value()) return std::move(loc->tx_bytes);
+  return std::nullopt;
+}
 
 bool DB::append_ingress_record_atomic(const Bytes& cert_bytes, const Bytes& tx_bytes, const LaneState& next_state) {
   const auto cert = IngressCertificate::parse(cert_bytes);
@@ -2895,7 +2924,8 @@ bool DB::append_ingress_record_atomic(const Bytes& cert_bytes, const Bytes& tx_b
     return fail("missing-lane-state");
   }
   Batch batch(*this);
-  batch.put(key_ingress_bytes(cert->txid), tx_bytes);
+  // A transaction already finalized keeps its bytes in the tx index only (get_ingress_bytes).
+  if (!get_tx_index(cert->txid).has_value()) batch.put(key_ingress_bytes(cert->txid), tx_bytes);
   batch.put(key_ingress_certificate(cert->lane, cert->seq), cert_bytes);
   batch.put(key_lane_state(cert->lane), next_state.serialize());
   return write_batch(batch);

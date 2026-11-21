@@ -288,6 +288,16 @@ std::vector<std::pair<OutPoint, TxOut>> Node::find_utxos_by_pubkey_hash_for_test
   return out;
 }
 
+bool Node::has_raw_ingress_bytes_for_test(const Hash32& txid) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return db_.get(storage::key_ingress_bytes(txid)).has_value();
+}
+
+std::optional<Bytes> Node::ingress_bytes_for_test(const Hash32& txid) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return db_.get_ingress_bytes(txid);
+}
+
 bool Node::has_utxo_for_test(const OutPoint& op, TxOut* out) const {
   std::lock_guard<std::mutex> lk(mu_);
   auto it = utxos_.find(op);

@@ -7,6 +7,7 @@
 #include "test_framework.hpp"
 #include "support/test_paths.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +16,10 @@
 #include <string>
 
 #include "storage/db.hpp"
+
+#ifdef SC_HAS_ROCKSDB
+#include <rocksdb/convenience.h>
+#endif
 
 using namespace finalis;
 
@@ -39,8 +44,8 @@ class ScopedEnv {
   std::optional<std::string> old_;
 };
 
-// write_buffer_size of the default column family in the newest OPTIONS-* file.
-std::optional<std::uint64_t> persisted_write_buffer_size(const std::string& dir) {
+// The value of `name` in the default column family of the newest OPTIONS-* file.
+std::optional<std::string> persisted_cf_option(const std::string& dir, const std::string& name) {
   std::filesystem::path newest;
   for (const auto& e : std::filesystem::directory_iterator(dir)) {
     const auto name = e.path().filename().string();
@@ -57,11 +62,17 @@ std::optional<std::uint64_t> persisted_write_buffer_size(const std::string& dir)
       in_default_cf = line.rfind("[CFOptions \"default\"]", 0) == 0;
       continue;
     }
-    const auto key = line.find("write_buffer_size=");
+    const auto key = line.find(name + "=");
     if (in_default_cf && key != std::string::npos && line.find_first_not_of(" \t") == key)
-      return std::stoull(line.substr(key + std::string("write_buffer_size=").size()));
+      return line.substr(key + name.size() + 1);
   }
   return std::nullopt;
+}
+
+std::optional<std::uint64_t> persisted_write_buffer_size(const std::string& dir) {
+  const auto v = persisted_cf_option(dir, "write_buffer_size");
+  if (!v.has_value()) return std::nullopt;
+  return std::stoull(*v);
 }
 
 std::optional<std::uint64_t> write_buffer_size_after_open(const std::string& tag) {
@@ -168,6 +179,36 @@ TEST(test_storage_info_logs_are_bounded_across_restarts) {
   }
   const auto logs = info_log_files(dir);
   ASSERT_TRUE(logs.count <= storage::kRocksDbKeepInfoLogFiles);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+// Nothing was compressed before: the level-style defaults leave levels 0 and 1 uncompressed, and with
+// a 64-256 MB level base the whole testnet DB sat there (253 MB on disk for 236 MB of data). Full
+// compaction of a testnet-3 copy measured -8% with LZ4 and -12% with ZSTD: every level now uses the
+// fast codec, the bottom level the dense one, each only if this RocksDB build supports it.
+TEST(test_storage_compresses_every_level_with_supported_codecs) {
+  const std::string dir = finalis::test::unique_test_base("/tmp/finalis_storage_options_compression");
+  std::filesystem::create_directories(dir);
+  {
+    storage::DB db;
+    ASSERT_TRUE(db.open(dir));
+    db.close();
+  }
+  const auto supported = rocksdb::GetSupportedCompressions();
+  const auto has = [&](rocksdb::CompressionType t) {
+    return std::find(supported.begin(), supported.end(), t) != supported.end();
+  };
+  const auto per_level = persisted_cf_option(dir, "compression_per_level");
+  const auto bottommost = persisted_cf_option(dir, "bottommost_compression");
+  ASSERT_TRUE(per_level.has_value());
+  ASSERT_TRUE(bottommost.has_value());
+  if (has(rocksdb::kLZ4Compression)) {
+    ASSERT_TRUE(per_level->find("kNoCompression") == std::string::npos);
+    ASSERT_TRUE(per_level->find("kLZ4Compression") != std::string::npos);
+  }
+  if (has(rocksdb::kZSTD)) ASSERT_EQ(*bottommost, std::string("kZSTD"));
+  // A build without the codec must still open: the node falls back instead of failing.
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }
