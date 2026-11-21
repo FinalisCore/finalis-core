@@ -626,6 +626,7 @@ add_executable(finalis-tests
   tests/test_mainnet_characterization.cpp
   tests/test_integration.cpp
   tests/test_storage_faults.cpp
+  tests/test_storage_options.cpp
   tests/support/storage_fault_injection.cpp
   tests/test_lightserver.cpp
   tests/test_http_proxy.cpp
