@@ -38,7 +38,7 @@
   no "wait for 6 confirmations": the node only ever builds on
   `finalized_height + 1`.
 - **Confidential from genesis.** Amounts in confidential transfers are hidden
-  with Pedersen commitments and Bulletproof range proofs (secp256k1-zkp), and
+  with Pedersen commitments and Borromean range proofs (secp256k1-zkp), and
   each payment goes to a one-time key from a fresh receive request. Privacy is
   part of the base layer, not an add-on. The transaction graph stays public;
   everything else that does is stated in
