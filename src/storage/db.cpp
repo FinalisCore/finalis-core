@@ -109,8 +109,13 @@ std::uint64_t rocksdb_target_parallelism() {
 // Same sharing rationale as rocksdb_target_parallelism(): build_rocksdb_options() and
 // reset_baseline() must derive the memtable budget from the same source, or "normal
 // runtime" after an ingest-mode cycle silently diverges from what open() established.
+//
+// Default 64 MB (16 MB write buffers, flush at ~32 MB). At the tip a node writes only a few
+// MB per hour, so a large budget saves almost no disk work but holds the memtables (twice:
+// the lightserver secondary replays the WAL into its own) for a day before the first flush.
+// 256 MB pushed 1 GB hosts into thrashing. Raise it with the env var for bulk workloads.
 std::uint64_t rocksdb_target_memtable_budget_mb() {
-  return env_u64_or_default("FINALIS_DB_MEMTABLE_BUDGET_MB", 256, 64, 4096);
+  return env_u64_or_default("FINALIS_DB_MEMTABLE_BUDGET_MB", 64, 64, 4096);
 }
 
 struct LevelStyleCfTuning {
