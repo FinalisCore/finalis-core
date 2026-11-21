@@ -6,7 +6,9 @@ the current state honestly rather than the state we want.
 ## Today: one maintainer
 
 Finalis Core has one maintainer, who merges merge requests, cuts releases and runs the launch
-process. There is no company, foundation, token sale or premine, and nobody is paid.
+process. There is no company, foundation, token sale or premine, and nobody is paid. If that
+changes, [FUNDING.md](FUNDING.md) sets the rules: money goes to the people doing the work, and
+the maintainer neither receives nor approves it.
 
 One maintainer is a single point of failure, and it means "community-owned" is a goal, not yet a
 fact. The rest of this file is how we get from one to many.
