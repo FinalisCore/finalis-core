@@ -207,6 +207,9 @@ Behavior:
 - Node logs show events (connections, finalization, sync, errors, bans), not per-message traffic. To see
   every received/sent message, vote soft-reject and tip exchange while debugging, start the node with
   `FINALIS_LOG_TRACE=1` in its environment (several lines per second per peer; turn it off afterwards).
+  Trace also shows routine skips: deferred votes on a non-validator, per-height sync requests and
+  duplicate blocks, epoch checks at startup, and votes a validator skips because it already voted.
+  At the tip a healthy node logs about 8 lines per block, mostly the status summary and `finalized`.
 
 ## 8) DB reset (wipe chain, keep identity and peers)
 

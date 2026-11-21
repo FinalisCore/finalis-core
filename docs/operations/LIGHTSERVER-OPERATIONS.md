@@ -202,7 +202,9 @@ docker-compose uses `restart: on-failure:5`. Docker cannot exclude particular ex
 ### 4.0 Chain not finalizing (`WAITING_FOR_QUORUM`)
 
 This is not a fail-stop state: the node keeps running and resumes on its own once enough committee
-members vote. To see why it is waiting, check the log line printed every 30 s alongside the summary:
+members vote. Waiting is also the normal state between blocks, so the node logs the reason only once
+the next block is overdue (the minimum block interval plus one round timeout after the last
+finalization, 3.5 minutes on testnet), then every 30 s alongside the summary:
 
 ```
 quorum-blocked h=4801 signers=5/7 committee=9 missing=4 other_rules=3 reason=other_consensus_rules missing_ids=1a2b3c4d,... -- 3 missing signer(s) run different consensus rules; the chain resumes once they upgrade

@@ -287,6 +287,11 @@ struct TimedSettlementRow {
   std::optional<Hash32> body_txid;
 };
 
+// RocksDB's own text info log (LOG, LOG.old.*) in the DB directory: at most this many files of at
+// most kRocksDbMaxInfoLogFileBytes each.
+inline constexpr std::size_t kRocksDbKeepInfoLogFiles = 3;
+inline constexpr std::size_t kRocksDbMaxInfoLogFileBytes = 4 * 1024 * 1024;
+
 class DB {
  public:
   DB();

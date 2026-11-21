@@ -690,9 +690,10 @@ void Node::rebuild_epoch_committee_state_locked(std::uint64_t epoch, const char*
   if (epoch == 0) return;
   auto checkpoint = finalized_committee_checkpoint_for_height_locked(epoch);
   if (!checkpoint.has_value() || checkpoint->ordered_members.empty()) {
+    // Expected for epochs below the checkpoint retention floor, which startup also walks: trace only.
     if (log_summary) {
-      log_line(std::string("epoch-committee-rebuilt reason=") + reason + " epoch=" + std::to_string(epoch) +
-               " status=skipped missing_finalized_checkpoint");
+      log_trace(std::string("epoch-committee-rebuilt reason=") + reason + " epoch=" + std::to_string(epoch) +
+                " status=skipped missing_finalized_checkpoint");
     }
     return;
   }
@@ -723,13 +724,19 @@ void Node::rebuild_epoch_committee_state_locked(std::uint64_t epoch, const char*
                 << ":" << best.nonce;
       }
     }
-    log_line(std::string("epoch-committee-rebuilt reason=") + reason + " epoch=" + std::to_string(epoch) +
+    // Startup re-checks every epoch since genesis. One that matched what was stored is routine (trace);
+    // a rewritten snapshot or marker is worth a line.
+    const bool changed = !same_snapshot || (should_be_frozen && !same_marker);
+    const std::string rebuilt_line =
+        std::string("epoch-committee-rebuilt reason=") + reason + " epoch=" + std::to_string(epoch) +
              " committee=" + std::to_string(snapshot.ordered_members.size()) +
              " closed=" + (should_be_frozen ? "yes" : "no") +
              " snapshot=" + (same_snapshot ? "verified" : "rewritten") +
              " best_index=ignored-for-finalized-checkpoint" +
              " freeze_marker=" + (should_be_frozen ? (same_marker ? "verified" : "rewritten") : "open") +
-             " winners=" + winners.str());
+             " winners=" + winners.str();
+    if (changed) log_line(rebuilt_line);
+    else log_trace(rebuilt_line);
   }
   local_epoch_tickets_.erase(epoch);
 }
@@ -1051,7 +1058,8 @@ void Node::on_epoch_ticket(int peer_id, const Bytes& payload) {
     std::uint64_t max_peer_height = 0;
     std::lock_guard<std::mutex> lk(mu_);
     if (!peer_is_fresh_for_epoch_reconcile_locked(peer_id, &peer_height, &max_peer_height)) {
-      log_line("epoch-ticket-drop peer_id=" + std::to_string(peer_id) +
+      // Routine for a lagging peer, once per ticket it relays: trace only.
+      log_trace("epoch-ticket-drop peer_id=" + std::to_string(peer_id) +
                " epoch=" + std::to_string(t->ticket.epoch) +
                " reason=peer-tip-stale-for-reconcile peer_height=" + std::to_string(peer_height) +
                " max_peer_height=" + std::to_string(max_peer_height));

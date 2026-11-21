@@ -892,7 +892,8 @@ bool Node::handle_ingress_tips_locked(int peer_id, const p2p::IngressTipsMsg& ms
   if (const auto tip_it = peer_finalized_tips_.find(peer_id); tip_it != peer_finalized_tips_.end()) {
     const auto peer_epoch = ingress_term_start(tip_it->second.height + 1);
     if (peer_epoch != local_epoch) {
-      log_line("ingress-tips-epoch-skipped peer_id=" + std::to_string(peer_id) +
+      // Routine while a peer syncs, and sent on every INGRESS_TIPS: trace only (was ~half of all lines).
+      log_trace("ingress-tips-epoch-skipped peer_id=" + std::to_string(peer_id) +
                " local_epoch=" + std::to_string(local_epoch) +
                " peer_epoch=" + std::to_string(peer_epoch) +
                " reason=epoch-mismatch-chain-sync-pending");
