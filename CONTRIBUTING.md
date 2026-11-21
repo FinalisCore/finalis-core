@@ -1,8 +1,44 @@
 # Contributing To Finalis Core
 
-This guide focuses on codebase readability, discoverability, and safe changes.
+You don't need to write code to help. The first section is for everyone; the rest of this guide is
+for people changing the code. If work can be paid, [FUNDING.md](FUNDING.md) says how, and who
+decides.
 
-## Your First Hour
+**Safety first:** nobody from the project will ever ask for your wallet key, key file or password.
+Never post them, not even in a bug report. Testnet coins have no value, so test with those.
+
+## Help Without Writing Code
+
+Each of these is real work the project needs, and each leaves a public trace (a post, a work item,
+a merge request), so it can be credited.
+
+- **Report a bug or a confusing moment.** Post in the `#feedback` forum on
+  [Discord](https://discord.gg/8rKfKc7QR9), or open a
+  [GitLab work item](https://gitlab.com/finaliscore/finalis-core/-/work_items) if you have an
+  account. A good report says:
+  1. what you did, step by step;
+  2. what you expected, and what happened instead;
+  3. the app and its version, your device or operating system;
+  4. a screenshot or short video if you can.
+
+  "I didn't understand this screen" is a valid report. Unclear wording is a bug.
+- **Test on a cheap or old Android phone.** Install the latest release of the
+  [Android wallet](https://gitlab.com/finaliscore/finalis-mobile/-/releases), get testnet coins
+  with `/faucet address:<your address>` in the Discord faucet channel, then try: create a wallet,
+  receive, send, back up, restore. Report the phone model, the Android version, and anything that
+  was slow, broken or confusing.
+- **Translate.** Today that means the website
+  ([finalis-web](https://gitlab.com/finaliscore/finalis-web)) and the plain-language docs such as
+  [docs/WHAT_IS_FINALIS.md](docs/WHAT_IS_FINALIS.md). The apps can't be translated yet: their text
+  is written directly in the code, and adding translation support is a coding task. Ask a second
+  native speaker to read safety warnings; don't rely on machine translation alone for those.
+- **Make a tutorial.** A clear, step-by-step written guide or video, for example installing the
+  wallet or running a node on Linux or Windows. Share the link in Discord.
+- **Review a plain-language page.** Read a page on [finaliscore.org](https://www.finaliscore.org)
+  and say what is unclear, wrong or overstated. Accuracy matters more than enthusiasm here.
+- **Run a testnet validator.** See [testnet/JOIN.md](testnet/JOIN.md).
+
+## Your First Hour With The Code
 
 You do not need to understand the whole codebase to contribute. In about an hour on Linux:
 
