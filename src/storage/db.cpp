@@ -2807,7 +2807,7 @@ std::optional<DB::TxLocation> DB::get_tx_index(const Hash32& txid) const {
         if (*kind == kTxIndexFinalizedRecord) {
           auto seq = r.u64le();
           if (!seq) return false;
-          record_seq = *seq;
+          record_seq = seq;
           return true;
         }
         if (*kind != kTxIndexInlineBytes) return false;
