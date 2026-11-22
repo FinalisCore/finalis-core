@@ -49,7 +49,7 @@ SendPage::SendPage(QWidget* parent) : QWidget(parent) {
   configure_page_layout(layout);
 
   auto* intro = new QLabel(
-      "Review the transaction inline before sending. The wallet signs locally and only observes finalized state through lightserver.",
+      "Check the review before sending. Your key signs on this computer and never leaves it.",
       this);
   intro->setWordWrap(true);
   intro->setProperty("role", QVariant(QStringLiteral("muted")));

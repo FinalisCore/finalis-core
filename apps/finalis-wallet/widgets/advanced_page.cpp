@@ -68,7 +68,7 @@ AdvancedPage::AdvancedPage(QWidget* parent) : QWidget(parent) {
   root->setContentsMargins(0, 0, 0, 0);
 
   auto* intro = new QLabel(
-      "Advanced is for operator and power-user workflows. It keeps validator tools, privacy flows, service configuration, and runtime inspection available without crowding the main wallet screens.",
+      "Tools for validators and power users: validator registration, connections and diagnostics.",
       this);
   intro->setWordWrap(true);
   intro->setProperty("role", QVariant(QStringLiteral("muted")));

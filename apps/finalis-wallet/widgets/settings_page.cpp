@@ -74,7 +74,7 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
   brand_layout->addWidget(branding_symbol_label_, 0, Qt::AlignTop);
   auto* brand_note_wrap = new QVBoxLayout();
   auto* brand_note = new QLabel(
-      "Appearance and About remain top-level settings. Connection controls and diagnostics moved to Advanced.",
+      "Version and license are under About. Connections and diagnostics are under Advanced.",
       brand_box);
   brand_note->setWordWrap(true);
   brand_note->setProperty("role", QVariant(QStringLiteral("muted")));
@@ -84,13 +84,6 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
   brand_layout->addLayout(brand_note_wrap, 1);
   layout->addWidget(brand_box);
 
-  auto* note = new QLabel(
-      "This page now stays narrow: appearance, branding, and local app identity. "
-      "Operational controls live under Advanced.",
-      this);
-  note->setWordWrap(true);
-  note->setProperty("role", QVariant(QStringLiteral("muted")));
-  layout->addWidget(note);
   layout->addStretch(1);
 
   scroll->setWidget(content);
