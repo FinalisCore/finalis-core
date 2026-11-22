@@ -106,12 +106,12 @@ fewer keys is then reported `untrusted`.
 - The early-adopter gate for unattended install (§9.3).
 - Reproducible builds with independent builders (§9.1).
 
-## Publishing a release without GitHub
+## Publishing a release
 
-GitHub Actions builds releases normally. If GitHub is unavailable, either path gives the same Linux
+GitHub is gone since 2026-11-12; releases are built on GitLab. Either path gives the same Linux
 tarball (`Dockerfile` target `dist-stage`):
 
-- **GitLab mirror:** push the `v*` tag to `gitlab.com/FinalisCore/finalis-core`. `.gitlab-ci.yml`
+- **GitLab:** push the `v*` tag to `gitlab.com/FinalisCore/finalis-core`. `.gitlab-ci.yml`
   builds `finalis-core-linux-amd64.tar.gz`, uploads it with `SHA256SUMS-linux.txt` to the package
   registry and publishes a GitLab release. `scripts/install.sh` tries
   `gitlab.com/FinalisCore/finalis-core/-/releases/<tag or permalink/latest>/downloads` first, then GitHub.
@@ -121,4 +121,5 @@ tarball (`Dockerfile` target `dist-stage`):
   `FINALIS_RELEASE_BASE=https://<host>/<dir> bash install.sh` and check it with
   `finalis-updater check --url https://<host>/<dir>`.
 
-Both build amd64 only; arm64 and Windows still need GitHub Actions or an arm64 or Windows machine.
+Both build amd64 only. No arm64 tarball or Windows installer is published now; arm64 users run the
+Docker image, which is built for both architectures.

@@ -212,8 +212,8 @@ Tests that pass today and must keep passing: all gating `test_pf_*`, `test_stora
 and recovery tests. Several pass today for a different reason than after the fix (for example
 `test_pf_lock_write_failure_running_node_refuses_conflicts` passes because the write of the conflicting
 prevote fails; after P2 because the node is halted); review each in the patch that changes the reason.
-`test_storage_enospc_wal_fault_with_concurrent_writer_hangs_close` characterizes the library and is
-expected to keep passing until the RocksDB build changes; update it in P5 with the new observed behaviour.
+`test_storage_enospc_wal_fault_with_concurrent_writer_hangs_close` characterized the library; it was
+updated with the observed behaviour and is now `test_storage_enospc_wal_fault_with_concurrent_writer_closes`.
 
 ## 7. Acceptance criteria
 

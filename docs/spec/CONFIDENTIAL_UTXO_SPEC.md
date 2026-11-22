@@ -53,7 +53,7 @@ Add:
 - [src/wallet/confidential_keys.hpp](../../src/wallet/confidential_keys.hpp)
 - [src/wallet/confidential_keys.cpp](../../src/wallet/confidential_keys.cpp)
 
-Do not introduce separate `pedersen.hpp` and `bulletproof.hpp` public entry
+Do not introduce separate `pedersen.hpp` and `rangeproof.hpp` public entry
 points in v1. The consensus-facing code should consume one repository-owned
 wrapper API that hides the external proof library boundary and keeps the
 consensus interface narrow.
@@ -62,7 +62,8 @@ Rationale:
 
 - avoids leaking proof-library details into validation code
 - keeps activation- and transcript-relevant rules centralized
-- reduces future migration surface if Bulletproof+ replaces Bulletproof
+- reduces future migration surface if another range proof (for example Bulletproofs+) ever replaces
+  the Borromean range proofs used today (`secp256k1_rangeproof_*`, `src/crypto/confidential.cpp`)
 
 ### 2.2 UTXO
 
@@ -900,7 +901,7 @@ Minimum acceptance tests:
 
 Hard constraints:
 
-- no bespoke Bulletproof math in consensus code
+- no bespoke range-proof math in consensus code
 - no mixed-curve stealth construction
 - no witness design that reveals confidential output blinds on-chain
 - no parser ambiguity between v1 and v2

@@ -65,7 +65,8 @@ Repo-local helper:
 ./scripts/run_tlc.sh
 ```
 
-GitHub Actions runs the same suite in [.github/workflows/formal-verification.yml](../.github/workflows/formal-verification.yml).
+GitLab CI runs the same suite (`scripts/ci/formal_suite.sh`, job `tla-check`) whenever `formal/` or
+the TLC scripts change.
 
 Optional overrides:
 
@@ -152,7 +153,7 @@ the counterexample that led to `local_vote_round_floor_locked` (see
 Run: `./scripts/run_tlc.sh --spec formal/two_phase_finality_abstract.tla --config formal/two_phase_finality_abstract.cfg`
 (about 3 minutes with one TLC worker). For the reachability and mutation configs add
 `--expect-violation <invariant>`, which passes only if TLC reports that invariant violated. CI
-(`.github/workflows/formal-verification.yml`) runs all five abstract configs this way; the detailed
+(`tla-check`, `scripts/ci/formal_suite.sh`) runs all five abstract configs this way; the detailed
 model is too large for CI.
 
 It models the voting rules of [docs/spec/TWO_PHASE_FINALITY.md](../docs/spec/TWO_PHASE_FINALITY.md) at

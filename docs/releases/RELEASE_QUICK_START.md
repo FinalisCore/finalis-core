@@ -1,5 +1,10 @@
 # Quick Release Command Guide
 
+> **Historical (v0.7.1-pow, 2026-04, GitHub era).** Kept as a record only. GitHub is gone since
+> 2026-11-12; releases are now made by tagging `v*` on
+> [GitLab](https://gitlab.com/FinalisCore/finalis-core/-/releases), which builds the Linux tarball,
+> the Docker image and the release (see [docs/operations/GITLAB.md](../operations/GITLAB.md)).
+
 **Repository:** https://github.com/FinalisCore/finalis-core  
 **Release Version:** `v0.7.1-pow`
 

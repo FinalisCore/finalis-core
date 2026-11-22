@@ -13,9 +13,9 @@ fix lands, drop the `known-defect` tag so they join the gating suite.
 | Everything | `FINALIS_TEST_KNOWN_DEFECTS=include ./build/finalis-tests` |
 | One test | `./build/finalis-tests --run <name>` (ignores the tag) |
 
-CI (`linux-ci.yml`, release job) runs the known-defect ctest entry and the fuzz reproducers
-(`fuzz/replay_known_defects.sh`) on every run with `continue-on-error: true`: reported in the step and in
-the run summary ("OPEN DEFECTS REPRODUCED"), not a gate.
+GitLab CI (`build-and-test`) runs the known-defect ctest entry and the fuzz reproducers
+(`fuzz/replay_known_defects.sh`) on every pipeline and only reports them in the job log ("OPEN DEFECTS
+REPRODUCED"); they are not a gate.
 
 Tests tagged `isolate` inject storage faults and run in a child process (`finalis-tests --run NAME`), so
 an abort inside librocksdb (E1 below) fails that one test with its signal instead of ending the run.

@@ -38,7 +38,8 @@ Applies to the exchange-facing contract in:
 
 ## CI Enforcement
 
-GitHub Actions workflow `partner-api-governance.yml` enforces:
+The GitLab CI job `partner-api` (`.gitlab-ci.yml`, `scripts/check_partner_api_governance.py` and
+`scripts/generate_partner_api_reference.py --check`) enforces:
 
 - OpenAPI base/head diff detection
 - compatibility classification

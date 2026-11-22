@@ -11,6 +11,9 @@ explain.
 - [CONFIDENTIAL_UTXO_SPEC.md](spec/CONFIDENTIAL_UTXO_SPEC.md): confidential transactions, encoding and validation
 - [CHECKPOINT_DERIVATION_SPEC.md](spec/CHECKPOINT_DERIVATION_SPEC.md): next-epoch committee derivation
 - [AVAILABILITY_STATE_COMPLETENESS.md](spec/AVAILABILITY_STATE_COMPLETENESS.md): consensus-relevant availability state
+- [LIGHT_CLIENT.md](spec/LIGHT_CLIENT.md): how a wallet checks its balance against validator signatures
+- [LIGHTSERVER_NOISE.md](spec/LIGHTSERVER_NOISE.md): lightserver on the node's P2P port, encrypted to its endpoint key
+- [SIGNALED_ACTIVATION.md](spec/SIGNALED_ACTIVATION.md): on-chain upgrade signals, lock-in and activation
 
 ## Protocol
 
@@ -30,6 +33,7 @@ explain.
 ## Security analysis
 
 - [REVIEWING.md](REVIEWING.md): claims, reading order, how to test
+- [INVARIANTS.md](INVARIANTS.md): rules that must never break, with the code and test for each
 - [ADVERSARIAL_MODEL.md](ADVERSARIAL_MODEL.md): attacker classes and assumptions
 - [SYBIL-RESISTANCE.md](SYBIL-RESISTANCE.md): sybil-resistance design
 - [QUANTITATIVE_ATTACK_MODEL.md](QUANTITATIVE_ATTACK_MODEL.md): quantitative attack analysis
@@ -53,8 +57,11 @@ explain.
 - [operations/QUICK_START.md](operations/QUICK_START.md): install to validator registration
 - [operations/LIGHTSERVER-OPERATIONS.md](operations/LIGHTSERVER-OPERATIONS.md): lightserver RPC, limits, fail-stop states
 - [operations/FAST_SYNC.md](operations/FAST_SYNC.md): start a node from a snapshot, what it verifies, publishing snapshots
+- [operations/HOME_NODE.md](operations/HOME_NODE.md): validators and lightservers at home, behind NAT
+- [operations/UPDATER.md](operations/UPDATER.md): signed releases and `finalis-updater`
+- [operations/GITLAB.md](operations/GITLAB.md): CI, releases and the Docker image on GitLab
 - [operations/DEVNET-TESTING-GUIDE.md](operations/DEVNET-TESTING-GUIDE.md): local devnet testing
-- [operations/WINDOWS_INSTALLER_BUILD.md](operations/WINDOWS_INSTALLER_BUILD.md): building the Windows installer
+- [operations/WINDOWS_INSTALLER_BUILD.md](operations/WINDOWS_INSTALLER_BUILD.md): building the Windows installer (not built in CI since the move to GitLab)
 
 ## Exchanges and partners — [integrations/](integrations/)
 
@@ -64,6 +71,7 @@ explain.
 
 ## Background
 
+- [WHAT_IS_FINALIS.md](WHAT_IS_FINALIS.md): plain-language introduction
 - [whitepaper/WHITEPAPER.md](whitepaper/WHITEPAPER.md) ([PDF](whitepaper/WHITEPAPER.pdf))
 - [releases/](releases/): release notes from earlier development networks (historical)
 - [reports/](reports/): test reports (historical)
