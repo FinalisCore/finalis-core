@@ -7,6 +7,34 @@ decides.
 **Safety first:** nobody from the project will ever ask for your wallet key, key file or password.
 Never post them, not even in a bug report. Testnet coins have no value, so test with those.
 
+## Where You Fit
+
+Finalis is pre-launch and has one maintainer, so whatever you do changes the project. A design
+finding can still change the protocol itself. Pick the track closest to you, read its first link,
+then say hello in [Discord](https://discord.gg/8rKfKc7QR9) or take a
+[work item](https://gitlab.com/finaliscore/finalis-core/-/work_items) with that track's label.
+
+| Track | You'd work on | Start here | Label |
+|---|---|---|---|
+| **C/C++** | The C++20 node, P2P, storage (RocksDB), the Qt wallet, explorer, CLI | [Your first hour with the code](#your-first-hour-with-the-code), then [docs/CODEBASE_MAP.md](docs/CODEBASE_MAP.md) | `cpp` |
+| **Consensus and network research** | Two-phase BFT finality, committee selection, liveness under partitions, NAT traversal, peer discovery | [docs/REVIEWING.md](docs/REVIEWING.md), [docs/spec/TWO_PHASE_FINALITY.md](docs/spec/TWO_PHASE_FINALITY.md), the chaos harness | `consensus` |
+| **Scientific and cryptography research** | Range proofs, confidential UTXOs, time-locked encryption, light-client proofs, formal models (TLA+), economics | [docs/spec/](docs/spec/), [formal/README.md](formal/README.md), [docs/ECONOMICS.md](docs/ECONOMICS.md) | `research` |
+| **Web** | The website, the explorer UI, the JavaScript wallet SDK | [finalis-web](https://gitlab.com/finaliscore/finalis-web), [apps/finalis-explorer/](apps/finalis-explorer/), [sdk/finalis-wallet-js/](sdk/finalis-wallet-js/) | `web` |
+| **Android** | The Kotlin wallet that checks its own balance against validator signatures | [finalis-mobile](https://gitlab.com/finaliscore/finalis-mobile) | `mobile` |
+| **iOS** | There is no iOS wallet yet. The Android app's verification code and its shared test vectors are the spec, so a Swift port can be checked against the same vectors | [finalis-mobile](https://gitlab.com/finaliscore/finalis-mobile) `shared/test-vectors/` | `mobile` |
+| **Marketing and brand** | Explaining Finalis plainly and honestly: posts, diagrams, videos, tutorials, comparisons | [docs/WHAT_IS_FINALIS.md](docs/WHAT_IS_FINALIS.md), [branding/](branding/) | `outreach` |
+| **Non-coding** | Testing on real phones, bug reports, translation, docs review, running a validator | [Help without writing code](#help-without-writing-code) | `non-code` |
+
+Researchers don't need to write C++. A written analysis, a counterexample, a TLA+ model or a
+reproducible attack is a contribution. Post it in a work item, or privately per
+[SECURITY.md](SECURITY.md) if it is a vulnerability.
+
+Marketing has one rule: say only what is true today. Finalis is pre-launch, has no token sale and
+makes no price promises. A claim the code doesn't back is a bug, the same as a crash.
+
+Who decides what, and how a contributor becomes a maintainer: [GOVERNANCE.md](GOVERNANCE.md).
+Whether work can be paid: [FUNDING.md](FUNDING.md). Today it can't, and that file explains why.
+
 ## Help Without Writing Code
 
 Each of these is real work the project needs, and each leaves a public trace (a post, a work item,

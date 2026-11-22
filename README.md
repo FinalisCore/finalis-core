@@ -89,10 +89,12 @@ finding can still change the protocol itself. Start with
 [docs/REVIEWING.md](docs/REVIEWING.md) and report vulnerabilities privately per
 [SECURITY.md](SECURITY.md).
 
-**Contribute code.** C++20 node, Qt wallet, explorer, a JavaScript SDK, and
-the Android wallet in [finalis-mobile](https://gitlab.com/FinalisCore/finalis-mobile).
-See [CONTRIBUTING.md](CONTRIBUTING.md) and the
-[codebase map](docs/CODEBASE_MAP.md).
+**Contribute.** C/C++, consensus and network research, cryptography, web,
+Android, iOS (not started yet), marketing, testing, translation. Each track
+has a starting point in
+[CONTRIBUTING.md](CONTRIBUTING.md#where-you-fit). The code covers a C++20 node,
+Qt wallet, explorer, a JavaScript SDK, and the Android wallet in
+[finalis-mobile](https://gitlab.com/FinalisCore/finalis-mobile).
 
 ## Official Channels
 
