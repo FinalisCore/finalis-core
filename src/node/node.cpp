@@ -259,6 +259,8 @@ bool Node::init() {
     if (!db_.open(cfg_.db_path, &db_open_error)) {
       std::cerr << "db open failed: " << cfg_.db_path
                 << (db_open_error.empty() ? "" : (" reason=\"" + db_open_error + "\"")) << "\n";
+      // Restarting cannot help: stop the service manager's restart loop (exit 78).
+      if (db_.needs_resync()) init_requires_operator_action_ = true;
       return false;
     }
   }

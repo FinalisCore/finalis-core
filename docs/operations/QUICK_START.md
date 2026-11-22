@@ -213,7 +213,10 @@ Behavior:
 
 ## 8) DB reset (wipe chain, keep identity and peers)
 
-Use this when you need a clean resync without losing your validator key or the peer address table. Preserving `peers.dat` means the node reconnects to known-good peers immediately instead of falling back to cold seed-only discovery.
+Use this when you need a clean resync without losing your validator key or the peer address table.
+It is also required when a release changes the storage format: the node then refuses the old database
+at startup ("needs a resync") and exits with code 78, so systemd does not restart it until you have
+reset the database. Preserving `peers.dat` means the node reconnects to known-good peers immediately instead of falling back to cold seed-only discovery.
 
 ### Linux and macOS
 

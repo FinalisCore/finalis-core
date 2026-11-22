@@ -7,6 +7,7 @@
 #include "test_framework.hpp"
 #include "support/test_paths.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +16,10 @@
 #include <string>
 
 #include "storage/db.hpp"
+
+#ifdef SC_HAS_ROCKSDB
+#include <rocksdb/convenience.h>
+#endif
 
 using namespace finalis;
 
@@ -39,8 +44,8 @@ class ScopedEnv {
   std::optional<std::string> old_;
 };
 
-// write_buffer_size of the default column family in the newest OPTIONS-* file.
-std::optional<std::uint64_t> persisted_write_buffer_size(const std::string& dir) {
+// The value of `name` in the default column family of the newest OPTIONS-* file.
+std::optional<std::string> persisted_cf_option(const std::string& dir, const std::string& name) {
   std::filesystem::path newest;
   for (const auto& e : std::filesystem::directory_iterator(dir)) {
     const auto name = e.path().filename().string();
@@ -57,11 +62,17 @@ std::optional<std::uint64_t> persisted_write_buffer_size(const std::string& dir)
       in_default_cf = line.rfind("[CFOptions \"default\"]", 0) == 0;
       continue;
     }
-    const auto key = line.find("write_buffer_size=");
+    const auto key = line.find(name + "=");
     if (in_default_cf && key != std::string::npos && line.find_first_not_of(" \t") == key)
-      return std::stoull(line.substr(key + std::string("write_buffer_size=").size()));
+      return line.substr(key + name.size() + 1);
   }
   return std::nullopt;
+}
+
+std::optional<std::uint64_t> persisted_write_buffer_size(const std::string& dir) {
+  const auto v = persisted_cf_option(dir, "write_buffer_size");
+  if (!v.has_value()) return std::nullopt;
+  return std::stoull(*v);
 }
 
 std::optional<std::uint64_t> write_buffer_size_after_open(const std::string& tag) {
@@ -170,6 +181,124 @@ TEST(test_storage_info_logs_are_bounded_across_restarts) {
   ASSERT_TRUE(logs.count <= storage::kRocksDbKeepInfoLogFiles);
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+}
+
+// Nothing was compressed before: the level-style defaults leave levels 0 and 1 uncompressed, and with
+// a 64-256 MB level base the whole testnet DB sat there (253 MB on disk for 236 MB of data). Full
+// compaction of a testnet-3 copy measured -8% with LZ4 and -12% with ZSTD: every level now uses the
+// fast codec, the bottom level the dense one, each only if this RocksDB build supports it.
+TEST(test_storage_compresses_every_level_with_supported_codecs) {
+  const std::string dir = finalis::test::unique_test_base("/tmp/finalis_storage_options_compression");
+  std::filesystem::create_directories(dir);
+  {
+    storage::DB db;
+    ASSERT_TRUE(db.open(dir));
+    db.close();
+  }
+  const auto supported = rocksdb::GetSupportedCompressions();
+  const auto has = [&](rocksdb::CompressionType t) {
+    return std::find(supported.begin(), supported.end(), t) != supported.end();
+  };
+  const auto per_level = persisted_cf_option(dir, "compression_per_level");
+  const auto bottommost = persisted_cf_option(dir, "bottommost_compression");
+  ASSERT_TRUE(per_level.has_value());
+  ASSERT_TRUE(bottommost.has_value());
+  if (has(rocksdb::kLZ4Compression)) {
+    ASSERT_TRUE(per_level->find("kNoCompression") == std::string::npos);
+    ASSERT_TRUE(per_level->find("kLZ4Compression") != std::string::npos);
+  }
+  if (has(rocksdb::kZSTD)) ASSERT_EQ(*bottommost, std::string("kZSTD"));
+  // A build without the codec must still open: the node falls back instead of failing.
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+// A finalized transaction's bytes were stored in its finalized record (IR:<seq>) and again in its tx
+// index (X:<txid>). The index now stores where the record is, and reads the bytes from it: about a
+// third of a testnet-3 database. Timed-settlement bodies have no record of their own and keep their
+// bytes inline.
+TEST(test_tx_index_points_at_finalized_record_instead_of_copying_bytes) {
+  const std::string dir = finalis::test::unique_test_base("/tmp/finalis_storage_options_txref");
+  std::filesystem::create_directories(dir);
+  storage::DB db;
+  ASSERT_TRUE(db.open(dir));
+  Hash32 txid{};
+  txid.fill(0x61);
+  Bytes tx_bytes(400, 0x00);
+  for (std::size_t i = 0; i < tx_bytes.size(); ++i) tx_bytes[i] = static_cast<std::uint8_t>(i * 7 + 3);
+  {
+    storage::DB::Batch batch(db);
+    ASSERT_TRUE(batch.put_ingress_record(41, tx_bytes));
+    batch.put_tx_index_record(txid, 12, 3, 41);
+    ASSERT_TRUE(db.write_batch(batch));
+  }
+  const auto raw = db.get(storage::key_txidx(txid));
+  ASSERT_TRUE(raw.has_value());
+  ASSERT_TRUE(raw->size() < 32);  // a location, not a copy
+  const auto loc = db.get_tx_index(txid);
+  ASSERT_TRUE(loc.has_value());
+  ASSERT_EQ(loc->height, 12u);
+  ASSERT_EQ(loc->tx_index, 3u);
+  ASSERT_TRUE(loc->tx_bytes == tx_bytes);
+  ASSERT_TRUE(db.get_ingress_bytes(txid) == std::optional<Bytes>(tx_bytes));
+
+  // Inline form, as for a timed-settlement body.
+  Hash32 body_txid{};
+  body_txid.fill(0x62);
+  ASSERT_TRUE(db.put_tx_index(body_txid, 13, 0, Bytes{0x0a, 0x0b}));
+  ASSERT_TRUE(db.get_tx_index(body_txid)->tx_bytes == (Bytes{0x0a, 0x0b}));
+
+  // An index that points at a record this DB lacks reads as absent, never as other bytes.
+  Hash32 dangling{};
+  dangling.fill(0x63);
+  {
+    storage::DB::Batch batch(db);
+    batch.put_tx_index_record(dangling, 14, 0, 999);
+    ASSERT_TRUE(db.write_batch(batch));
+  }
+  ASSERT_TRUE(!db.get_tx_index(dangling).has_value());
+  db.close();
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+// The tx index format changed with no migration (no chain to migrate before mainnet). A database
+// written before it must be refused with a clear reason, not misread.
+TEST(test_storage_refuses_database_from_before_current_format) {
+  const std::string dir = finalis::test::unique_test_base("/tmp/finalis_storage_options_format");
+  std::filesystem::create_directories(dir);
+  {
+    storage::DB db;
+    ASSERT_TRUE(db.open(dir));  // a new database records the current format
+    ASSERT_TRUE(db.get(storage::key_storage_format()).has_value());
+    // Make it look like a database from an older release: chain data, no format record.
+    ASSERT_TRUE(db.put(storage::key_genesis_hash(), Bytes(32, 0x11)));
+    ASSERT_TRUE(db.erase(storage::key_storage_format()));
+    db.close();
+  }
+  {
+    storage::DB db;
+    std::string error;
+    ASSERT_TRUE(!db.open(dir, &error));
+    ASSERT_TRUE(error.find("resync") != std::string::npos);
+    storage::DB ro;
+    std::string ro_error;
+    ASSERT_TRUE(!ro.open_readonly(dir, &ro_error));
+    ASSERT_TRUE(ro_error.find("resync") != std::string::npos);
+  }
+  {
+    // A format record from a newer release is refused too.
+    storage::DB db;
+    ASSERT_TRUE(db.open(dir + "-newer"));
+    ASSERT_TRUE(db.put(storage::key_storage_format(), Bytes{0xff, 0xff, 0x00, 0x00}));
+    db.close();
+    std::string error;
+    ASSERT_TRUE(!db.open(dir + "-newer", &error));
+    ASSERT_TRUE(error.find("newer") != std::string::npos);
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::remove_all(dir + "-newer", ec);
 }
 
 #endif

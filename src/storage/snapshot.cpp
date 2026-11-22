@@ -13,7 +13,8 @@
 namespace finalis::storage {
 namespace {
 
-constexpr std::uint32_t kSnapshotFormatVersion = 2;
+// 3: tx index entries point at finalized records (storage format 2).
+constexpr std::uint32_t kSnapshotFormatVersion = 3;
 const Bytes kSnapshotMagic{'S', 'C', 'S', 'N', 'A', 'P', '0', '1'};
 
 std::size_t snapshot_import_batch_size() {
@@ -536,7 +537,10 @@ bool inspect_snapshot_bundle(const std::string& path, const std::optional<Hash32
 
 bool import_snapshot_bundle(DB& db, const std::string& path, const std::optional<Hash32>& expected_genesis_hash,
                             SnapshotManifest* manifest_out, std::string* err) {
-  if (!db.scan_prefix("").empty()) {
+  // Empty apart from the storage format record every new database writes on open.
+  auto existing = db.scan_prefix("");
+  existing.erase(key_storage_format());
+  if (!existing.empty()) {
     if (err) *err = "snapshot import requires an empty db";
     return false;
   }

@@ -630,6 +630,64 @@ TEST(test_truncate_ingress_lane_drops_unfinalized_tail_and_reopens_lane) {
   ASSERT_TRUE(db.get_ingress_bytes(fresh.txid).has_value());
 }
 
+// A certified transaction's bytes were stored three times: IB:<txid>, the finalized record IR:<seq>
+// and the tx index X:<txid>. Once a transaction is indexed as finalized its IB: copy is dropped, and
+// get_ingress_bytes reads the indexed bytes instead, so every reader (serving ingress ranges to peers,
+// the duplicate and conflict checks) sees the same bytes as before.
+TEST(test_finalized_tx_drops_duplicate_ingress_bytes_but_still_reads_them) {
+  const std::string path = unique_test_base("/tmp/finalis_test_ingress_finalized_bytes");
+  std::filesystem::remove_all(path);
+  storage::DB db;
+  ASSERT_TRUE(db.open(path));
+
+  const auto from = key_from_byte(1);
+  const auto to = key_from_byte(2);
+  const std::vector<crypto::KeyPair> signers{key_from_byte(21)};
+  const std::vector<PubKey32> committee{signers[0].public_key};
+  const auto raw_ingress_copies = [&db]() { return db.scan_prefix("IB:").size(); };
+
+  OutPoint op_a{};
+  op_a.txid.fill(0x51);
+  const auto tx_a = signed_spend_tx_bytes(op_a, p2pkh_out_for_pub(from.public_key, 10'000), from, to.public_key, 9'800);
+  const auto cert_a = signed_ingress_certificate(tx_a, 9, 1, zero_hash(), signers);
+  std::string err;
+  ASSERT_TRUE(consensus::append_validated_ingress_record(db, cert_a, tx_a, committee, &err));
+  ASSERT_EQ(raw_ingress_copies(), 1u);  // certified, not yet final: the bytes live here
+
+  // Finalized through the batch path the node uses.
+  {
+    storage::DB::Batch batch(db);
+    batch.put_tx_index(cert_a.txid, 5, 0, tx_a);
+    ASSERT_TRUE(db.write_batch(batch));
+  }
+  ASSERT_EQ(raw_ingress_copies(), 0u);
+  ASSERT_TRUE(db.get_ingress_bytes(cert_a.txid) == std::optional<Bytes>(tx_a));
+
+  // The same record again (a peer re-sending it) is still accepted as a duplicate, and does not
+  // bring the copy back.
+  ASSERT_TRUE(consensus::append_validated_ingress_record(db, cert_a, tx_a, committee, &err));
+  ASSERT_EQ(raw_ingress_copies(), 0u);
+
+  // The direct put_tx_index path drops the copy too.
+  OutPoint op_b{};
+  op_b.txid.fill(0x52);
+  const auto tx_b = signed_spend_tx_bytes(op_b, p2pkh_out_for_pub(from.public_key, 20'000), from, to.public_key, 19'800);
+  const auto lane_b = consensus::assign_ingress_lane(*parse_any_tx(tx_b));
+  const auto state_b = db.get_lane_state(lane_b);
+  const auto cert_b = signed_ingress_certificate(tx_b, 9, state_b.has_value() ? state_b->max_seq + 1 : 1,
+                                                 state_b.has_value() ? state_b->lane_root : zero_hash(), signers);
+  ASSERT_TRUE(consensus::append_validated_ingress_record(db, cert_b, tx_b, committee, &err));
+  ASSERT_EQ(raw_ingress_copies(), 1u);
+  ASSERT_TRUE(db.put_tx_index(cert_b.txid, 6, 0, tx_b));
+  ASSERT_EQ(raw_ingress_copies(), 0u);
+  ASSERT_TRUE(db.get_ingress_bytes(cert_b.txid) == std::optional<Bytes>(tx_b));
+
+  // Different bytes under a finalized txid are still a conflict.
+  Bytes tampered = tx_b;
+  tampered.back() ^= 0x01;
+  ASSERT_TRUE(!db.put_ingress_bytes(cert_b.txid, tampered));
+}
+
 // C1: certifier terms tile each committee epoch; a term size that does not divide the epoch means
 // one term per epoch (the pre-C1 rule), never a term that straddles two epochs.
 TEST(test_ingress_certifier_terms_tile_each_epoch) {
