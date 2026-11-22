@@ -11,10 +11,10 @@ This plan is execution-focused: each tier has release-gate intent, explicit test
 
 ## Ownership Model
 
-- Consensus owner: `src/consensus/*`, `src/finality/*`, `src/state/*`
+- Consensus owner: `src/consensus/*` (finality, checkpoints, state commitment, ingress)
 - UTXO/validation owner: `src/utxo/*`, `src/privacy/*`, `src/common/address*`
 - Mempool/policy owner: `src/mempool/*`, `src/consensus/policy_*`
-- Networking owner: `src/p2p/*`, `src/node/*`, `src/ingress/*`
+- Networking owner: `src/p2p/*`, `src/node/*` (including `node_ingress.cpp`), `src/lightserver/*`
 - Economics owner: `src/consensus/rewards*`, validator lifecycle paths
 - Wallet/SDK owner: wallet logic and persistence paths
 
@@ -65,9 +65,11 @@ This plan is execution-focused: each tier has release-gate intent, explicit test
 - Owner: Mempool/policy owner
 - Module/file: `tests/test_mempool.cpp`
 - Existing:
-  - `test_mempool_selection_order_fee_rate_then_absolute_fee_then_txid`
   - `test_mempool_full_rejects_equal_or_worse_and_evicts_one_better_tx`
   - `test_mempool_rejects_double_spend_across_transactions`
+- Removed: `test_mempool_selection_order_fee_rate_then_absolute_fee_then_txid` (3519f84,
+  2026-10-18). Proposals are no longer built from mempool order; see
+  `test_frontier_mode_proposer_build_does_not_depend_on_mempool_state`.
 - Add next:
   - `test_mempool_eviction_is_stable_under_equal_fee_rate_and_equal_fee`
   - `test_mempool_reject_reason_is_deterministic_for_multi_violation_tx`

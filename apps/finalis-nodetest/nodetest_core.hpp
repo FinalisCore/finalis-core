@@ -84,7 +84,7 @@ StartDecision start_decision(std::int64_t now_unix, std::int64_t start_unix, boo
 // "rate" is optional (default kDefaultRate). The whole file is refused if any part is invalid, the
 // chain is not this build's testnet, a window breaks the hard limits, or windows overlap.
 inline constexpr const char* kDefaultScheduleUrl =
-    "https://raw.githubusercontent.com/FinalisCore/finalis-core/main/testnet/NODETEST_SCHEDULE.json";
+    "https://gitlab.com/finaliscore/finalis-core/-/raw/main/testnet/NODETEST_SCHEDULE.json";
 inline constexpr std::int64_t kScheduleRefreshSeconds = 60 * 60;
 inline constexpr std::size_t kMaxScheduleWindows = 64;
 inline constexpr std::size_t kMaxScheduleBytes = 64 * 1024;

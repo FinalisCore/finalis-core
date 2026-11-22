@@ -1,6 +1,6 @@
 [Unit]
 Description=Finalis Node
-Documentation=https://github.com/finalis-core/finalis-core
+Documentation=https://gitlab.com/FinalisCore/finalis-core
 After=network-online.target
 Wants=network-online.target
 # Bound crash loops: after 5 failed starts in 5 minutes the unit stays failed.

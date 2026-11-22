@@ -3,11 +3,13 @@
 Each `fuzz/<target>.cpp` builds two ways (`FINALIS_BUILD_FUZZ=ON`, the default):
 
 - **standalone smoke binary** (`build/<target>`): a fixed-seed random run with no arguments, or a replay of
-  the input files given as arguments. The Linux CI release job runs every smoke binary and replays the
-  committed seed corpora (`scripts/fuzz_replay_corpus.sh build`).
-- **libFuzzer target** (`-DFINALIS_LIB_FUZZING_ENGINE=...`, see `.clusterfuzzlite/build.sh`): fuzzed by
-  ClusterFuzzLite on pull requests (`cflite-pr.yml`, 10 min) and nightly (`cflite-batch.yml`, 1 h), starting
-  from `seed_corpus/<target>.zip`. That build has no RocksDB (storage uses its file backend).
+  the input files given as arguments. GitLab CI's `build-and-test` job runs every smoke binary and replays the
+  committed seed corpora on every pipeline (`scripts/ci/fuzz_smoke.sh build`).
+- **libFuzzer target** (`-DFINALIS_LIB_FUZZING_ENGINE=...`, see `.clusterfuzzlite/build.sh`), starting from
+  `seed_corpus/<target>.zip`. That build has no RocksDB (storage uses its file backend). Until 2026-11-12
+  ClusterFuzzLite ran these in GitHub Actions on pull requests and nightly (`.github/workflows/cflite-*.yml`,
+  kept as history); GitLab CI runs no coverage-guided campaigns. Today they run by hand; the
+  `.clusterfuzzlite/` files are also the planned OSS-Fuzz build (not submitted yet).
 
 ## fuzz_timed_execution
 

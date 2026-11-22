@@ -25,8 +25,9 @@ blockchain, and CI runs no node network: no chaos devnet, no history replay, no 
 or mainnet. The tests' own in-process nodes run on 127.0.0.1 only. The chaos devnet
 (`scripts/chaos_devnet.py`) and the history replay (`scripts/replay_history_check.sh`) are run by
 hand on our own machines.
-Long coverage-guided fuzzing runs on OSS-Fuzz, not on these runners: CI only replays the seed corpora
-and the targets' built-in short runs.
+Long coverage-guided fuzzing does not run on these runners: CI only replays the seed corpora and the
+targets' built-in short runs. Campaigns run by hand until the OSS-Fuzz application is submitted
+(mainnet/THREAT_MODEL_AND_LAUNCH_CHECKLIST.md).
 
 Everything runs on GitLab's shared runners, so no machine of ours has to be on.
 

@@ -60,8 +60,8 @@ There is no company, no foundation and nobody is paid. The code is MIT-licensed.
 | | |
 |---|---|
 | Test network | live since 29 Oct 2026, with independent validators joining |
-| Releases | regular tagged releases for Linux, Windows and Docker |
-| Testing | about 900 automated tests, continuous fuzzing, nightly crash and attack simulations |
+| Releases | regular tagged releases for Linux (x86_64 package, x86_64 and ARM64 Docker) and the Android wallet; no Windows installer since the move to GitLab |
+| Testing | over 1,000 automated tests on every change, fuzz smoke runs in CI, crash and attack simulations run by hand |
 | Mainnet | not launched; no date yet |
 
 Watch it live on the [explorer](https://finalis.self-link.com).
@@ -71,7 +71,7 @@ Watch it live on the [explorer](https://finalis.self-link.com).
 - **Run a node or a validator** on the test network. It's free; the faucet provides the bond.
   [testnet/JOIN.md](../testnet/JOIN.md)
 - **Try the wallet** and report anything confusing or broken on
-  [GitHub](https://github.com/FinalisCore/finalis-core/issues).
+  [GitLab](https://gitlab.com/FinalisCore/finalis-core/-/issues) or in Discord.
 - **Try to break it.** [REVIEWING.md](REVIEWING.md) lists the exact claims I want tested.
 - **Explain it.** Plain-language write-ups like this one are welcome. Share them in Discord.
 
@@ -80,7 +80,7 @@ Watch it live on the [explorer](https://finalis.self-link.com).
 Finalis is only these:
 
 - **Website:** https://www.finaliscore.org
-- **Code and releases:** https://github.com/FinalisCore/finalis-core
+- **Code and releases:** https://gitlab.com/FinalisCore/finalis-core (the Android wallet: https://gitlab.com/FinalisCore/finalis-mobile)
 - **Chat:** Discord, https://discord.gg/8rKfKc7QR9
 - **Explorer:** https://finalis.self-link.com
 - **X:** https://x.com/finalis_core

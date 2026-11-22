@@ -158,7 +158,9 @@ Once tested:
    (Get-FileHash $file -Algorithm SHA256).Hash + " " + (Split-Path $file -Leaf) | Out-File checksum.txt
    ```
 
-3. **Upload to GitHub Release** https://github.com/FinalisCore/finalis-core/releases/
+3. **Attach to the GitLab release** of the tag
+   (https://gitlab.com/FinalisCore/finalis-core/-/releases; GitHub is gone since 2026-11-12), e.g.
+   `glab release upload <tag> finalis-core-windows-installer.exe checksum.txt`.
 
 ## Quick Command Recap
 

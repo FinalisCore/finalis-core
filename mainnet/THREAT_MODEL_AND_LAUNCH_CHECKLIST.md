@@ -41,9 +41,10 @@ Pass conditions:
   - reports archived with the release
 - Fuzzing: `fuzz_p2p_frame`, `fuzz_tx_parse`, `fuzz_consensus_msgs`, `fuzz_consensus_node`, `fuzz_smt`,
   `fuzz_confidential`, `fuzz_wire_codecs` and `fuzz_sync` run clean under
-  ASan/UBSan on the release commit, both as smoke binaries (linux-ci) and as libFuzzer targets in
-  ClusterFuzzLite (`.clusterfuzzlite/`, workflows `cflite-pr` and `cflite-batch`), with no open
-  ClusterFuzzLite crash.
+  ASan/UBSan on the release commit, both as smoke binaries (GitLab `build-and-test`) and as libFuzzer
+  targets built with `.clusterfuzzlite/build.sh`, with no open crash. The ClusterFuzzLite workflows ran on
+  GitHub, which is gone since 2026-11-12; until OSS-Fuzz runs them, a hand-run campaign on the release
+  commit must cover this.
 - Bootstrap launch model ([MAINNET_PLAN.md](MAINNET_PLAN.md#launch-model)): genesis names exactly one
   validator, the maintainer's published bootstrap key; the faucet rules for joiners' bonds are
   published; the explorer shows, from block 0, how many validators are active and how many of them

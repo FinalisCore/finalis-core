@@ -42,19 +42,15 @@ Pick one. All three start a node that syncs the testnet and starts again after a
 **A. Prebuilt package** (Ubuntu 24.04+, Debian 13+, Fedora 40+, Arch):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FinalisCore/finalis-core/main/scripts/install.sh | bash
+curl -fsSL https://gitlab.com/FinalisCore/finalis-core/-/raw/main/scripts/install.sh | bash
 ```
 
 It checks the download's checksum, installs to `/opt/finalis-core`, and runs the node as the
 `finalis-testnet` service under its own `finalis` user, with data in `/var/lib/finalis`. Read the
 [script](../scripts/install.sh) first if you like; re-running it upgrades the node.
 
-Releases are published on GitLab, and the script downloads from there first. The same script is
-also on GitLab:
-
-```bash
-curl -fsSL https://gitlab.com/FinalisCore/finalis-core/-/raw/main/scripts/install.sh | bash
-```
+The prebuilt package is x86_64 only; on ARM64 use Docker (B). Releases are published on GitLab
+since 2026-11-12. The old GitHub copy of the script is out of date and no longer finds a release.
 
 **B. Docker** (any Linux with Docker, including older distros):
 
@@ -70,7 +66,7 @@ Data and keys live in the `finalis-data` volume. Watch it with `docker logs -f f
 **C. Build from source** (also installs a local block explorer):
 
 ```bash
-git clone https://github.com/FinalisCore/finalis-core.git   # or https://gitlab.com/FinalisCore/finalis-core.git
+git clone https://gitlab.com/FinalisCore/finalis-core.git
 cd finalis-core
 FINALIS_NETWORK=testnet SERVICE_NAME=finalis-testnet ./scripts/start.sh
 ```
@@ -227,8 +223,10 @@ were a validator, tell me on Discord so I know to expect it.
 You do not need a node to send and receive. The Qt wallet connects to the public lightservers and
 checks your balance against the validators' signatures itself.
 
-1. Install it: the [Windows installer](https://github.com/FinalisCore/finalis-core/releases), or on
-   Linux build from source with Qt5 (the prebuilt Linux package has no wallet).
+1. Install it: on Linux build from source with Qt5 (the prebuilt Linux package has no wallet). No
+   Windows installer has been published since releases moved to GitLab; one from an earlier
+   release still works. On Android, use the
+   [Finalis Wallet app](https://gitlab.com/FinalisCore/finalis-mobile/-/releases).
 2. Choose testnet. The wallet then uses the public lightservers.
 3. **Import Wallet**: pick where to save the wallet file, paste your 32-byte private key in hex and
    set a passphrase.

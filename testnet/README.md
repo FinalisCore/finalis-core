@@ -111,7 +111,7 @@ lightserver and explorer. It needs no keys and no coins. To validate, run a node
 ### Linux (Ubuntu/Debian, Fedora, Arch): one command
 
 ```bash
-git clone https://github.com/FinalisCore/finalis-core.git
+git clone https://gitlab.com/FinalisCore/finalis-core.git
 cd finalis-core
 FINALIS_NETWORK=testnet SERVICE_NAME=finalis-testnet ./scripts/start.sh
 ```
@@ -162,6 +162,10 @@ Update to a new release: `git pull`, then run the same `start.sh` command again;
 restarts the services. Chain data is kept.
 
 ### Windows
+
+No Windows installer has been published since releases moved to GitLab (2026-11-12); the last ones
+were on GitHub, which is gone. If you installed one earlier, it still runs a testnet node as below.
+Otherwise use Linux (a small VPS is enough) or Docker.
 
 The installer's `Start-Finalis.ps1` starts mainnet only. For testnet, run the node from the install
 folder's `app\bin` (default `C:\Program Files\Finalis Core\app\bin`) in PowerShell:

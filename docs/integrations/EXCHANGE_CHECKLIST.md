@@ -121,7 +121,7 @@ Before enabling user deposits and withdrawals, confirm:
 - partner API v1 auth and idempotency are enabled and tested
 - partner metrics (`/metrics`) are scraped and alerting is active
 - partner API governance gate is active and green:
-  - `.github/workflows/partner-api-governance.yml`
+  - GitLab CI job `partner-api` (`.gitlab-ci.yml`)
   - `docs/integrations/PARTNER_API_CHANGELOG.md`
 
 ## 9. Never build settlement around

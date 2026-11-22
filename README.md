@@ -11,9 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/FinalisCore/finalis-core/actions/workflows/linux-ci.yml"><img src="https://github.com/FinalisCore/finalis-core/actions/workflows/linux-ci.yml/badge.svg" alt="Linux CI"></a>
-  <a href="https://github.com/FinalisCore/finalis-core/actions/workflows/formal-verification.yml"><img src="https://github.com/FinalisCore/finalis-core/actions/workflows/formal-verification.yml/badge.svg" alt="TLA+ model checking"></a>
-  <a href="https://github.com/FinalisCore/finalis-core/actions/workflows/cflite-batch.yml"><img src="https://github.com/FinalisCore/finalis-core/actions/workflows/cflite-batch.yml/badge.svg" alt="Fuzzing"></a>
+  <a href="https://gitlab.com/FinalisCore/finalis-core/-/pipelines?ref=main"><img src="https://gitlab.com/FinalisCore/finalis-core/badges/main/pipeline.svg" alt="CI pipeline"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
   <a href="testnet/JOIN.md"><img src="https://img.shields.io/badge/testnet--3-live-brightgreen.svg" alt="testnet-3 live"></a>
   <a href="https://discord.gg/8rKfKc7QR9"><img src="https://img.shields.io/badge/chat-Discord-5865F2.svg" alt="Discord"></a>
@@ -58,12 +56,18 @@
 
 - **TLA+ models** of two-phase finality, checkpoint availability and
   time-locked release, including mutation configs that must fail
-  ([formal/](formal/)), model-checked in CI.
-- **Continuous fuzzing** of consensus messages and node state, P2P framing,
-  wire codecs, transaction parsing, sync, the sparse Merkle tree, confidential
-  transactions and time-locked settlement ([fuzz/](fuzz/)).
-- **Nightly chaos runs** with crashing and Byzantine validators, plus an
-  [adversarial protocol simulator](docs/PROTOCOL_ATTACK_SIMULATOR.md).
+  ([formal/](formal/)); CI model-checks them whenever the models change.
+- **Fuzz targets** for consensus messages and node state, P2P framing, wire
+  codecs, transaction parsing, sync, the sparse Merkle tree, confidential
+  transactions and time-locked settlement ([fuzz/](fuzz/)). Every CI pipeline
+  runs short fuzz smoke runs and replays the seed corpora; longer campaigns run
+  by hand.
+- **Every merge request** builds with strict warnings and runs the whole test
+  suite (1,000+ tests, including multi-node clusters on one machine);
+  AddressSanitizer/UBSan, ThreadSanitizer, clang-tidy and coverage run on demand.
+- **Chaos devnets** with crashing and Byzantine validators
+  ([scripts/chaos_devnet.py](scripts/chaos_devnet.py), run by hand, not in CI),
+  plus an [adversarial protocol simulator](docs/PROTOCOL_ATTACK_SIMULATOR.md).
 - **Explicit claims.** [docs/REVIEWING.md](docs/REVIEWING.md) lists the safety,
   liveness and privacy claims I want broken, with the spec section and code
   for each.
@@ -77,21 +81,23 @@ Mainnet will start the same way: one bootstrap validator, and everyone else
 joins by bonding coins from the faucet, with no reserved slots
 ([mainnet/MAINNET_PLAN.md](mainnet/MAINNET_PLAN.md#launch-model)).
 → **[testnet/JOIN.md](testnet/JOIN.md)**: one command with the prebuilt Linux
-package or Docker (x86_64 and ARM64), or Windows installers from the
-[releases page](https://github.com/FinalisCore/finalis-core/releases).
+package (x86_64) or Docker (x86_64 and ARM64), or Windows installers from the
+[releases page](https://gitlab.com/FinalisCore/finalis-core/-/releases).
 
 **Review the protocol or the cryptography.** Finalis is pre-launch, so a
 finding can still change the protocol itself. Start with
 [docs/REVIEWING.md](docs/REVIEWING.md) and report vulnerabilities privately per
 [SECURITY.md](SECURITY.md).
 
-**Contribute code.** C++20 node, Qt wallet, explorer and a JavaScript SDK.
+**Contribute code.** C++20 node, Qt wallet, explorer, a JavaScript SDK, and
+the Android wallet in [finalis-mobile](https://gitlab.com/FinalisCore/finalis-mobile).
 See [CONTRIBUTING.md](CONTRIBUTING.md) and the
 [codebase map](docs/CODEBASE_MAP.md).
 
 ## Official Channels
 
-The [website](https://www.finaliscore.org), GitHub (this repo), [Discord](https://discord.gg/8rKfKc7QR9), the
+The [website](https://www.finaliscore.org), [GitLab](https://gitlab.com/FinalisCore/finalis-core) (this repo; the old GitHub
+organization is gone since 2026-11-12), [Discord](https://discord.gg/8rKfKc7QR9), the
 [explorer](https://finalis.self-link.com) and [X](https://x.com/finalis_core). Nothing else is official.
 
 **There is no official Telegram, token sale, presale, airdrop, whitelist or "team wallet".** Nobody can
@@ -138,7 +144,9 @@ to mainnet; start from an empty data directory.
   - committee / finality runtime
 - `finalis-lightserver`
   - finalized-state JSON-RPC service
-  - runs standalone or as a child of the node (`--with-lightserver`)
+  - runs standalone or as a child of the node (`--with-lightserver`); the node
+    also serves it on its P2P port, encrypted with Noise to the node's announced
+    endpoint key ([LIGHTSERVER_NOISE.md](docs/spec/LIGHTSERVER_NOISE.md))
 - `finalis-explorer`
   - HTTP UI and REST layer on top of lightserver
   - local-first cached homepage / tx / transition views with freshness and
@@ -156,6 +164,10 @@ to mainnet; start from an empty data directory.
 - `finalis-nodetest`
   - testnet traffic tool for validators, with its own throwaway wallet; refuses
     mainnet ([apps/finalis-nodetest/README.md](apps/finalis-nodetest/README.md))
+- Android wallet (separate repository,
+  [finalis-mobile](https://gitlab.com/FinalisCore/finalis-mobile))
+  - checks its balance against validator signatures like the desktop wallet,
+    finds lightservers that nodes announce and reaches them over Noise
 - `finalis-updater`
   - checks that a release is signed by the keys in the operator's trust policy
     and reports newer trusted releases; installs nothing yet
@@ -297,13 +309,13 @@ It must report the expected `network_name`, `network_id`, `genesis_hash` and
 
 ### Linux
 
-Prebuilt package (x86_64 or ARM64; Ubuntu 24.04+, Debian 13+, Fedora 40+, Arch):
+Prebuilt package (x86_64; Ubuntu 24.04+, Debian 13+, Fedora 40+, Arch):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FinalisCore/finalis-core/main/scripts/install.sh | bash
+curl -fsSL https://gitlab.com/FinalisCore/finalis-core/-/raw/main/scripts/install.sh | bash
 ```
 
-Docker (any distro):
+Docker (any distro, x86_64 and ARM64; the only prebuilt option on ARM64):
 
 ```bash
 docker run -d --name finalis --restart on-failure:5 \
@@ -315,19 +327,20 @@ From source, [scripts/start.sh](scripts/start.sh) installs dependencies, builds,
 and installs systemd services for the node, lightserver and explorer:
 
 ```bash
-git clone https://github.com/FinalisCore/finalis-core.git
+git clone https://gitlab.com/FinalisCore/finalis-core.git
 cd finalis-core
 FINALIS_NETWORK=testnet SERVICE_NAME=finalis-testnet ./scripts/start.sh
 ```
 
 Its options (ports, binding, firewall, explorer) are listed in
 [testnet/README.md](testnet/README.md#run-a-node). To serve the explorer and RPC
-publicly over HTTPS behind Nginx, see [DEPLOYMENT.md](DEPLOYMENT.md).
+publicly over HTTPS behind Nginx (`PUBLIC_HTTPS=1`), see
+[LIGHTSERVER-OPERATIONS.md §3.3](docs/operations/LIGHTSERVER-OPERATIONS.md#33-public-lightserver-discovery).
 
 ### Windows
 
 Installers are published on the
-[releases page](https://github.com/FinalisCore/finalis-core/releases). Mainnet
+[releases page](https://gitlab.com/FinalisCore/finalis-core/-/releases). Mainnet
 has not launched, so run a testnet node as shown in
 [testnet/README.md](testnet/README.md#windows). The installer's
 `Start-Finalis.ps1` starts mainnet only and is for use after launch.
@@ -393,12 +406,15 @@ ctest --test-dir build --output-on-failure -LE known-defect
 - License policy: [docs/LICENSE_POLICY.md](docs/LICENSE_POLICY.md)
 - Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Testnet: [testnet/README.md](testnet/README.md), [joining guide](testnet/JOIN.md)
-- Deployment (systemd, Nginx/HTTPS): [DEPLOYMENT.md](DEPLOYMENT.md)
+- Public RPC and explorer over HTTPS: [LIGHTSERVER-OPERATIONS.md](docs/operations/LIGHTSERVER-OPERATIONS.md)
+- Home nodes: [HOME_NODE.md](docs/operations/HOME_NODE.md)
 - Exchange integration: [docs/integrations/EXCHANGE_INTEGRATION.md](docs/integrations/EXCHANGE_INTEGRATION.md)
 - Live protocol: [docs/LIVE_PROTOCOL.md](docs/LIVE_PROTOCOL.md)
 - Consensus overview: [docs/CONSENSUS.md](docs/CONSENSUS.md)
 - Two-phase finality: [docs/spec/TWO_PHASE_FINALITY.md](docs/spec/TWO_PHASE_FINALITY.md)
 - Light-client verification: [docs/spec/LIGHT_CLIENT.md](docs/spec/LIGHT_CLIENT.md)
+- Lightserver over Noise (the node's P2P port): [docs/spec/LIGHTSERVER_NOISE.md](docs/spec/LIGHTSERVER_NOISE.md)
+- Signaled activation (upgrades): [docs/spec/SIGNALED_ACTIVATION.md](docs/spec/SIGNALED_ACTIVATION.md)
 - Confidential UTXO spec: [docs/spec/CONFIDENTIAL_UTXO_SPEC.md](docs/spec/CONFIDENTIAL_UTXO_SPEC.md)
 - Checkpoint derivation spec: [docs/spec/CHECKPOINT_DERIVATION_SPEC.md](docs/spec/CHECKPOINT_DERIVATION_SPEC.md)
 - Availability completeness spec: [docs/spec/AVAILABILITY_STATE_COMPLETENESS.md](docs/spec/AVAILABILITY_STATE_COMPLETENESS.md)
