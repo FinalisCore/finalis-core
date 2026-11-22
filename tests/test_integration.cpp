@@ -9024,8 +9024,19 @@ TEST(test_cluster_laggards_holding_one_third_block_lock_in_until_one_more_upgrad
   if (!after) throw std::runtime_error("chain stalled after activation:" + activation_cluster_state(nodes, def.id));
   for (std::uint64_t h = activation; h <= past; ++h) {
     const auto committee = nodes[0]->committee_for_height_round_for_test(h, 0);
-    ASSERT_TRUE(!committee_contains(committee, laggard));
-    ASSERT_TRUE(committee_contains(committee, late));
+    if (committee_contains(committee, laggard) || !committee_contains(committee, late)) {
+      // CI failed here once (2026-11-22, `late` missing); say exactly what the committee was.
+      std::string members;
+      for (const auto& pub : committee) members += " " + hex_encode(Bytes(pub.begin(), pub.begin() + 4));
+      const auto late_info = nodes[0]->validator_info_for_test(late);
+      throw std::runtime_error(
+          "post-activation committee at h=" + std::to_string(h) + " A=" + std::to_string(activation) +
+          " size=" + std::to_string(committee.size()) + " members:" + members +
+          " late=" + hex_encode(Bytes(late.begin(), late.begin() + 4)) +
+          " laggard=" + hex_encode(Bytes(laggard.begin(), laggard.begin() + 4)) + " late_status=" +
+          (late_info ? std::to_string(static_cast<int>(late_info->status)) : std::string("none")) +
+          " path=" + nodes[0]->committee_path_for_next_height_for_test() + activation_cluster_state(nodes, def.id));
+    }
   }
   ASSERT_TRUE(nodes[5]->quorum_diagnosis_for_test().upgrade_required_height == activation);
 }
