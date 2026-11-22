@@ -2409,6 +2409,29 @@ TEST(test_explorer_homepage_no_stale_banner_for_never_loaded_committee) {
   std::filesystem::remove(temp_path, ec);
 }
 
+TEST(test_explorer_homepage_no_stale_banner_for_old_committee_snapshot) {
+  // The homepage does not show the committee snapshot, and only the committee page refreshes it. An old
+  // committee snapshot used to put the warning on every healthy homepage load.
+  ExplorerFixture fx;
+  ScopedRpcHook rpc([&](const std::string& body) { return default_rpc_handler(fx, body); });
+  Config cfg = test_config();
+  const auto temp_path = unique_test_cache_path("finalis-explorer-old-committee-cache-test");
+  cfg.cache_path = temp_path.string();
+  std::error_code ec;
+  std::filesystem::remove(temp_path, ec);
+  clear_runtime_caches();
+
+  ASSERT_TRUE(fetch_committee_result(cfg, 10).value.has_value());
+  {
+    std::lock_guard<std::mutex> guard(g_persisted_snapshot_mu);
+    g_persisted_snapshot.committee_refreshed_unix_ms = now_unix_ms() - 3600 * 1000;
+  }
+  const auto home = render_root(cfg);
+  ASSERT_TRUE(home.find("Snapshot Freshness Warning") == std::string::npos);
+  ASSERT_TRUE(home.find("<h1>Network Overview</h1>") != std::string::npos);
+  std::filesystem::remove(temp_path, ec);
+}
+
 TEST(test_explorer_home_and_committee_surface_per_section_refresh_times) {
   ExplorerFixture fx;
   Config cfg = test_config();
@@ -2475,7 +2498,7 @@ TEST(test_explorer_homepage_shows_stale_banner_when_cached_surfaces_fallback_aft
     };
     const auto home = render_root(cfg);
     ASSERT_TRUE(home.find("Snapshot Freshness Warning") != std::string::npos);
-    ASSERT_TRUE(home.find("because live RPC refresh failed") != std::string::npos);
+    ASSERT_TRUE(home.find("could not reach its node") != std::string::npos);
     ASSERT_TRUE(home.find("status error=") != std::string::npos);
     g_http_post_json_raw = prev;
   }

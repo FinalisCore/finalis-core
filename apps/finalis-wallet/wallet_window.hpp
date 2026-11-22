@@ -312,6 +312,7 @@ class WalletWindow final : public QMainWindow {
   void bind_wallet_to_active_network(LoadedWallet& wallet) const;
   void apply_network_chrome();
   std::optional<QString> recipient_address_error(const QString& address) const;
+  QString active_address_prefix() const;
   void apply_selected_theme();
   void update_wallet_views();
   void update_connection_views();

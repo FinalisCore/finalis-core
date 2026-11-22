@@ -75,6 +75,7 @@
 #include "common/chain_id.hpp"
 #include "common/network.hpp"
 #include "common/types.hpp"
+#include "common/version.hpp"
 #include "consensus/monetary.hpp"
 #include "crypto/hash.hpp"
 #include "crypto/secure_memory.hpp"
@@ -150,6 +151,7 @@ QString wallet_stylesheet(ThemeMode mode) {
   if (mode == ThemeMode::Dark) {
     return QString(
         "QMainWindow, QWidget { background: #121212; color: #ededed; }"
+        "QLabel { background: transparent; }"
         "QMenuBar { background: #121212; color: #ededed; }"
         "QMenuBar::item:selected, QMenu::item:selected { background: #2a2a2a; }"
         "QMenu { background: #181818; color: #ededed; border: 1px solid #3a3a3a; }"
@@ -174,6 +176,7 @@ QString wallet_stylesheet(ThemeMode mode) {
 
   return QString(
       "QMainWindow, QWidget { background: #f4f4f4; color: #141414; }"
+      "QLabel { background: transparent; }"
       "QMenuBar { background: #f4f4f4; color: #141414; }"
       "QMenuBar::item:selected, QMenu::item:selected { background: #e8e8e8; }"
       "QMenu { background: #ffffff; color: #141414; border: 1px solid #cbcbcb; }"
@@ -341,23 +344,24 @@ WalletSendMode wallet_send_mode_from_combo(const QComboBox* combo) {
   }
 }
 
-QString wallet_send_mode_default_placeholder(WalletSendMode mode) {
+// address_prefix is the network's address start, e.g. "sc1" or "tsc1".
+QString wallet_send_mode_default_placeholder(WalletSendMode mode, const QString& address_prefix) {
   switch (mode) {
     case WalletSendMode::TransparentToTransparent:
-      return "sc...";
+      return address_prefix + "...";
     case WalletSendMode::TransparentToConfidential:
       return "ctxv2:<one_time_pubkey_hex>:<ephemeral_pubkey_hex>:<scan_tag_hex>[:memo_hex]";
     case WalletSendMode::ConfidentialToTransparent:
-      return "sc...";
+      return address_prefix + "...";
     case WalletSendMode::ConfidentialToConfidential:
       return "scconfreq1:...";
     case WalletSendMode::TimeLocked:
     case WalletSendMode::HeightLocked:
-      return "sc...";
+      return address_prefix + "...";
     case WalletSendMode::TimedReveal:
       return "text published when it opens, e.g. bid 500 on auction 7";
   }
-  return "sc...";
+  return address_prefix + "...";
 }
 
 // Extra review / confirm text for a long lock (opening past the current committee epoch).
@@ -1611,7 +1615,7 @@ void WalletWindow::build_ui() {
   send_button_->setEnabled(false);
   const auto update_send_mode_ui = [this]() {
     const auto mode = wallet_send_mode_from_combo(send_mode_combo_);
-    if (send_address_edit_) send_address_edit_->setPlaceholderText(wallet_send_mode_default_placeholder(mode));
+    if (send_address_edit_) send_address_edit_->setPlaceholderText(wallet_send_mode_default_placeholder(mode, active_address_prefix()));
     if (send_address_label_) send_address_label_->setText(wallet_send_mode_recipient_label(mode));
     const bool timed = mode == WalletSendMode::TimeLocked || mode == WalletSendMode::TimedReveal;
     // Sealed data moves no coins: its body only publishes data, so the amount row is hidden.
@@ -1746,7 +1750,15 @@ void WalletWindow::apply_network_chrome() {
     }
   }
   if (testnet_banner_label_) testnet_banner_label_->setVisible(testnet);
+  if (send_address_edit_ && send_mode_combo_) {
+    send_address_edit_->setPlaceholderText(
+        wallet_send_mode_default_placeholder(wallet_send_mode_from_combo(send_mode_combo_), active_address_prefix()));
+  }
   setWindowTitle(testnet ? "Finalis Wallet (Testnet)" : "Finalis Wallet");
+}
+
+QString WalletWindow::active_address_prefix() const {
+  return QString::fromStdString(finalis::keystore::hrp_for_network(active_network_)) + "1";
 }
 
 void WalletWindow::bind_wallet_to_active_network(LoadedWallet& wallet) const {
@@ -5144,7 +5156,10 @@ void WalletWindow::maybe_discover_lightservers() {
 }
 
 void WalletWindow::refresh_chain_state(bool interactive) {
-  if (!wallet_) return;
+  if (!wallet_) {
+    if (interactive) statusBar()->showMessage("Open or create a wallet first.", 4000);
+    return;
+  }
   const QStringList endpoints = ordered_lightserver_endpoints();
   if (endpoints.isEmpty()) {
     clear_lightserver_runtime_status();
@@ -5738,8 +5753,10 @@ void WalletWindow::show_about() {
   box.setIconPixmap(QIcon(symbol_path).pixmap(QSize(56, 56)));
   box.setText("Finalis Wallet");
   box.setInformativeText(
-      "Qt desktop wallet for finalized-state operations.\n"
-      "It connects to configured lightserver services and does not embed a node.");
+      QString("Version %1. MIT license.\n"
+              "Your keys stay on this computer. The wallet reads the chain from public servers and checks "
+              "their answers against validator signatures; it does not run a node.")
+          .arg(QString::fromLatin1(finalis::kReleaseVersion)));
   box.setStandardButtons(QMessageBox::Ok);
   box.exec();
 }

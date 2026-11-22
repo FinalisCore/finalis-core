@@ -81,7 +81,7 @@ ActivityPage::ActivityPage(QWidget* parent) : QWidget(parent) {
   layout->addWidget(table_);
 
   auto* detail_label = new QLabel(
-      "Details are shown inline for the selected record. Finalized and local-pending items keep their current backend semantics.",
+      "Select a row to see its details.",
       this);
   detail_label->setWordWrap(true);
   detail_label->setProperty("role", QVariant(QStringLiteral("muted")));

@@ -88,7 +88,7 @@ ReceivePage::ReceivePage(QWidget* parent) : QWidget(parent) {
   box_layout->addLayout(action_row);
 
   finalized_note_label_ = new QLabel(
-      "Only finalized incoming transfers appear in wallet balances and activity. Pending network gossip is not shown here.",
+      "Incoming payments appear here once they are final, usually within a few minutes.",
       box);
   finalized_note_label_->setWordWrap(true);
   finalized_note_label_->setProperty("role", QVariant(QStringLiteral("muted")));

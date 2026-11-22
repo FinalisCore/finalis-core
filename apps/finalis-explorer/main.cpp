@@ -1160,35 +1160,33 @@ bool surface_is_stale(const std::optional<std::uint64_t>& refreshed_unix_ms) {
   return now_ms > *refreshed_unix_ms && (now_ms - *refreshed_unix_ms) > kExplorerSurfaceStaleThresholdMs;
 }
 
+// The homepage banner covers only what the homepage shows: status and recent transactions. The
+// committee snapshot is refreshed by the committee page alone (it changes once per epoch), so counting it
+// here warned on every healthy page load.
 std::string build_surface_stale_banner() {
   std::optional<std::uint64_t> status_ts = persisted_status_refreshed_unix_ms();
-  std::optional<std::uint64_t> committee_ts = persisted_committee_refreshed_unix_ms();
   std::optional<std::uint64_t> recent_ts = persisted_recent_refreshed_unix_ms();
   SurfaceRuntimeState status_state;
-  SurfaceRuntimeState committee_state;
   SurfaceRuntimeState recent_state;
   {
     std::lock_guard<std::mutex> guard(g_surface_state_mu);
     status_state = g_status_surface_state;
-    committee_state = g_committee_surface_state;
     recent_state = g_recent_surface_state;
   }
-  const bool any_stale = surface_is_stale(status_ts) || surface_is_stale(committee_ts) || surface_is_stale(recent_ts);
-  const bool any_failed = status_state.last_error.has_value() || committee_state.last_error.has_value() || recent_state.last_error.has_value();
+  const bool any_stale = surface_is_stale(status_ts) || surface_is_stale(recent_ts);
+  const bool any_failed = status_state.last_error.has_value() || recent_state.last_error.has_value();
   if (!any_stale && !any_failed) return {};
 
   std::ostringstream oss;
   oss << "<div class=\"card\"><div class=\"note\"><strong>Snapshot Freshness Warning</strong>: ";
   if (any_failed) {
-    oss << "one or more finalized explorer surfaces are being served from cached snapshot because live RPC refresh failed. ";
+    oss << "the explorer could not reach its node, so this page shows the last saved data. ";
   } else {
-    oss << "one or more finalized explorer surfaces are older than the freshness threshold. ";
+    oss << "this page shows data older than " << (kExplorerSurfaceStaleThresholdMs / 60000) << " minutes. ";
   }
-  oss << "Status=" << html_escape(explorer_snapshot_freshness_text(status_ts))
-      << ", Committee=" << html_escape(explorer_snapshot_freshness_text(committee_ts))
-      << ", Recent=" << html_escape(explorer_snapshot_freshness_text(recent_ts)) << ".";
+  oss << "Status refreshed " << html_escape(explorer_snapshot_freshness_text(status_ts))
+      << ", recent transactions refreshed " << html_escape(explorer_snapshot_freshness_text(recent_ts)) << ".";
   if (status_state.last_error.has_value()) oss << " status error=" << html_escape(*status_state.last_error) << ".";
-  if (committee_state.last_error.has_value()) oss << " committee error=" << html_escape(*committee_state.last_error) << ".";
   if (recent_state.last_error.has_value()) oss << " recent error=" << html_escape(*recent_state.last_error) << ".";
   oss << "</div></div>";
   return oss.str();
@@ -1203,7 +1201,7 @@ std::string format_timestamp(std::uint64_t ts) {
   if (::gmtime_r(&tt, &tm) == nullptr) return std::to_string(ts);
 #endif
   std::ostringstream oss;
-  oss << std::put_time(&tm, "%Y-%m-%d %H:%M:%S UTC") << " (" << ts << ")";
+  oss << std::put_time(&tm, "%Y-%m-%d %H:%M:%S UTC");
   return oss.str();
 }
 
@@ -3066,7 +3064,7 @@ std::string render_root(const Config& cfg) {
   const auto recent = fetch_recent_tx_results(cfg, 8);
   const auto recent_refreshed_unix_ms = persisted_recent_refreshed_unix_ms();
   body << build_surface_stale_banner();
-  body << "<div class=\"card hero-card\"><h1>Finalis Explorer</h1>";
+  body << "<div class=\"card hero-card\"><h1>Network Overview</h1>";
   if (status.value.has_value()) {
     body << "<div class=\"hero-metrics\">"
          << "<div class=\"metric-card\"><span class=\"label\">Finalized Tip</span><span class=\"value\">" << status.value->finalized_height
