@@ -461,6 +461,23 @@ TEST(test_nodetest_schedule_parse_and_refusals) {
   ASSERT_TRUE(!repo->empty());
 }
 
+TEST(test_nodetest_auto_names_a_failing_schedule_download) {
+  const std::int64_t t0 = *parse_utc_time("2026-11-25T08:00:00Z");
+  const std::string url = "https://example.invalid/old/NODETEST_SCHEDULE.json";
+  ASSERT_EQ(schedule_idle_note(true, t0, "", url), std::string("next window 2026-11-25T08:00:00Z"));
+  ASSERT_EQ(schedule_idle_note(true, std::nullopt, "", url), std::string("no window scheduled yet"));
+  ASSERT_EQ(schedule_idle_note(false, std::nullopt, "", url), std::string("no schedule yet"));
+  // A saved copy with only past windows must not hide a download that keeps failing.
+  const std::string failing = schedule_idle_note(true, std::nullopt, "HTTP 404", url);
+  ASSERT_TRUE(failing.find("no window scheduled yet") == 0);
+  ASSERT_TRUE(failing.find(url) != std::string::npos);
+  ASSERT_TRUE(failing.find("HTTP 404") != std::string::npos);
+  ASSERT_TRUE(failing.find(std::string("--schedule-url ") + kDefaultScheduleUrl) != std::string::npos);
+  // The default points at the published repo file (GitLab), not the old GitHub copy.
+  ASSERT_TRUE(std::string(kDefaultScheduleUrl).find("gitlab.com/") != std::string::npos);
+  ASSERT_TRUE(std::string(kDefaultScheduleUrl).find("/testnet/NODETEST_SCHEDULE.json") != std::string::npos);
+}
+
 TEST(test_nodetest_next_window_and_ceilings) {
   const std::int64_t t0 = *parse_utc_time("2026-11-08T08:00:00Z");
   const std::vector<ScheduleWindow> ws{{t0, 1800, 0.1}, {t0 + 86400, 1800, 0.5}};
