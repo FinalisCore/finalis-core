@@ -3,8 +3,7 @@
 #
 # Install a Finalis testnet node from the prebuilt Linux tarball and run it under systemd.
 #
-#   curl -fsSL https://raw.githubusercontent.com/FinalisCore/finalis-core/main/scripts/install.sh | bash
-#   curl -fsSL https://gitlab.com/FinalisCore/finalis-core/-/raw/main/scripts/install.sh | bash   (mirror)
+#   curl -fsSL https://gitlab.com/FinalisCore/finalis-core/-/raw/main/scripts/install.sh | bash
 #
 # Needs: x86_64 or aarch64 Linux with systemd and glibc >= 2.39 (Ubuntu 24.04+, Debian 13+,
 # Fedora 40+, Arch). Older systems: use the Docker image (testnet/JOIN.md).
@@ -14,7 +13,7 @@
 #                      packages, else the main-latest-linux pre-release)
 #   FINALIS_TARBALL    install from this local tarball instead of downloading
 #   FINALIS_RELEASE_BASE  download from this URL (a directory holding the tarball and
-#                      SHA256SUMS-linux.txt) instead of GitHub and the GitLab mirror
+#                      SHA256SUMS-linux.txt) instead of GitLab releases
 #   FINALIS_NO_START=1 install without enabling and starting the service
 #
 # Re-running upgrades the binaries in place; chain data and keys are kept.
@@ -190,5 +189,5 @@ Finalis testnet node is running (service: ${SERVICE}).
   Upgrade:     re-run this installer
 
 Help the network: open TCP port 19540 in your firewall so other nodes can connect.
-Become a validator: https://github.com/${REPO}/blob/main/testnet/JOIN.md#4-become-a-validator
+Become a validator: https://gitlab.com/${REPO}/-/blob/main/testnet/JOIN.md#4-become-a-validator
 EOF

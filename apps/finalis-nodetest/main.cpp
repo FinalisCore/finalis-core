@@ -1034,6 +1034,8 @@ class Runner {
 
   // --- auto ---
 
+  std::string schedule_error_;  // last schedule download error; empty after a good one
+
   std::filesystem::path state_path(const char* name) const { return std::filesystem::path(opt_.dir) / name; }
 
   // Reads the schedule (download or --schedule FILE). On success the copy is kept in the wallet
@@ -1057,6 +1059,7 @@ class Runner {
     std::optional<std::vector<ScheduleWindow>> parsed;
     if (text) parsed = parse_schedule(*text, &err);
     if (!parsed) {
+      schedule_error_ = err.empty() ? std::string("unknown error") : err;
       log("schedule\tnot updated\t" + source + "\t" + err.substr(0, 200));
       if (!*have) {  // first time: the copy from the last run, if any
         std::ifstream f(state_path("schedule.json"), std::ios::binary);
@@ -1079,6 +1082,7 @@ class Runner {
     }
     *windows = std::move(*parsed);
     *have = true;
+    schedule_error_.clear();
     if (opt_.schedule_file.empty()) {
       std::ofstream out(state_path("schedule.json"), std::ios::binary | std::ios::trunc);
       out << text.value_or(std::string{});  // parsed, so text is set
@@ -1180,8 +1184,9 @@ class Runner {
       }
       if (now - last_note >= kIdleNoteSeconds) {
         std::cout << utc_now() << "  wallet " << fls(funds) << " FLS; "
-                  << (w ? "next window " + format_utc_time(w->start_unix)
-                        : std::string(have_schedule ? "no window scheduled yet" : "no schedule yet"))
+                  << schedule_idle_note(have_schedule, w ? std::optional<std::int64_t>(w->start_unix) : std::nullopt,
+                                        schedule_error_,
+                                        opt_.schedule_file.empty() ? opt_.schedule_url : opt_.schedule_file)
                   << "\n" << std::flush;
         last_note = now;
       }

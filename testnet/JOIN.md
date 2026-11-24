@@ -252,7 +252,7 @@ Using your validator key in the wallet is fine, but never run a second node with
 | `install.sh`: glibc is older than 2.39 | your distro is too old for the package; use Docker |
 
 Still stuck? Ask in **[Discord](https://discord.gg/8rKfKc7QR9)** with the last 50 log lines
-(`sudo journalctl -u finalis-testnet -n 50`). Bugs are welcome as GitHub issues; security problems go
+(`sudo journalctl -u finalis-testnet -n 50`). Bugs are welcome as [GitLab issues](https://gitlab.com/FinalisCore/finalis-core/-/issues); security problems go
 privately through [SECURITY.md](../SECURITY.md).
 
 ## A few ground rules

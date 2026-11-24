@@ -858,4 +858,15 @@ std::string Summary::render() const {
   return o.str();
 }
 
+std::string schedule_idle_note(bool have_schedule, const std::optional<std::int64_t>& next_start,
+                               const std::string& fetch_error, const std::string& source) {
+  std::string note = next_start ? "next window " + format_utc_time(*next_start)
+                                : std::string(have_schedule ? "no window scheduled yet" : "no schedule yet");
+  if (!fetch_error.empty()) {
+    note += "; schedule download from " + source + " is failing (" + fetch_error.substr(0, 120) +
+            "): upgrade, or pass --schedule-url " + kDefaultScheduleUrl;
+  }
+  return note;
+}
+
 }  // namespace finalis::nodetest

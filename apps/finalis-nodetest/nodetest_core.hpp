@@ -102,6 +102,11 @@ std::optional<ScheduleWindow> next_window(const std::vector<ScheduleWindow>& win
                                           std::int64_t done_start);
 // A window's rate and length after the participant's own --rate/--duration ceilings.
 ScheduleWindow apply_ceilings(ScheduleWindow w, const Options& o);
+// What `auto` says about the schedule in its idle line. `fetch_error` is the last download's error
+// (empty after a good download). A failing download is named even while a saved copy is in use, so
+// a schedule that moved (an old URL) does not look like "no window scheduled yet".
+std::string schedule_idle_note(bool have_schedule, const std::optional<std::int64_t>& next_start,
+                               const std::string& fetch_error, const std::string& source);
 
 // Unlock heights. A block includes at most 8 time locks and at most 16 may open at one height
 // (consensus::kMaxTimedTxPerBlock, kMaxTimedEscrowsPerUnlockHeight): a fixed choice piles every lock
