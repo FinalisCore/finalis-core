@@ -408,7 +408,7 @@ release:
   release:
     tag_name: $CI_COMMIT_TAG
     name: "Finalis Core $CI_COMMIT_TAG"
-    description: "Finalis Core $CI_COMMIT_TAG. Linux amd64 tarball (install with scripts/install.sh). Release notes: see the GitHub release or the announcement."
+    description: "Finalis Core $CI_COMMIT_TAG. Linux amd64 tarball (install with scripts/install.sh). Release notes: see the announcement on Discord."
     assets:
       links:
         - name: finalis-core-linux-amd64.tar.gz

@@ -16,7 +16,9 @@ finalis-nodetest auto             # keeps running and joins every shared test wi
 
 1. It waits until the wallet holds at least 1 FLS (it prints address #0 while it waits).
 2. Every hour it reads the published schedule, [testnet/NODETEST_SCHEDULE.json](../../testnet/NODETEST_SCHEDULE.json)
-   (downloaded read-only from GitHub; nothing is uploaded).
+   (downloaded read-only from GitLab; nothing is uploaded). Builds older than 2.3.6 still look on
+   GitHub, which is gone, and never see a window: upgrade, or pass
+   `--schedule-url https://gitlab.com/finaliscore/finalis-core/-/raw/main/testnet/NODETEST_SCHEDULE.json`.
 3. 20 minutes before a window it prepares its coins, then starts with everyone else at the window's
    start (plus 0 to 30 random seconds).
 4. After the window it waits for open transactions, returns the coins to address #0 and saves the
