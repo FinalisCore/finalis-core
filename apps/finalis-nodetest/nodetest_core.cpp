@@ -575,6 +575,17 @@ std::optional<std::vector<Peer>> parse_peers(const std::string& text, const std:
   return out;
 }
 
+std::size_t work_coin_target(double rate) {
+  if (!std::isfinite(rate) || rate <= 0) return kMinWorkCoins;
+  const double want = std::ceil(rate * kWorkCoinSecondsPerRate);
+  if (want >= static_cast<double>(kMaxWorkCoins)) return kMaxWorkCoins;
+  return std::max(kMinWorkCoins, static_cast<std::size_t>(want));
+}
+
+std::uint64_t work_coin_funding_units(double rate) {
+  return static_cast<std::uint64_t>(work_coin_target(rate)) * kWorkCoinUnits;
+}
+
 Pacer::Pacer(double rate, double start_seconds) : interval_(1.0 / rate), next_(start_seconds) {}
 
 void Pacer::sent(double now) { next_ = now + interval_; }

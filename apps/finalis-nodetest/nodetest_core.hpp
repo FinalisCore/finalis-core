@@ -148,6 +148,20 @@ struct Peer {
 std::optional<std::vector<Peer>> parse_peers(const std::string& text, const std::set<std::string>& own_addresses,
                                              std::string* err);
 
+// Work coins: each send locks one until its transaction is final (~2-3 blocks, locking types longer),
+// so a wallet needs about rate x kWorkCoinSecondsPerRate of them to keep up. Never fewer than
+// kMinWorkCoins, never more than kMaxWorkCoins (the in-flight cap). 2026-11-25 ramp: a fixed 40
+// held every wallet to ~0.2 tx/s at a scheduled 0.4.
+inline constexpr std::uint64_t kWorkCoinUnits = 12'500'000;  // 0.125 FLS: funds any type, a time lock included
+inline constexpr std::size_t kMinWorkCoins = 40;
+inline constexpr std::size_t kMaxWorkCoins = 400;
+inline constexpr double kWorkCoinSecondsPerRate = 300;
+// One split transaction makes at most this many work coins; setup splits again until the target is met.
+inline constexpr std::size_t kMaxSplitOutputs = 150;
+std::size_t work_coin_target(double rate);
+// FLS base units a wallet needs for work_coin_target(rate) coins.
+std::uint64_t work_coin_funding_units(double rate);
+
 // Send pacing: one transaction every 1/rate seconds (no catch-up after a pause), pushed back by the
 // backoff after retryable rejects.
 class Pacer {

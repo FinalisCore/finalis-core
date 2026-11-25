@@ -8,7 +8,7 @@ machine, next to their node, during shared test windows.
 
 ```bash
 finalis-nodetest address          # creates the wallet on first use and prints its addresses
-# send 5-10 testnet FLS to address #0 (from your own wallet)
+# send testnet FLS to address #0 (from your own wallet): 5 FLS for 0.1-0.2 tx/s, about 40 FLS for 1 tx/s
 finalis-nodetest auto             # keeps running and joins every shared test window by itself
 ```
 
@@ -134,8 +134,11 @@ validator's clock already needs to be.
   Time locks each hold a 0.1 FLS bond until they open, so they are rarer: at most one per two blocks
   and at most 10 open at once. Unlock heights are spread at random (a block can open at most 16 time
   locks), and no short lock is sent in the last 3 blocks of a committee epoch.
-- **Work coins.** When fewer than 40 coins of 0.125 FLS are left, it splits a larger coin (logged as
-  `split`). 5 FLS makes the 40 a run needs.
+- **Work coins.** Each send ties up one 0.125 FLS coin until it is final (2-3 blocks), so the wallet
+  keeps about rate x 300 of them: 40 up to 0.13 tx/s, 120 at 0.4, 300 at 1.0 (at most 400). When fewer
+  are left it splits a larger coin (logged as `split`, at most 150 per split; before a run it splits
+  again until the target is met, for up to 15 minutes). That takes 5 FLS at 0.1 tx/s, 15 FLS at 0.4
+  and 37.5 FLS at 1.0. With less, the run goes ahead and prints how much would keep up.
 - **Recipients** are its own addresses, plus with `--peers FILE` the addresses of other participants.
 - **End of run:** waits up to `--drain` seconds (default 600) for open transactions, then sends every
   spendable coin, confidential ones included, back to address #0. Only fees are spent.

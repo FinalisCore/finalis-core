@@ -6,6 +6,10 @@
     {"start": "2026-11-08T08:00:00Z", "duration_seconds": 1800, "rate": 0.1},
     {"start": "2026-11-25T08:00:00Z", "duration_seconds": 1800, "rate": 0.1},
     {"start": "2026-11-25T09:00:00Z", "duration_seconds": 1800, "rate": 0.2},
-    {"start": "2026-11-25T10:00:00Z", "duration_seconds": 1800, "rate": 0.4}
+    {"start": "2026-11-25T10:00:00Z", "duration_seconds": 1800, "rate": 0.4},
+    {"start": "2026-11-26T16:00:00Z", "duration_seconds": 1800, "rate": 0.4},
+    {"start": "2026-11-26T17:00:00Z", "duration_seconds": 1800, "rate": 0.6},
+    {"start": "2026-11-26T18:00:00Z", "duration_seconds": 1800, "rate": 0.8},
+    {"start": "2026-11-26T19:00:00Z", "duration_seconds": 1800, "rate": 1.0}
   ]
 }
