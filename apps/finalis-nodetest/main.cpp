@@ -39,14 +39,12 @@ namespace {
 std::atomic<int> g_stop{0};
 extern "C" void on_signal(int) { g_stop.fetch_add(1); }
 
-// Coin sizes. Work coins can fund any type, a time lock included (0.1 FLS bond + 0.02 fee and change),
-// and are small so that 5 FLS makes the 40 a run needs (run 1 with 0.24 FLS coins: 84 empty slots).
-constexpr std::uint64_t kWorkCoinUnits = 12'500'000;
-constexpr std::size_t kTargetWorkCoins = 40;
+// Work coin size and count: kWorkCoinUnits / work_coin_target() in nodetest_core.hpp (run 1 with
+// 0.24 FLS coins: 84 empty slots; 2026-11-25 with a fixed 40 coins: ~0.2 tx/s at a scheduled 0.4).
 constexpr std::uint64_t kMinSpendUnits = 200'000;
 constexpr std::uint64_t kTimedAmountUnits = 1'000'000;
 constexpr std::size_t kMaxTimedInFlight = 10;
-constexpr std::size_t kMaxInFlight = 400;
+constexpr std::size_t kMaxInFlight = kMaxWorkCoins;
 // A transaction not final this many blocks after sending is given up (its coins are reused).
 constexpr std::uint64_t kExpireBlocks = 20;
 constexpr std::uint64_t kMinFundingUnits = consensus::BASE_UNITS_PER_COIN;  // 1 FLS
@@ -151,6 +149,7 @@ class Runner {
   std::ofstream log_;
   std::uint64_t consecutive_rejects_{0};
   bool split_in_flight_{false};
+  std::size_t target_work_coins_{kMinWorkCoins};  // work_coin_target() of the rate being run
   std::uint64_t last_timed_tip_{0};  // tip when the last time lock was sent (kTimedEveryBlocks apart)
   std::string summary_label_;        // auto: the window a summary belongs to
 
@@ -666,18 +665,27 @@ class Runner {
     return b;
   }
 
-  // Splits a big coin into work coins when few are left, so sends do not stall on coins in flight.
-  void maybe_split() {
-    if (split_in_flight_) return;
+  // Spendable coins of at least one work coin's size.
+  std::size_t work_coins() const {
     std::size_t work = 0;
     for (const auto& [_, cs] : coins_)
       for (const auto& c : cs)
         if (c.second.value >= kWorkCoinUnits) ++work;
-    if (work >= kTargetWorkCoins) return;
+    return work;
+  }
+
+  // Splits a big coin into work coins when fewer than target_work_coins_ are left, so sends do not stall
+  // on coins in flight. False if no split was sent (enough coins, one already in flight, or no coin big
+  // enough).
+  bool maybe_split() {
+    if (split_in_flight_) return false;
+    const std::size_t work = work_coins();
+    if (work >= target_work_coins_) return false;
     auto taken = take_coin(3 * kWorkCoinUnits, true);
-    if (!taken) return;
+    if (!taken) return false;
     auto& [k, coin] = *taken;
-    const std::size_t n = std::min<std::size_t>({kTargetWorkCoins - work, coin.second.value / kWorkCoinUnits - 1, 50});
+    const std::size_t n =
+        std::min<std::size_t>({target_work_coins_ - work, coin.second.value / kWorkCoinUnits - 1, kMaxSplitOutputs});
     std::vector<TxOut> outs;
     for (std::size_t i = 0; i < n; ++i) outs.push_back(TxOut{kWorkCoinUnits, w_.keys[random_key()].script});
     const std::uint64_t fee = fee_for(base_fee_, 200 + 40 * n);
@@ -686,7 +694,7 @@ class Runner {
     auto tx = build_signed_p2pkh_tx_single_input(domain_, coin.first, coin.second, w_.keys[k].priv, outs, &e);
     if (!tx) {
       put_back(k, {coin});
-      return;
+      return false;
     }
     Built b;
     b.type = "split";
@@ -695,7 +703,9 @@ class Runner {
     b.txid = tx->txid();
     b.inputs = {coin};
     b.expire_after = tip_ + kExpireBlocks;
-    if (send(b, false)) split_in_flight_ = true;
+    if (!send(b, false)) return false;
+    split_in_flight_ = true;
+    return true;
   }
 
   // Broadcasts; returns whether the server accepted it. `paced`: counts towards the summary/backoff.
@@ -883,16 +893,28 @@ class Runner {
     return true;
   }
 
-  // A fresh wallet holds one or two coins: split them and wait until the work coins are final, so the
-  // run does not start with empty slots. False if stopped meanwhile.
-  bool setup_split() {
-    refresh_coins();
-    maybe_split();
+  // A fresh wallet holds one or two coins: split them, round after round (kMaxSplitOutputs each), and
+  // wait until the work coins are final, so the run does not start with empty slots. Gives up after
+  // 15 minutes and runs with what it has. False if stopped meanwhile.
+  bool setup_split(double rate) {
+    target_work_coins_ = work_coin_target(rate);
     const double setup_end = now_s() + 900;
-    if (split_in_flight_) std::cout << "waiting for the setup split to be final (one or two blocks)...\n" << std::flush;
-    while (split_in_flight_ && !stop_requested() && now_s() < setup_end) {
-      for (int i = 0; i < 50 && !stop_requested(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-      if (refresh_status()) poll_inflight();
+    refresh_coins();
+    while (!stop_requested() && now_s() < setup_end && maybe_split()) {
+      std::cout << "waiting for a setup split to be final (one or two blocks; " << work_coins() << " of "
+                << target_work_coins_ << " work coins)...\n"
+                << std::flush;
+      while (split_in_flight_ && !stop_requested() && now_s() < setup_end) {
+        for (int i = 0; i < 50 && !stop_requested(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (refresh_status()) poll_inflight();
+      }
+      refresh_coins();
+    }
+    if (work_coins() < target_work_coins_ && !stop_requested()) {
+      std::cout << "only " << work_coins() << " of the " << target_work_coins_ << " work coins this rate needs; send about "
+                << fls(work_coin_funding_units(rate)) << " FLS in total to " << w_.keys[0].address
+                << " to keep up (the run continues with what it has)\n"
+                << std::flush;
     }
     return !stop_requested();
   }
@@ -927,7 +949,7 @@ class Runner {
       }
     }
     banner(opt_.rate, opt_.duration_seconds, funds);
-    if (!setup_split() || (opt_.start_at_unix && !wait_until_start(*opt_.start_at_unix, opt_.allow_late))) {
+    if (!setup_split(opt_.rate) || (opt_.start_at_unix && !wait_until_start(*opt_.start_at_unix, opt_.allow_late))) {
       std::cout << "Stopped before the start; no test transactions were sent.\n";
       return 0;
     }
@@ -1151,7 +1173,8 @@ class Runner {
         if (funds < kMinFundingUnits) {
           if (now - last_note >= 600) {
             std::cout << utc_now() << "  window at " << format_utc_time(win.start_unix) << ", but this wallet holds "
-                      << fls(funds) << " FLS: send 5-10 testnet FLS to " << w_.keys[0].address << "\n" << std::flush;
+                      << fls(funds) << " FLS: send " << fls(work_coin_funding_units(win.rate))
+                      << " testnet FLS (what " << win.rate << " tx/s needs) to " << w_.keys[0].address << "\n" << std::flush;
             last_note = now;
           }
           if (now > win.start_unix + kLateStartSeconds) done = win.start_unix;  // too late now
@@ -1159,7 +1182,7 @@ class Runner {
           continue;
         }
         banner(win.rate, win.duration_seconds, funds);
-        const bool go = setup_split() && wait_until_start(win.start_unix, false);
+        const bool go = setup_split(win.rate) && wait_until_start(win.start_unix, false);
         done = win.start_unix;
         save_done_window(done);
         if (!go) {

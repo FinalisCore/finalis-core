@@ -4,6 +4,7 @@
 #include "support/test_chain_domain.hpp"
 #include "test_framework.hpp"
 
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -549,4 +550,41 @@ TEST(test_http_get_body_status_and_chunked) {
                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nshort", 1024, &err)
                    .has_value());
   ASSERT_TRUE(!lightserver::http_get_body("garbage", 1024, &err).has_value());
+}
+
+// 2026-11-25 ramp: a fixed 40 work coins held every wallet to ~0.2 tx/s at a scheduled 0.4. The
+// target now follows the rate, and the biggest split a wallet sends is a valid transaction.
+TEST(test_nodetest_work_coins_follow_the_rate) {
+  ASSERT_EQ(work_coin_target(0.1), kMinWorkCoins);
+  ASSERT_EQ(work_coin_target(0.4), 120u);
+  ASSERT_EQ(work_coin_target(0.6), 180u);
+  ASSERT_EQ(work_coin_target(1.0), 300u);
+  ASSERT_EQ(work_coin_target(kMaxRate), 300u);
+  ASSERT_EQ(work_coin_target(5.0), kMaxWorkCoins);
+  ASSERT_EQ(work_coin_target(0.0), kMinWorkCoins);
+  ASSERT_EQ(work_coin_target(-1.0), kMinWorkCoins);
+  ASSERT_EQ(work_coin_target(std::nan("")), kMinWorkCoins);
+  ASSERT_EQ(work_coin_funding_units(1.0), 300u * kWorkCoinUnits);  // 37.5 FLS
+  for (double r = 0.05; r <= kMaxRate; r += 0.05) ASSERT_TRUE(work_coin_target(r) >= work_coin_target(r - 0.05));
+
+  // A split with kMaxSplitOutputs work coins plus change validates and fits a mempool transaction.
+  const Wallet w = Wallet::create(filled(0x61));
+  const Hash32 domain = test::test_chain_domain();
+  const OutPoint prev = op_of(0x62);
+  const TxOut prev_out{(kMaxSplitOutputs + 2) * kWorkCoinUnits, w.keys[0].script};
+  std::vector<TxOut> outs;
+  for (std::size_t i = 0; i < kMaxSplitOutputs; ++i) outs.push_back(TxOut{kWorkCoinUnits, w.keys[i % w.keys.size()].script});
+  const std::uint64_t fee = fee_for(10'000, 200 + 40 * kMaxSplitOutputs);
+  outs.push_back(TxOut{prev_out.value - kMaxSplitOutputs * kWorkCoinUnits - fee, w.keys[0].script});
+  std::string err;
+  const auto tx = build_signed_p2pkh_tx_single_input(domain, prev, prev_out, w.keys[0].priv, outs, &err);
+  ASSERT_TRUE(tx.has_value());
+  ASSERT_TRUE(tx->serialize().size() < 100 * 1024);
+  ASSERT_TRUE(tx->serialize().size() <= 200 + 40 * kMaxSplitOutputs);  // the fee estimate covers the size
+  UtxoSet view;
+  view[prev] = UtxoEntry{prev_out};
+  auto ctx = test::with_test_chain_identity(SpecialValidationContext{.current_height = 500});
+  const auto r = validate_tx(*tx, 1, view, &ctx);
+  ASSERT_TRUE(r.ok);
+  ASSERT_EQ(r.fee, fee);
 }
