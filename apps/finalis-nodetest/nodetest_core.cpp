@@ -586,6 +586,22 @@ std::uint64_t work_coin_funding_units(double rate) {
   return static_cast<std::uint64_t>(work_coin_target(rate)) * kWorkCoinUnits;
 }
 
+std::vector<std::size_t> split_input_indices(const std::vector<std::uint64_t>& values, std::uint64_t min_coin,
+                                             std::uint64_t want_units) {
+  std::vector<std::size_t> order;
+  for (std::size_t i = 0; i < values.size(); ++i)
+    if (values[i] >= min_coin) order.push_back(i);
+  std::stable_sort(order.begin(), order.end(), [&](std::size_t x, std::size_t y) { return values[x] > values[y]; });
+  std::vector<std::size_t> out;
+  std::uint64_t total = 0;
+  for (const auto i : order) {
+    if (out.size() >= kMaxSplitInputs || total >= want_units) break;
+    out.push_back(i);
+    total += values[i];
+  }
+  return out;
+}
+
 Pacer::Pacer(double rate, double start_seconds) : interval_(1.0 / rate), next_(start_seconds) {}
 
 void Pacer::sent(double now) { next_ = now + interval_; }

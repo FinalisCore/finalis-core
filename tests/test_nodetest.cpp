@@ -567,6 +567,62 @@ TEST(test_nodetest_work_coins_follow_the_rate) {
   ASSERT_EQ(work_coin_funding_units(1.0), 300u * kWorkCoinUnits);  // 37.5 FLS
   for (double r = 0.05; r <= kMaxRate; r += 0.05) ASSERT_TRUE(work_coin_target(r) >= work_coin_target(r - 0.05));
 
+  // Setup splits from the largest coins, several at once (2026-11-26: a wallet reused after the sweep
+  // held ~64 coins of ~0.7 FLS, a random one per split made 2-6 work coins per block).
+  {
+    const std::uint64_t min_coin = 3 * kWorkCoinUnits;
+    std::vector<std::uint64_t> reused(60, kWorkCoinUnits);  // work coins: never split inputs
+    for (std::uint64_t i = 0; i < 64; ++i) reused.push_back(6 * kWorkCoinUnits + i);  // swept medium coins
+    reused.insert(reused.begin() + 37, 320 * kWorkCoinUnits);  // a 40 FLS top-up
+    auto pick = split_input_indices(reused, min_coin, 151 * kWorkCoinUnits);
+    ASSERT_EQ(pick.size(), 1u);
+    ASSERT_EQ(pick[0], 37u);
+    reused.erase(reused.begin() + 37);
+    pick = split_input_indices(reused, min_coin, 151 * kWorkCoinUnits);  // only medium coins: 26 fund 151
+    ASSERT_EQ(pick.size(), 26u);
+    std::uint64_t total = 0;
+    for (const auto i : pick) {
+      ASSERT_TRUE(reused[i] >= min_coin);
+      total += reused[i];
+    }
+    ASSERT_TRUE(total >= 151 * kWorkCoinUnits);
+    ASSERT_EQ(reused[pick[0]], 6 * kWorkCoinUnits + 63);  // largest first
+    pick = split_input_indices(std::vector<std::uint64_t>(500, min_coin), min_coin, 10'000 * kWorkCoinUnits);
+    ASSERT_EQ(pick.size(), kMaxSplitInputs);
+    ASSERT_TRUE(split_input_indices(std::vector<std::uint64_t>(5, kWorkCoinUnits), min_coin, kWorkCoinUnits).empty());
+    ASSERT_TRUE(split_input_indices({}, 1, 1).empty());
+  }
+
+  // The largest split, kMaxSplitInputs inputs and kMaxSplitOutputs work coins, validates and fits.
+  {
+    const Wallet w = Wallet::create(filled(0x63));
+    const Hash32 domain = test::test_chain_domain();
+    UtxoSet view;
+    std::vector<std::pair<OutPoint, TxOut>> prevs;
+    std::uint64_t total = 0;
+    for (std::size_t i = 0; i < kMaxSplitInputs; ++i) {
+      OutPoint op = op_of(0x64);
+      op.index = static_cast<std::uint32_t>(i);
+      const TxOut out{5 * kWorkCoinUnits, w.keys[0].script};
+      prevs.push_back({op, out});
+      view[op] = UtxoEntry{out};
+      total += out.value;
+    }
+    std::vector<TxOut> outs;
+    for (std::size_t i = 0; i < kMaxSplitOutputs; ++i) outs.push_back(TxOut{kWorkCoinUnits, w.keys[i % w.keys.size()].script});
+    const std::uint64_t fee = fee_for(10'000, 200 + 40 * kMaxSplitOutputs + kSplitInputBytes * kMaxSplitInputs);
+    outs.push_back(TxOut{total - kMaxSplitOutputs * kWorkCoinUnits - fee, w.keys[0].script});
+    std::string err;
+    const auto tx = build_signed_p2pkh_tx_multi_input(domain, prevs, w.keys[0].priv, outs, &err);
+    ASSERT_TRUE(tx.has_value());
+    ASSERT_TRUE(tx->serialize().size() < 100 * 1024);
+    ASSERT_TRUE(tx->serialize().size() <= 200 + 40 * kMaxSplitOutputs + kSplitInputBytes * kMaxSplitInputs);
+    auto ctx = test::with_test_chain_identity(SpecialValidationContext{.current_height = 500});
+    const auto r = validate_tx(*tx, 1, view, &ctx);
+    ASSERT_TRUE(r.ok);
+    ASSERT_EQ(r.fee, fee);
+  }
+
   // A split with kMaxSplitOutputs work coins plus change validates and fits a mempool transaction.
   const Wallet w = Wallet::create(filled(0x61));
   const Hash32 domain = test::test_chain_domain();
