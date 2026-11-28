@@ -8,11 +8,7 @@
 
 namespace finalis::p2p {
 
-bool DialbackTracker::request(const NetAddress& endpoint, const std::string& instance, bool ip_matched,
-                              std::uint64_t now_ms) {
-  if (endpoint.ip.empty() || endpoint.port == 0 || !valid_dialback_instance_id(instance)) return false;
-  const auto key = endpoint.key();
-  if (recently_verified(key, instance, now_ms)) return false;
+bool DialbackTracker::may_queue(const std::string& key, std::uint64_t now_ms) const {
   if (const auto it = last_attempt_ms_.find(key); it != last_attempt_ms_.end() && now_ms < it->second + kRetryMs) {
     return false;
   }
@@ -20,23 +16,75 @@ bool DialbackTracker::request(const NetAddress& endpoint, const std::string& ins
   if (std::any_of(queue_.begin(), queue_.end(), [&](const Pending& p) { return p.endpoint.key() == key; })) {
     return false;
   }
-  if (queue_.size() >= kMaxPending) return false;
-  queue_.push_back(Pending{endpoint, instance, ip_matched, 0});
+  return queue_.size() < kMaxPending;
+}
+
+bool DialbackTracker::request(const NetAddress& endpoint, const std::string& instance, bool ip_matched,
+                              std::uint64_t now_ms) {
+  if (endpoint.ip.empty() || endpoint.port == 0 || !valid_dialback_instance_id(instance)) return false;
+  const auto key = endpoint.key();
+  if (recently_verified(key, instance, now_ms)) return false;
+  if (!may_queue(key, now_ms)) return false;
+  queue_.push_back(Pending{endpoint, instance, ip_matched, 0, false});
   return true;
 }
 
+bool DialbackTracker::request_gossip(const NetAddress& endpoint, std::uint64_t now_ms) {
+  if (endpoint.ip.empty() || endpoint.port == 0) return false;
+  const auto key = endpoint.key();
+  if (const auto it = verified_.find(key); it != verified_.end() && now_ms < it->second.at_ms + kVerifiedTtlMs) {
+    return false;
+  }
+  if (!may_queue(key, now_ms)) return false;
+  const auto gossip_queued =
+      static_cast<std::size_t>(std::count_if(queue_.begin(), queue_.end(), [](const Pending& p) { return p.gossip; }));
+  if (gossip_queued >= kMaxGossipPending) return false;
+  auto& ports = gossip_ports_[endpoint.ip];
+  for (auto it = ports.begin(); it != ports.end();) {
+    it = now_ms >= it->second + kRetryMs ? ports.erase(it) : std::next(it);
+  }
+  if (ports.count(endpoint.port) == 0 && ports.size() >= kGossipPortsPerIp) return false;
+  if (gossip_ports_.size() > kMaxRemembered) {
+    // Bounded: drop IPs whose ports have all expired (the current one stays).
+    for (auto it = gossip_ports_.begin(); it != gossip_ports_.end();) {
+      it = (it->second.empty() && it->first != endpoint.ip) ? gossip_ports_.erase(it) : std::next(it);
+    }
+    if (gossip_ports_.size() > kMaxRemembered) return false;
+  }
+  ports[endpoint.port] = now_ms;
+  queue_.push_back(Pending{endpoint, std::string{}, false, 0, true});
+  return true;
+}
+
+bool DialbackTracker::has_due(std::uint64_t now_ms) const {
+  const auto live = [&](const std::vector<std::uint64_t>& v) {
+    return static_cast<std::size_t>(std::count_if(v.begin(), v.end(), [&](std::uint64_t t) { return now_ms < t + 60'000; }));
+  };
+  if (live(recent_probe_ms_) >= kProbesPerMinute) return false;
+  const bool gossip_budget = live(recent_gossip_probe_ms_) < kGossipProbesPerMinute;
+  return std::any_of(queue_.begin(), queue_.end(), [&](const Pending& p) { return !p.gossip || gossip_budget; });
+}
+
 std::vector<NetAddress> DialbackTracker::take_due(std::uint64_t now_ms) {
-  recent_probe_ms_.erase(std::remove_if(recent_probe_ms_.begin(), recent_probe_ms_.end(),
-                                        [&](std::uint64_t t) { return now_ms >= t + 60'000; }),
+  const auto expired = [&](std::uint64_t t) { return now_ms >= t + 60'000; };
+  recent_probe_ms_.erase(std::remove_if(recent_probe_ms_.begin(), recent_probe_ms_.end(), expired),
                          recent_probe_ms_.end());
+  recent_gossip_probe_ms_.erase(
+      std::remove_if(recent_gossip_probe_ms_.begin(), recent_gossip_probe_ms_.end(), expired),
+      recent_gossip_probe_ms_.end());
   std::vector<NetAddress> out;
-  while (!queue_.empty() && recent_probe_ms_.size() < kProbesPerMinute) {
-    auto p = queue_.front();
-    queue_.erase(queue_.begin());
+  for (auto it = queue_.begin(); it != queue_.end() && recent_probe_ms_.size() < kProbesPerMinute;) {
+    if (it->gossip && recent_gossip_probe_ms_.size() >= kGossipProbesPerMinute) {
+      ++it;  // stays queued for a later minute; announcements behind it go first
+      continue;
+    }
+    auto p = *it;
+    it = queue_.erase(it);
     const auto key = p.endpoint.key();
     p.started_ms = now_ms;
     remember_attempt(key, now_ms);
     recent_probe_ms_.push_back(now_ms);
+    if (p.gossip) recent_gossip_probe_ms_.push_back(now_ms);
     out.push_back(p.endpoint);
     in_flight_[key] = std::move(p);
   }
@@ -49,7 +97,8 @@ std::optional<DialbackTracker::Outcome> DialbackTracker::on_version(const std::s
   const auto it = in_flight_.find(endpoint_key);
   if (it == in_flight_.end()) return std::nullopt;
   Outcome out{it->second.endpoint, Result::Mismatch, it->second.ip_matched};
-  if (valid_dialback_instance_id(instance) && instance == it->second.instance) {
+  const bool gossip_ok = it->second.gossip && valid_dialback_instance_id(instance);
+  if (gossip_ok || (valid_dialback_instance_id(instance) && instance == it->second.instance)) {
     out.result = Result::Verified;
     if (verified_.size() >= kMaxRemembered) verified_.erase(verified_.begin());
     verified_[endpoint_key] = Verified{instance, now_ms};

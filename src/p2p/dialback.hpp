@@ -21,6 +21,14 @@
 // Bounded so that announcing someone else's address cannot turn the network into a dialer
 // against them: one attempt per endpoint per kRetryMs, at most kProbesPerMinute overall, and at
 // most kMaxPending queued. Pure bookkeeping; the node does the dialing.
+//
+// Gossip (issue #3): an ADDR entry on a non-default port is stored only after a probe too. Gossip
+// carries no instance id, so the probe verifies that a node of this network answers there (VERSION
+// passed the genesis and network checks) with a valid instance id that is not our own. Gossip
+// cannot point the network at a host's ports: on top of the limits above, a node probes at most
+// kGossipPortsPerIp distinct ports per IP per kRetryMs, at most kGossipProbesPerMinute gossip
+// probes a minute (announcements keep the rest of the budget), and queues at most
+// kMaxGossipPending; the node takes at most kMaxGossipPerAddrMsg from one ADDR message.
 namespace finalis::p2p {
 
 class DialbackTracker {
@@ -31,6 +39,10 @@ class DialbackTracker {
   static constexpr std::size_t kProbesPerMinute = 6;
   static constexpr std::size_t kMaxPending = 256;
   static constexpr std::size_t kMaxRemembered = 4096;
+  static constexpr std::size_t kGossipProbesPerMinute = 2;
+  static constexpr std::size_t kGossipPortsPerIp = 2;
+  static constexpr std::size_t kMaxGossipPending = 64;
+  static constexpr std::size_t kMaxGossipPerAddrMsg = 16;
 
   enum class Result { Verified, Mismatch, Unreachable };
   struct Outcome {
@@ -42,9 +54,13 @@ class DialbackTracker {
   // Queue a probe of `endpoint`, announced with `instance`. False when it is not needed or not
   // allowed now (verified recently, attempted recently, already queued, queue full, bad input).
   bool request(const NetAddress& endpoint, const std::string& instance, bool ip_matched, std::uint64_t now_ms);
+  // Queue a probe of `endpoint`, learned from gossip (no instance id). False when not needed or
+  // not allowed now: the request() rules plus the gossip limits above.
+  bool request_gossip(const NetAddress& endpoint, std::uint64_t now_ms);
   // Endpoints to dial now, within the global rate. They move to in-flight.
   std::vector<NetAddress> take_due(std::uint64_t now_ms);
-  bool has_due() const { return !queue_.empty(); }
+  // A probe take_due() would start now (gossip probes wait for their per-minute budget).
+  bool has_due(std::uint64_t now_ms) const;
   // A VERSION arrived on an outbound connection to `endpoint_key` (NetAddress::key()). Returns the
   // outcome when that connection was a probe.
   std::optional<Outcome> on_version(const std::string& endpoint_key, const std::string& instance, std::uint64_t now_ms);
@@ -59,10 +75,12 @@ class DialbackTracker {
  private:
   struct Pending {
     NetAddress endpoint;
-    std::string instance;
+    std::string instance;  // empty for gossip: any valid instance id verifies
     bool ip_matched{false};
     std::uint64_t started_ms{0};
+    bool gossip{false};
   };
+  bool may_queue(const std::string& key, std::uint64_t now_ms) const;
   struct Verified {
     std::string instance;
     std::uint64_t at_ms{0};
@@ -74,6 +92,9 @@ class DialbackTracker {
   std::map<std::string, std::uint64_t> last_attempt_ms_;
   std::map<std::string, Verified> verified_;
   std::vector<std::uint64_t> recent_probe_ms_;
+  std::vector<std::uint64_t> recent_gossip_probe_ms_;
+  // Per IP: the distinct ports gossip queued probes for, and when (kGossipPortsPerIp per kRetryMs).
+  std::map<std::string, std::map<std::uint16_t, std::uint64_t>> gossip_ports_;
 };
 
 // A random 16-hex-digit instance id for the VERSION tag.

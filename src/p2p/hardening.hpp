@@ -61,6 +61,7 @@ class PeerDiscipline {
   PeerScoreStatus status(const std::string& ip, std::uint64_t now_unix) const;
   bool is_banned(const std::string& ip, std::uint64_t now_unix) const;
   void decay(std::uint64_t now_unix);
+  void forget(const std::string& key) { entries_.erase(key); }
 
  private:
   struct Entry {
@@ -78,6 +79,59 @@ class PeerDiscipline {
   int invalid_frame_ban_threshold_{3};
   std::uint64_t invalid_frame_window_seconds_{60};
   std::map<std::string, Entry> entries_;
+};
+
+// Peer discipline per connection, with an IP ban only for an IP that keeps misbehaving (issue #2).
+// Several honest nodes can share one public IP (home NAT, carrier-grade NAT), so one node's
+// misbehaviour must not mute or ban its neighbours:
+// - Message-level misbehaviour (bad payloads, votes, rate limits) is scored per connection. Mute
+//   and ban apply to that connection only; a ban disconnects it and counts one strike against its
+//   IP, and so does a connection that ends while muted (it cannot reset its score by reconnecting).
+// - kIpBanStrikes strikes within kStrikeWindowSeconds ban the IP for ban_seconds: no new
+//   connections from or to it. Connections from it that are established and not muted stay.
+// - Connection-level faults (INVALID_FRAME, HANDSHAKE_TIMEOUT) happen before a node identifies
+//   itself and end the connection, so they are scored per IP as before (PeerDiscipline).
+class ConnectionDiscipline {
+ public:
+  static constexpr int kIpBanStrikes = 3;
+  static constexpr std::uint64_t kStrikeWindowSeconds = 3600;
+
+  ConnectionDiscipline(int soft_mute_score, int ban_score, std::uint64_t ban_seconds,
+                       int invalid_frame_ban_threshold = 3, std::uint64_t invalid_frame_window_seconds = 60);
+
+  struct Result {
+    PeerScoreStatus connection;  // this connection's score; banned = disconnect it
+    bool ip_banned{false};       // the IP is banned now
+    bool ip_newly_banned{false}; // this call banned it
+  };
+  Result add_score(int conn, const std::string& ip, MisbehaviorReason reason, std::uint64_t now_unix);
+  // The connection closed: a muted one counts a strike (unless its ban already did). Forgets it.
+  // True when that strike banned the IP.
+  bool on_disconnect(int conn, const std::string& ip, std::uint64_t now_unix);
+
+  PeerScoreStatus connection_status(int conn, std::uint64_t now_unix) const;
+  // The IP's own status: per-IP score (connection-level faults) and the strike ban.
+  PeerScoreStatus ip_status(const std::string& ip, std::uint64_t now_unix) const;
+  bool is_banned(const std::string& ip, std::uint64_t now_unix) const;
+  std::size_t strikes(const std::string& ip, std::uint64_t now_unix) const;
+  void decay(std::uint64_t now_unix);
+
+ private:
+  static bool is_connection_level(MisbehaviorReason reason);
+  static std::string conn_key(int conn);
+  // Returns true when this strike banned the IP.
+  bool add_strike(const std::string& ip, std::uint64_t now_unix);
+
+  struct IpStrikes {
+    std::deque<std::uint64_t> at;
+    std::uint64_t ban_until{0};
+  };
+
+  std::uint64_t ban_seconds_{600};
+  PeerDiscipline connections_;
+  PeerDiscipline ips_;
+  std::map<std::string, IpStrikes> strikes_;
+  std::map<int, bool> struck_;  // connections whose ban already counted a strike
 };
 
 class VoteVerifyCache {

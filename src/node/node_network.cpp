@@ -793,6 +793,16 @@ void Node::on_peer_event(int peer_id, p2p::PeerManager::PeerEventType type, cons
             local_timeout_vote_reservations_.end() ||
         !votes_.participants_for(finalized_height_ + 1, current_round_).empty() ||
         !timeout_votes_.signatures_for(finalized_height_ + 1, current_round_).empty();
+    // A connection that ends muted counts a strike against its IP: reconnecting does not reset it.
+    if (auto ip_it = peer_ip_cache_.find(peer_id); ip_it != peer_ip_cache_.end()) {
+      if (discipline_.on_disconnect(peer_id, ip_it->second, now_unix())) {
+        log_line("peer-ip-banned ip=" + ip_it->second +
+                 " strikes=" + std::to_string(discipline_.strikes(ip_it->second, now_unix())) +
+                 " note=muted-connection-closed");
+      }
+    } else {
+      (void)discipline_.on_disconnect(peer_id, std::string{}, now_unix());
+    }
     peer_ip_cache_.erase(peer_id);
     peer_inbound_cache_.erase(peer_id);
     peer_keepalive_ms_.erase(peer_id);
@@ -1313,7 +1323,10 @@ void Node::on_version(int peer_id, const Bytes& payload) {
   // endpoint we probed belongs to the node that announced it. The connection is closed shortly.
   if (const auto probe_info = p2p_.get_peer_info(peer_id); !probe_info.inbound) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (const auto outcome = dialback_.on_version(probe_info.endpoint, peer_instance.value_or(""), now_ms())) {
+    // Our own instance id answering is no other node (a gossiped address that is ours).
+    const std::string answered =
+        peer_instance.has_value() && *peer_instance != instance_id_ ? *peer_instance : std::string{};
+    if (const auto outcome = dialback_.on_version(probe_info.endpoint, answered, now_ms())) {
       handle_dialback_outcome_locked(*outcome);
       dialback_close_at_ms_[peer_id] = now_ms() + 5'000;
     }
@@ -1528,7 +1541,7 @@ void Node::on_getaddr(int peer_id, const Bytes& payload) {
   p2p::AddrMsg msg;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    const auto addrs = addrman_.select_candidates(256, now_unix());
+    const auto addrs = addrman_.select_for_gossip(256);
     msg.entries.reserve(addrs.size());
     for (const auto& a : addrs) {
       p2p::AddrEntryMsg e;
@@ -1557,6 +1570,8 @@ void Node::on_addr(int peer_id, const Bytes& payload) {
     return;
   }
   std::lock_guard<std::mutex> lk(mu_);
+  std::size_t gossip_probes = 0;
+  const auto own = advertised_endpoint_locked();
   for (const auto& e : msg->entries) {
     char ipbuf[INET6_ADDRSTRLEN]{};
     const char* s = nullptr;
@@ -1568,6 +1583,20 @@ void Node::on_addr(int peer_id, const Bytes& payload) {
     if (!s || e.port == 0) continue;
     const p2p::NetAddress na{std::string(ipbuf), e.port};
     const auto reject = addrman_.validate(na);
+    // Another port than the network's default (issue #3): kept when a dial-back probe already
+    // verified it, else probed first within the gossip limits (p2p/dialback.hpp), never stored as is.
+    if (reject == p2p::AddrRejectReason::PORT_MISMATCH && addrman_.validate(na, true) == p2p::AddrRejectReason::NONE) {
+      if (addrman_.is_port_verified(na)) {
+        addrman_.add_or_update(na, e.last_seen_unix);
+        continue;
+      }
+      if (own.has_value() && own->key() == na.key()) continue;
+      if (gossip_probes < p2p::DialbackTracker::kMaxGossipPerAddrMsg && dialback_.request_gossip(na, now_ms())) {
+        ++gossip_probes;
+        log_line("dialback-queued endpoint=" + na.key() + " source=gossip peer_id=" + std::to_string(peer_id));
+        continue;
+      }
+    }
     if (reject != p2p::AddrRejectReason::NONE) {
       const std::string reason = (reject == p2p::AddrRejectReason::PORT_MISMATCH)   ? "port"
                                  : (reject == p2p::AddrRejectReason::UNROUTABLE_IP) ? "unroutable"
@@ -2555,7 +2584,7 @@ void Node::maybe_run_dialback(std::uint64_t now_ms) {
       }
     }
     for (const auto& outcome : dialback_.expire(now_ms)) handle_dialback_outcome_locked(outcome);
-    due = dialback_.has_due();
+    due = dialback_.has_due(now_ms);
   }
   for (const int peer_id : to_close) p2p_.disconnect_peer(peer_id);
   if (!due || dialback_active_.exchange(true)) return;
@@ -3195,12 +3224,19 @@ void Node::score_peer_locked(int peer_id, p2p::MisbehaviorReason reason, const s
     log_line("peer-rate-limit-ignored ip=" + ip + " note=" + note + " reason=bootstrap-peer");
     return;
   }
-  const p2p::PeerScoreStatus st = discipline_.add_score(ip, reason, now_unix());
-  if (st.banned) {
-    log_line("peer-banned ip=" + ip + " score=" + std::to_string(st.score) + " note=" + note);
+  // Per connection: a neighbour behind the same IP is not muted or banned for this (issue #2).
+  const auto r = discipline_.add_score(peer_id, ip, reason, now_unix());
+  if (r.ip_newly_banned) {
+    log_line("peer-ip-banned ip=" + ip + " strikes=" + std::to_string(discipline_.strikes(ip, now_unix())) +
+             " note=" + note);
+  }
+  if (r.connection.banned) {
+    log_line("peer-banned peer_id=" + std::to_string(peer_id) + " ip=" + ip +
+             " score=" + std::to_string(r.connection.score) + " note=" + note);
     p2p_.disconnect_peer(peer_id);
-  } else if (st.soft_muted) {
-    log_line("peer-soft-muted ip=" + ip + " score=" + std::to_string(st.score) + " note=" + note);
+  } else if (r.connection.soft_muted) {
+    log_line("peer-soft-muted peer_id=" + std::to_string(peer_id) + " ip=" + ip +
+             " score=" + std::to_string(r.connection.score) + " note=" + note);
   }
 }
 
@@ -3212,9 +3248,7 @@ bool Node::should_mute_peer(int peer_id) const {
 
 bool Node::should_mute_peer_locked(int peer_id) const {
   if (peer_id <= 0) return false;
-  const std::string ip = peer_ip_for_locked(peer_id);
-  if (ip.empty()) return false;
-  return discipline_.status(ip, now_unix()).soft_muted;
+  return discipline_.connection_status(peer_id, now_unix()).soft_muted;
 }
 
 bool Node::check_rate_limit_locked(int peer_id, std::uint16_t msg_type) {

@@ -760,8 +760,29 @@ p2p::PeerScoreStatus Node::peer_score_status_for_test(const std::string& ip,
                                                       std::optional<std::uint64_t> now_unix_opt) const {
   std::lock_guard<std::mutex> lk(mu_);
   const auto now = now_unix_opt.value_or(now_unix());
-  return discipline_.status(ip, now);
+  return discipline_.ip_status(ip, now);
 }
+
+p2p::PeerScoreStatus Node::peer_connection_status_for_test(int peer_id, std::optional<std::uint64_t> now_unix_opt) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return discipline_.connection_status(peer_id, now_unix_opt.value_or(now_unix()));
+}
+
+std::size_t Node::peer_ip_strikes_for_test(const std::string& ip) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return discipline_.strikes(ip, now_unix());
+}
+
+std::vector<int> Node::peer_ids_for_validator_for_test(const PubKey32& pub) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  std::vector<int> out;
+  for (const auto& [peer_id, p] : peer_validator_pubkeys_) {
+    if (p == pub) out.push_back(peer_id);
+  }
+  return out;
+}
+
+bool Node::should_mute_peer_for_test(int peer_id) const { return should_mute_peer(peer_id); }
 
 void Node::decay_peer_discipline_for_test(std::uint64_t now_unix_value) {
   std::lock_guard<std::mutex> lk(mu_);

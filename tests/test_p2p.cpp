@@ -538,6 +538,80 @@ TEST(test_parse_endpoint_accepts_ipv6_with_and_without_brackets) {
 
 // Dial-back bookkeeping: a probe of an announced endpoint verifies it only when the node there
 // shows the announcer's instance id; probes are bounded per endpoint and overall.
+// Issue #3: gossiped non-default-port addresses are probed, never stored as is, and the probes
+// are bounded so gossip cannot point a node at someone's ports.
+TEST(test_dialback_gossip_probe_verifies_any_other_node_of_the_network) {
+  using p2p::DialbackTracker;
+  DialbackTracker t;
+  const p2p::NetAddress ep{"198.51.100.40", 23456};
+  std::uint64_t now = 1'000'000;
+  ASSERT_TRUE(t.request_gossip(ep, now));
+  ASSERT_TRUE(!t.request_gossip(ep, now));  // already queued
+  ASSERT_TRUE(t.has_due(now));
+  const auto due = t.take_due(now);
+  ASSERT_EQ(due.size(), 1u);
+  // Gossip carries no instance id: any valid one verifies, a missing or malformed one does not.
+  auto r = t.on_version(ep.key(), "0123456789abcdef", now + 100);
+  ASSERT_TRUE(r.has_value());
+  ASSERT_TRUE(r->result == DialbackTracker::Result::Verified);
+  ASSERT_TRUE(!t.request_gossip(ep, now + 200));  // verified recently
+
+  const p2p::NetAddress ep2{"198.51.100.41", 23456};
+  ASSERT_TRUE(t.request_gossip(ep2, now));
+  (void)t.take_due(now);
+  auto bad = t.on_version(ep2.key(), "", now + 100);
+  ASSERT_TRUE(bad.has_value());
+  ASSERT_TRUE(bad->result == DialbackTracker::Result::Mismatch);
+  // One attempt per endpoint per kRetryMs, verified or not.
+  ASSERT_TRUE(!t.request_gossip(ep2, now + 1000));
+  ASSERT_TRUE(t.request_gossip(ep2, now + DialbackTracker::kRetryMs));
+}
+
+TEST(test_dialback_gossip_probes_are_bounded_per_ip_per_minute_and_queue) {
+  using p2p::DialbackTracker;
+  std::uint64_t now = 1'000'000;
+  {
+    // At most kGossipPortsPerIp distinct ports of one IP per kRetryMs: no port scan through gossip.
+    DialbackTracker t;
+    const std::string victim = "198.51.100.50";
+    std::size_t queued = 0;
+    for (std::uint16_t port = 20000; port < 20100; ++port) {
+      if (t.request_gossip(p2p::NetAddress{victim, port}, now)) ++queued;
+    }
+    ASSERT_EQ(queued, DialbackTracker::kGossipPortsPerIp);
+    ASSERT_TRUE(t.request_gossip(p2p::NetAddress{"198.51.100.51", 20000}, now));  // another IP
+    ASSERT_TRUE(!t.request_gossip(p2p::NetAddress{victim, 20050}, now + DialbackTracker::kRetryMs - 1));
+    ASSERT_TRUE(t.request_gossip(p2p::NetAddress{victim, 20050}, now + DialbackTracker::kRetryMs));
+  }
+  {
+    // At most kGossipProbesPerMinute gossip probes a minute; announcements are not held back.
+    DialbackTracker t;
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_TRUE(t.request_gossip(p2p::NetAddress{"203.0.113." + std::to_string(10 + i), 23456}, now));
+    }
+    ASSERT_TRUE(t.request(p2p::NetAddress{"203.0.113.200", 19540}, "0123456789abcdef", false, now));
+    const auto first = t.take_due(now);
+    ASSERT_EQ(first.size(), DialbackTracker::kGossipProbesPerMinute + 1);
+    ASSERT_TRUE(std::any_of(first.begin(), first.end(), [](const p2p::NetAddress& a) { return a.ip == "203.0.113.200"; }));
+    ASSERT_TRUE(!t.has_due(now + 1000));  // gossip waits for the next minute
+    ASSERT_TRUE(t.take_due(now + 1000).empty());
+    ASSERT_TRUE(t.has_due(now + 60'000));
+    ASSERT_EQ(t.take_due(now + 60'000).size(), DialbackTracker::kGossipProbesPerMinute);
+  }
+  {
+    // At most kMaxGossipPending queued gossip probes.
+    DialbackTracker t;
+    std::size_t queued = 0;
+    for (int i = 0; i < 200; ++i) {
+      const std::string ip = "10." + std::to_string(i / 250) + "." + std::to_string(i % 250) + ".1";
+      if (t.request_gossip(p2p::NetAddress{ip, 23456}, now)) ++queued;
+    }
+    ASSERT_EQ(queued, DialbackTracker::kMaxGossipPending);
+    // Announcements still queue.
+    ASSERT_TRUE(t.request(p2p::NetAddress{"203.0.113.201", 19540}, "0123456789abcdef", false, now));
+  }
+}
+
 TEST(test_dialback_verifies_only_the_announcing_instance) {
   using p2p::DialbackTracker;
   DialbackTracker t;
@@ -551,7 +625,7 @@ TEST(test_dialback_verifies_only_the_announcing_instance) {
   auto due = t.take_due(now);
   ASSERT_EQ(due.size(), 1u);
   ASSERT_TRUE(due[0] == ep);
-  ASSERT_TRUE(!t.has_due());
+  ASSERT_TRUE(!t.has_due(now));
   // A VERSION on an unrelated outbound connection is not a probe result.
   ASSERT_TRUE(!t.on_version("203.0.113.9:19540", me, now).has_value());
   auto r = t.on_version(ep.key(), me, now + 100);

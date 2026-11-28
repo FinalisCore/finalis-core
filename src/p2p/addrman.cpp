@@ -90,6 +90,11 @@ void AddrMan::add_or_update(const NetAddress& addr, std::uint64_t last_seen) {
   enforce_limit();
 }
 
+bool AddrMan::is_port_verified(const NetAddress& addr) const {
+  const auto it = entries_.find(addr.key());
+  return it != entries_.end() && it->second.port_verified;
+}
+
 bool AddrMan::accepts_existing(const NetAddress& addr) const {
   const auto it = entries_.find(addr.key());
   const bool exempt = it != entries_.end() && it->second.port_verified;
@@ -137,6 +142,22 @@ std::uint64_t AddrMan::backoff_seconds(const AddrEntry& e) {
   const std::uint32_t exp = std::min<std::uint32_t>(e.fail_count, 10U);
   const std::uint64_t base = (1ULL << exp) * 5ULL;
   return std::min<std::uint64_t>(base, 3600ULL);
+}
+
+std::vector<NetAddress> AddrMan::select_for_gossip(std::size_t n) const {
+  std::vector<const AddrEntry*> all;
+  all.reserve(entries_.size());
+  for (const auto& [_, e] : entries_) {
+    if (validate(e.addr, e.port_verified) == AddrRejectReason::NONE) all.push_back(&e);
+  }
+  std::sort(all.begin(), all.end(), [](const AddrEntry* a, const AddrEntry* b) {
+    if (a->last_seen != b->last_seen) return a->last_seen > b->last_seen;
+    return a->addr.key() < b->addr.key();
+  });
+  std::vector<NetAddress> out;
+  out.reserve(std::min(n, all.size()));
+  for (std::size_t i = 0; i < all.size() && out.size() < n; ++i) out.push_back(all[i]->addr);
+  return out;
 }
 
 std::vector<NetAddress> AddrMan::select_candidates(std::size_t n, std::uint64_t now) const {

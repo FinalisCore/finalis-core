@@ -188,8 +188,8 @@ bool Node::init() {
               << "] warning: public mode enabled (listening for inbound peers on " << cfg_.bind_ip << ":"
               << cfg_.p2p_port << ")\n";
   }
-  discipline_ = p2p::PeerDiscipline(30, 100, cfg_.ban_seconds, cfg_.invalid_frame_ban_threshold,
-                                    cfg_.invalid_frame_window_seconds);
+  discipline_ = p2p::ConnectionDiscipline(30, 100, cfg_.ban_seconds, cfg_.invalid_frame_ban_threshold,
+                                          cfg_.invalid_frame_window_seconds);
   validator_min_bond_ = cfg_.network.validator_min_bond;
   validator_bond_min_amount_ = cfg_.network.validator_bond_min_amount;
   validator_bond_max_amount_ = cfg_.network.validator_bond_max_amount;

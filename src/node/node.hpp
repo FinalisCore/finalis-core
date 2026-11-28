@@ -469,8 +469,15 @@ class Node {
   void set_peer_ip_for_test(int peer_id, const std::string& ip);
   void score_peer_for_test(int peer_id, p2p::MisbehaviorReason reason, const std::string& note);
   void queue_overflow_while_locked_for_test(int peer_id);
+  // The IP's status (connection-level faults and the strike ban) and one connection's status.
   p2p::PeerScoreStatus peer_score_status_for_test(const std::string& ip,
                                                   std::optional<std::uint64_t> now_unix = std::nullopt) const;
+  p2p::PeerScoreStatus peer_connection_status_for_test(int peer_id,
+                                                       std::optional<std::uint64_t> now_unix = std::nullopt) const;
+  std::size_t peer_ip_strikes_for_test(const std::string& ip) const;
+  // Established peers whose VERSION claimed this validator key (unauthenticated; tests only).
+  std::vector<int> peer_ids_for_validator_for_test(const PubKey32& pub) const;
+  bool should_mute_peer_for_test(int peer_id) const;
   void decay_peer_discipline_for_test(std::uint64_t now_unix);
 
   static std::vector<crypto::KeyPair> deterministic_test_keypairs();
@@ -1050,7 +1057,7 @@ class Node {
   consensus::VoteTracker votes_;      // precommits
   consensus::VoteTracker prevotes_;
   consensus::TimeoutVoteTracker timeout_votes_;
-  p2p::PeerDiscipline discipline_{30, 100, 600};
+  p2p::ConnectionDiscipline discipline_{30, 100, 600};  // per connection; IP ban after repeated strikes
   p2p::VoteVerifyCache vote_verify_cache_{20'000};
   p2p::VoteVerifyCache invalid_vote_verify_cache_{20'000};
   p2p::VoteVerifyCache prevote_verify_cache_{20'000};
