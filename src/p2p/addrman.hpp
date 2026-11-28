@@ -65,7 +65,13 @@ class AddrMan {
   void mark_success(const NetAddress& addr, std::uint64_t now);
   void mark_fail(const NetAddress& addr, std::uint64_t now, const std::string& err = {});
 
+  // Stored and verified by a dial-back probe (exempt from the port rule).
+  bool is_port_verified(const NetAddress& addr) const;
+
   std::vector<NetAddress> select_candidates(std::size_t n, std::uint64_t now) const;
+  // For a GETADDR reply: up to n valid entries, most recently seen first. Unlike
+  // select_candidates, an entry this node dialed a moment ago (dial backoff) is still shared.
+  std::vector<NetAddress> select_for_gossip(std::size_t n) const;
   std::size_t size() const { return entries_.size(); }
 
   bool save(const std::string& path) const;

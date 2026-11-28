@@ -16702,6 +16702,106 @@ DialbackScenario run_dialback_scenario(const std::string& base, int node_count,
 }
 }  // namespace
 
+// Issue #2: two nodes behind one IP (both dial node 0 from 127.0.0.1). Node 2 misbehaves: its
+// connection is banned and disconnected, node 1's stays connected and unmuted. Node 2 keeps coming
+// back; the third strike bans the IP, which refuses node 2's new connections while node 1's
+// established one still stays.
+TEST(test_shared_ip_neighbour_stays_connected_while_the_misbehaving_node_is_banned) {
+  auto c = make_cluster(unique_test_base("/tmp/finalis_it_shared_ip_ban"), 3, 3, MAX_COMMITTEE,
+                        [](node::NodeConfig& cfg) {
+                          if (cfg.node_id >= 1) cfg.peers = {cfg.peers.front()};  // only node 0
+                        });
+  auto& hub = *c.nodes[0];
+  const auto honest = c.nodes[1]->local_validator_pubkey_for_test();
+  const auto bad = c.nodes[2]->local_validator_pubkey_for_test();
+  const std::string ip = "127.0.0.1";
+  auto ids_of = [&](const PubKey32& pub) { return hub.peer_ids_for_validator_for_test(pub); };
+  ASSERT_TRUE(wait_for([&]() { return !ids_of(honest).empty() && !ids_of(bad).empty(); }, std::chrono::seconds(20)));
+  const auto honest_ids = ids_of(honest);
+
+  auto misbehave = [&](const std::vector<int>& ids) {
+    for (const int id : ids) {
+      for (int i = 0; i < 7; ++i) hub.score_peer_for_test(id, p2p::MisbehaviorReason::INVALID_PAYLOAD, "test-bad");
+    }
+  };
+  auto gone = [&](const std::vector<int>& ids) {
+    for (const int id : ids) {
+      const auto now = ids_of(bad);
+      if (std::find(now.begin(), now.end(), id) != now.end()) return false;
+    }
+    return true;
+  };
+
+  // Strike 1: node 2's connection is banned and dropped; node 1 is untouched and the IP is not banned.
+  auto bad_ids = ids_of(bad);
+  misbehave(bad_ids);
+  ASSERT_TRUE(wait_for([&]() { return gone(bad_ids); }, std::chrono::seconds(10)));
+  for (const int id : honest_ids) {
+    ASSERT_TRUE(!hub.peer_connection_status_for_test(id).soft_muted);
+    ASSERT_TRUE(!hub.should_mute_peer_for_test(id));
+  }
+  ASSERT_EQ(ids_of(honest), honest_ids);
+  ASSERT_TRUE(!hub.peer_score_status_for_test(ip).banned);
+  ASSERT_TRUE(hub.peer_ip_strikes_for_test(ip) >= 1U);
+
+  // Node 2 reconnects (the IP is not banned) and misbehaves again until the IP is banned.
+  for (int round = 0; round < 2; ++round) {
+    ASSERT_TRUE(wait_for([&]() {
+      const auto now = ids_of(bad);
+      return !now.empty() && std::none_of(now.begin(), now.end(), [&](int id) {
+        return std::find(bad_ids.begin(), bad_ids.end(), id) != bad_ids.end();
+      });
+    }, std::chrono::seconds(30)));
+    bad_ids = ids_of(bad);
+    misbehave(bad_ids);
+    ASSERT_TRUE(wait_for([&]() { return gone(bad_ids); }, std::chrono::seconds(10)));
+  }
+  ASSERT_TRUE(hub.peer_ip_strikes_for_test(ip) >= 3U);
+  ASSERT_TRUE(hub.peer_score_status_for_test(ip).banned);
+
+  // Banned IP: node 2 stays out; node 1's established connection stays, unmuted.
+  ASSERT_TRUE(!wait_for([&]() { return !ids_of(bad).empty(); }, std::chrono::seconds(8)));
+  ASSERT_EQ(ids_of(honest), honest_ids);
+  for (const int id : honest_ids) ASSERT_TRUE(!hub.should_mute_peer_for_test(id));
+
+  for (auto& n : c.nodes) n->stop();
+}
+
+// Issue #3: a non-default-port address spreads through gossip. Node 1 announces its own port; node 0
+// verifies it by dial-back. Node 2 then connects only to node 0, gets node 1's address in ADDR (every
+// test port differs from the default), probes it once and stores it. Node 2 never talks to node 1
+// otherwise, so only gossip plus the probe can put it there.
+TEST(test_gossip_spreads_a_dialback_verified_non_default_port_address) {
+  auto c = make_cluster(unique_test_base("/tmp/finalis_it_gossip_port"), 3, 3, MAX_COMMITTEE,
+                        [](node::NodeConfig& cfg) {
+                          cfg.dialback_allow_unroutable = true;  // loopback addresses
+                          if (cfg.node_id == 1) cfg.peers = {cfg.peers.front()};
+                          if (cfg.node_id == 2) cfg.peers.clear();  // joins later
+                        });
+  const p2p::NetAddress node1{"127.0.0.1", c.ports[1]};
+  ASSERT_TRUE(node1.port != c.configs[0].network.p2p_default_port);
+  // Restart node 1 with its announcement (its port is known only now).
+  c.nodes[1]->stop();
+  auto cfg1 = c.configs[1];
+  cfg1.external_endpoint = node1.key();
+  c.nodes[1] = std::make_unique<node::Node>(cfg1);
+  ASSERT_TRUE(c.nodes[1]->init());
+  c.nodes[1]->start();
+  ASSERT_TRUE(wait_for([&]() { return c.nodes[0]->addrman_contains_for_test(node1); }, std::chrono::seconds(20)));
+  ASSERT_TRUE(!c.nodes[2]->addrman_contains_for_test(node1));
+
+  // Node 2 joins through node 0 only.
+  c.nodes[2]->stop();
+  auto cfg2 = c.configs[2];
+  cfg2.peers = {"127.0.0.1:" + std::to_string(c.ports[0])};
+  c.nodes[2] = std::make_unique<node::Node>(cfg2);
+  ASSERT_TRUE(c.nodes[2]->init());
+  c.nodes[2]->start();
+  ASSERT_TRUE(wait_for([&]() { return c.nodes[2]->addrman_contains_for_test(node1); }, std::chrono::seconds(30)));
+
+  for (auto& n : c.nodes) n->stop();
+}
+
 TEST(test_dialback_accepts_an_announced_address_that_differs_from_the_connection_ip) {
   if (!ipv6_loopback_available()) return;
   const auto r = run_dialback_scenario(unique_test_base("/tmp/finalis_it_dialback_ok"), 2, [](const Cluster& c) {

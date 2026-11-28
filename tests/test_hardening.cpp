@@ -63,6 +63,100 @@ TEST(test_peer_discipline_handshake_timeouts_do_not_trigger_invalid_frame_ban_wi
   ASSERT_TRUE(status.score < 30);
 }
 
+// Issue #2: one node misbehaving must not mute or ban another node behind the same IP.
+TEST(test_connection_discipline_bans_the_connection_not_its_neighbours) {
+  p2p::ConnectionDiscipline d(30, 100, 600);
+  const std::string ip = "203.0.113.20";
+  for (int i = 0; i < 7; ++i) d.add_score(1, ip, p2p::MisbehaviorReason::INVALID_PAYLOAD, 100);  // 105 points
+  ASSERT_TRUE(d.connection_status(1, 100).banned);
+  ASSERT_TRUE(d.connection_status(1, 100).soft_muted);
+  // The neighbour on the same IP: untouched, and the IP may still connect.
+  ASSERT_EQ(d.connection_status(2, 100).score, 0);
+  ASSERT_TRUE(!d.connection_status(2, 100).soft_muted);
+  ASSERT_TRUE(!d.is_banned(ip, 100));
+  ASSERT_EQ(d.strikes(ip, 100), 1U);
+  // The banned connection's disconnect does not count a second strike.
+  ASSERT_TRUE(!d.on_disconnect(1, ip, 101));
+  ASSERT_EQ(d.strikes(ip, 101), 1U);
+}
+
+TEST(test_connection_discipline_bans_an_ip_after_repeated_strikes) {
+  p2p::ConnectionDiscipline d(30, 100, 600);
+  const std::string ip = "203.0.113.21";
+  // Strike 1: banned connection. Strike 2: a muted connection that disconnects (reconnecting to reset
+  // its score still counts). Strike 3 bans the IP.
+  for (int i = 0; i < 7; ++i) d.add_score(1, ip, p2p::MisbehaviorReason::INVALID_PAYLOAD, 100);
+  ASSERT_TRUE(!d.on_disconnect(1, ip, 100));
+  for (int i = 0; i < 3; ++i) d.add_score(2, ip, p2p::MisbehaviorReason::INVALID_PAYLOAD, 200);  // 45: muted
+  ASSERT_TRUE(d.connection_status(2, 200).soft_muted);
+  ASSERT_TRUE(!d.connection_status(2, 200).banned);
+  ASSERT_TRUE(!d.on_disconnect(2, ip, 201));
+  ASSERT_EQ(d.strikes(ip, 201), 2U);
+  ASSERT_TRUE(!d.is_banned(ip, 201));
+  // A connection that closes unmuted is no strike.
+  d.add_score(3, ip, p2p::MisbehaviorReason::INVALID_PAYLOAD, 300);
+  ASSERT_TRUE(!d.on_disconnect(3, ip, 300));
+  ASSERT_EQ(d.strikes(ip, 300), 2U);
+  // The disconnect forgot connection 2: the same id starts clean.
+  ASSERT_EQ(d.connection_status(2, 300).score, 0);
+
+  p2p::ConnectionDiscipline::Result r;
+  for (int i = 0; i < 7; ++i) r = d.add_score(4, ip, p2p::MisbehaviorReason::INVALID_PAYLOAD, 400);
+  ASSERT_TRUE(r.ip_banned);
+  ASSERT_TRUE(d.is_banned(ip, 400));
+  ASSERT_TRUE(d.ip_status(ip, 400).banned);
+  ASSERT_TRUE(d.is_banned(ip, 999));
+  ASSERT_TRUE(!d.is_banned(ip, 1001));  // ban_seconds 600 from t=400
+  // A connection from that IP that did nothing stays unmuted while the IP is banned.
+  ASSERT_TRUE(!d.connection_status(5, 500).soft_muted);
+  // Other IPs are unaffected.
+  ASSERT_TRUE(!d.is_banned("203.0.113.22", 500));
+}
+
+TEST(test_connection_discipline_strikes_expire_after_the_window) {
+  p2p::ConnectionDiscipline d(30, 100, 600);
+  const std::string ip = "203.0.113.23";
+  const std::uint64_t w = p2p::ConnectionDiscipline::kStrikeWindowSeconds;
+  int conn = 1;
+  auto strike = [&](std::uint64_t t) {
+    p2p::ConnectionDiscipline::Result r;
+    for (int i = 0; i < 7; ++i) r = d.add_score(conn, ip, p2p::MisbehaviorReason::INVALID_PAYLOAD, t);
+    (void)d.on_disconnect(conn, ip, t);
+    ++conn;
+    return r;
+  };
+  strike(1000);
+  strike(1000 + w / 2);
+  const auto third = strike(1000 + w);  // the first strike has left the window
+  ASSERT_TRUE(!third.ip_banned);
+  ASSERT_EQ(d.strikes(ip, 1000 + w), 2U);
+  const auto fourth = strike(1000 + w + 1);
+  ASSERT_TRUE(fourth.ip_banned);
+  ASSERT_TRUE(fourth.ip_newly_banned);
+  // Decay drops strikes once they leave the window and the ban has ended.
+  d.decay(1000 + 4 * w);
+  ASSERT_EQ(d.strikes(ip, 1000 + 4 * w), 0U);
+  ASSERT_TRUE(!d.is_banned(ip, 1000 + 4 * w));
+}
+
+TEST(test_connection_discipline_keeps_connection_level_faults_per_ip) {
+  // Invalid frames end the connection before a node identifies itself, so they count per IP: three
+  // within the window ban the IP, whichever connection each came from (as PeerDiscipline did).
+  p2p::ConnectionDiscipline d(30, 100, 60);
+  const std::string ip = "203.0.113.24";
+  ASSERT_TRUE(!d.add_score(1, ip, p2p::MisbehaviorReason::INVALID_FRAME, 100).ip_banned);
+  ASSERT_TRUE(!d.add_score(2, ip, p2p::MisbehaviorReason::INVALID_FRAME, 101).ip_banned);
+  const auto r = d.add_score(3, ip, p2p::MisbehaviorReason::INVALID_FRAME, 102);
+  ASSERT_TRUE(r.ip_banned);
+  ASSERT_TRUE(r.ip_newly_banned);
+  ASSERT_TRUE(r.connection.banned);
+  ASSERT_TRUE(d.is_banned(ip, 110));
+  ASSERT_TRUE(!d.is_banned(ip, 1000));
+  // Handshake timeouts alone never get there.
+  for (std::uint64_t t = 100; t < 110; ++t) d.add_score(4, "203.0.113.25", p2p::MisbehaviorReason::HANDSHAKE_TIMEOUT, t);
+  ASSERT_TRUE(!d.is_banned("203.0.113.25", 110));
+}
+
 TEST(test_recent_hash_cache_bounded_and_deduplicated) {
   p2p::RecentHashCache c(2);
   Hash32 a{};

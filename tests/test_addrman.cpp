@@ -104,6 +104,27 @@ TEST(test_addrman_accepts_nondefault_port_without_required_port_policy) {
   ASSERT_EQ(picks[0].port, 28001);
 }
 
+// Issue #3: a GETADDR reply shares what this node knows, including an entry it dialed a moment ago
+// (in dial backoff) and a dial-back verified one on another port; never one the policy rejects.
+TEST(test_addrman_gossip_selection_ignores_dial_backoff_and_keeps_verified_ports) {
+  p2p::AddrMan am;
+  am.set_policy(p2p::AddrPolicy{19440, true});
+  const p2p::NetAddress dialed{"198.51.100.1", 19440};
+  const p2p::NetAddress verified{"198.51.100.2", 23456};
+  const p2p::NetAddress other_port{"198.51.100.3", 23456};
+  am.add_or_update(dialed, 100);
+  am.mark_attempt(dialed, 200);
+  am.mark_fail(dialed, 200, "x");
+  am.add_verified(verified, 150);
+  am.add_or_update(other_port, 100);  // not verified: rejected by the port rule
+  ASSERT_TRUE(am.select_candidates(10, 201).size() == 1);  // the dialed entry is in backoff
+  const auto gossip = am.select_for_gossip(10);
+  ASSERT_EQ(gossip.size(), 2U);
+  ASSERT_TRUE(gossip[0] == verified);  // most recently seen first
+  ASSERT_TRUE(gossip[1] == dialed);
+  ASSERT_EQ(am.select_for_gossip(1).size(), 1U);
+}
+
 TEST(test_addr_message_roundtrip_ipv4_ipv6) {
   p2p::AddrMsg m;
   p2p::AddrEntryMsg a4;

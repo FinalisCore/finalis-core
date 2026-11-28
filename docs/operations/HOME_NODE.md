@@ -131,12 +131,16 @@ EXTERNAL_ENDPOINT=203.0.113.7:20540 FINALIS_NETWORK=testnet bash scripts/start.s
 
 This fixes the address: if your IP changes, you must update it. Use it only when the automatic
 address is wrong. Other nodes store an address on a non-default port only after they have dialed it
-and found your node there (v2.3.2 and later).
+and found your node there (v2.3.2 and later). From v2.3.10 they also pass such an address on to
+their peers, which each dial it once before storing it, so it spreads beyond the nodes you connect to.
 
 **Two nodes behind one router.** Each needs its own port. Run the second one with its own settings,
 for example `P2P_PORT=19550 LIGHTSERVER_PORT=19554 DB_DIR=~/.finalis/testnet-2 SERVICE_NAME=finalis-2
 WITH_EXPLORER=0 bash scripts/start.sh`, and forward 19550 to it. Two validators at the same home
-share one internet line and one power supply: an outage takes both down.
+share one internet line and one power supply: an outage takes both down. Other nodes see both
+behind the same IP: from v2.3.10 they penalise a misbehaving connection on its own, so one node that
+misbehaves no longer cuts off the other (only a node that keeps misbehaving, 3 times within an hour,
+gets the whole IP banned for new connections).
 
 ## 6. Keep it running
 
