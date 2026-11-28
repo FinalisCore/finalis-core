@@ -167,16 +167,18 @@ divide up where its methods are *defined*.
 
 | File | ~Lines | What belongs here | Examples |
 |---|---|---|---|
-| `node.hpp` | 830 | The single declaration of `class Node`: public API, private methods, member state. | `Node::init`, `Node::status`, member fields such as `finalized_height_` |
-| `node.cpp` | 1,800 | Core lifecycle: init, start, stop, the event loop and status reporting. Also methods called from many area files. | `init`, `start`, `stop`, `event_loop`, `status`, `build_runtime_status_snapshot_locked`, `log_line`, `now_ms`, lightserver child management |
-| `node_consensus.cpp` | 2,450 | BFT consensus: proposals, votes, timeout votes, QCs/TCs, vote locks, finalization and frontier application. | `on_propose`, `on_vote`, `on_timeout_vote`, `handle_propose`, `finalize_if_quorum`, `verify_quorum_certificate_locked`, `update_local_vote_lock_locked`, `build_frontier_transition_locked` |
-| `node_network.cpp` | 2,630 | P2P: peer events, handshake, the message dispatcher, broadcasts, addrman, peer scoring, NAT/UPnP/STUN endpoint discovery. | `handle_message`, `on_peer_event`, `on_version`, `on_ping`, `broadcast_vote`, `broadcast_tx`, `score_peer`, `try_connect_bootstrap_peers` |
+| `node.hpp` | 1,430 | The single declaration of `class Node`: public API, private methods, member state. | `Node::init`, `Node::status`, member fields such as `finalized_height_` |
+| `node.cpp` | 2,190 | Core lifecycle: init, start, stop, the event loop and status reporting. Also methods called from many area files. | `init`, `start`, `stop`, `event_loop`, `status`, `build_runtime_status_snapshot_locked`, `log_line`, `now_ms`, lightserver child management |
+| `node_consensus.cpp` | 3,470 | BFT consensus: proposals, votes, timeout votes, QCs/TCs, vote locks, finalization and frontier application. | `on_propose`, `on_vote`, `on_timeout_vote`, `handle_propose`, `finalize_if_quorum`, `verify_quorum_certificate_locked`, `update_local_vote_lock_locked`, `build_frontier_transition_locked` |
+| `node_network.cpp` | 3,300 | P2P: peer events, handshake, the message dispatcher, broadcasts, addrman, peer scoring, NAT/UPnP/STUN endpoint discovery. | `handle_message`, `on_peer_event`, `on_version`, `on_ping`, `broadcast_vote`, `broadcast_tx`, `score_peer`, `try_connect_bootstrap_peers` |
 | `node_validator_ops.cpp` | 1,270 | Validator lifecycle: local validator key, bootstrap/onboarding, join requests, epoch committees, epoch tickets, availability state. | `init_local_validator_key`, `maybe_self_bootstrap_template`, `pending_join_request_count_locked`, `epoch_committee_for_next_height_locked`, `on_epoch_ticket`, `leader_for_height_round` |
-| `node_ingress.cpp` | 660 | Transaction intake: `TX` messages, ingress lanes and records, local certification and forwarding. | `on_tx`, `handle_tx`, `on_ingress_record`, `on_ingress_tips`, `maybe_certify_locally_accepted_tx_locked`, `effective_min_relay_fee_for_height` |
-| `node_state.cpp` | 1,140 | Loading and persisting runtime state: startup state load, genesis, frontier storage, hydration from canonical state. | `load_state`, `init_mainnet_genesis`, `persist_finalized_frontier_record`, `hydrate_runtime_from_canonical_state_locked` |
-| `node_test_hooks.cpp` | 450 | Methods that exist only for tests (`*_for_test`). | `inject_tx_for_test`, `advance_round_for_test`, `committee_for_height_round_for_test`, `seed_bonded_validator_for_test` |
-| `node_args.cpp` | 450 | Command-line argument parsing into `NodeConfig`. | `parse_args`, `parse_args_unchecked`, `parse_port_arg` |
-| `node_internal.hpp` / `.cpp` | 140 / 870 | Free helper functions and constants used by two or more node files (namespace `finalis::node::detail`). | `short_hash_hex`, `msg_type_name`, `parse_consensus_safety_state`, `make_finality_certificate`, `consensus_rules_fingerprint`, `debug_finality_logs_enabled` |
+| `node_ingress.cpp` | 1,150 | Transaction intake: `TX` messages, ingress lanes and records, local certification and forwarding. | `on_tx`, `handle_tx`, `on_ingress_record`, `on_ingress_tips`, `maybe_certify_locally_accepted_tx_locked`, `effective_min_relay_fee_for_height` |
+| `node_state.cpp` | 1,500 | Loading and persisting runtime state: startup state load, genesis, frontier storage, hydration from canonical state. | `load_state`, `init_mainnet_genesis`, `persist_finalized_frontier_record`, `hydrate_runtime_from_canonical_state_locked` |
+| `node_endpoints.cpp` | 250 | Public lightserver discovery (not consensus): this node's signed endpoint announcement, the table of endpoints learned from peers, the `GET_ENDPOINTS`/`ENDPOINTS` exchange, and the copy in the DB that its lightserver serves (`get_lightserver_endpoints`). Message format and checks are in `p2p/endpoints.hpp`. | `maintain_endpoints`, `on_get_endpoints`, `on_endpoints`, `maybe_request_endpoints`, `auto_lightserver_url_locked`, `persist_endpoints_locked` |
+| `node_test_hooks.cpp` | 770 | Methods that exist only for tests (`*_for_test`). | `inject_tx_for_test`, `advance_round_for_test`, `committee_for_height_round_for_test`, `seed_bonded_validator_for_test` |
+| `node_args.cpp` | 500 | Command-line argument parsing into `NodeConfig`. | `parse_args`, `parse_args_unchecked`, `parse_port_arg` |
+| `node_internal.hpp` / `.cpp` | 230 / 1,220 | Free helper functions and constants used by two or more node files (namespace `finalis::node::detail`). | `short_hash_hex`, `msg_type_name`, `parse_consensus_safety_state`, `make_finality_certificate`, `consensus_rules_fingerprint`, `debug_finality_logs_enabled` |
+| `reachability_advice.hpp` / `.cpp` | 25 / 170 | Plain-language reachability advice for operators (`finalis-cli reachability`): a free function over the runtime status snapshot, not a `Node` method. | `reachability_advice` (the snapshot fields come from `Node::fill_reachability_advice_fields_locked` in `node_network.cpp`) |
 
 Line counts are approximate and will drift. For the full analysis behind the split, see the
 detailed technical decomposition analysis in
@@ -190,6 +192,8 @@ detailed technical decomposition analysis in
 | P2P message handling, handshake, broadcast, peer management | `node_network.cpp` |
 | Validator onboarding, join/exit, committees, epoch tickets | `node_validator_ops.cpp` |
 | Mempool, transaction intake, ingress lanes | `node_ingress.cpp` |
+| Lightserver endpoint announcements and discovery (`GET_ENDPOINTS` / `ENDPOINTS`) | `node_endpoints.cpp` |
+| Operator reachability advice (`finalis-cli reachability`) | `reachability_advice.cpp` |
 | State loading or persistence at startup / on finalization | `node_state.cpp` |
 | A `*_for_test` hook | `node_test_hooks.cpp` |
 | A CLI flag or argument parsing | `node_args.cpp` |

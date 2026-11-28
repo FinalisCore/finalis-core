@@ -7,8 +7,8 @@
 # minutes):
 # - build-and-test: Release build with strict warnings, the full ctest gate, the fuzz smoke runs and the
 #   seed corpus replay, and a report of the known-defect tests (tests/KNOWN_DEFECTS.md).
-# - spdx-headers, partner-api: quick source checks.
-# - tla-check, simulator-conformance: only when the files they cover change.
+# - spdx-headers, partner-api, md-links: quick source checks.
+# - sdk-js, tla-check, simulator-conformance: only when the files they cover change.
 # - asan-ubsan (with LeakSanitizer), tsan, clang-tidy, coverage: manual buttons on merge requests,
 #   automatic nightly.
 # Nightly (a pipeline schedule, Build > Pipeline schedules, see docs/operations/GITLAB.md): asan-ubsan
@@ -136,6 +136,40 @@ partner-api:
   script:
     - python3 scripts/check_partner_api_governance.py --base-ref "${DIFF_BASE}" --head-ref HEAD
     - python3 scripts/generate_partner_api_reference.py --check
+
+# Broken relative links in the tracked Markdown files (scripts/ci/check_md_links.py, offline: external
+# links are not fetched).
+md-links:
+  extends: .on-change
+  stage: test
+  image: python:3.12-slim
+  tags: [saas-linux-small-amd64]
+  needs: []
+  before_script:
+    - apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git
+  script:
+    - python3 -m unittest scripts.tests.test_check_md_links
+    - python3 scripts/ci/check_md_links.py
+
+# JavaScript wallet SDK (sdk/finalis-wallet-js): typecheck and the unit suite. The devnet integration
+# test (npm run test:integration) needs a running lightserver and skips itself without FINALIS_SDK_IT=1.
+sdk-js:
+  stage: test
+  image: node:22-bookworm-slim
+  tags: [saas-linux-small-amd64]
+  needs: []
+  rules:
+    - if: $CI_COMMIT_TAG || $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - changes:
+        - sdk/**/*
+        - .gitlab-ci.yml
+  script:
+    - cd sdk/finalis-wallet-js
+    - npm ci
+    - npm run check
+    - npm test
 
 # TLC model checking (formal/README.md, scripts/ci/formal_suite.sh).
 .tla:
