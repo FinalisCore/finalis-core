@@ -6,6 +6,9 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <iostream>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -23,6 +26,21 @@ std::vector<char*> make_argv(std::vector<std::string>& args) {
   out.reserve(args.size());
   for (auto& a : args) out.push_back(a.data());
   return out;
+}
+
+
+// Runs node::parse_args on {"finalis-node", "--testnet", "--disable-p2p", extra...}; *err gets what it
+// printed to stderr.
+std::optional<node::NodeConfig> parse_node_args(std::vector<std::string> extra, std::string* err) {
+  std::vector<std::string> args = {"finalis-node", "--testnet", "--disable-p2p"};
+  args.insert(args.end(), extra.begin(), extra.end());
+  auto argv = make_argv(args);
+  std::ostringstream captured;
+  auto* old = std::cerr.rdbuf(captured.rdbuf());
+  auto cfg = node::parse_args(static_cast<int>(argv.size()), argv.data());
+  std::cerr.rdbuf(old);
+  *err = captured.str();
+  return cfg;
 }
 
 }  // namespace
@@ -132,4 +150,43 @@ TEST(test_parse_args_unescapes_comma_separated_peers_and_seeds) {
   ASSERT_EQ(cfg->peers[0], "203.0.113.10:19440,198.51.100.20:19440");
   ASSERT_EQ(cfg->seeds.size(), 1u);
   ASSERT_EQ(cfg->seeds[0], "1.2.3.4:19440,5.6.7.8:19440");
+}
+
+// Issue #14: parse_port_arg rejects 0, > 65535 and trailing characters, and parse_args names the flag.
+TEST(test_node_port_args_are_validated_and_name_the_flag) {
+  std::string err;
+  auto ok = parse_node_args({"--port", "19540", "--lightserver-port", "19544"}, &err);
+  ASSERT_TRUE(ok.has_value());
+  ASSERT_EQ(ok->p2p_port, 19540);
+  ASSERT_EQ(ok->lightserver_port, 19544);
+  ASSERT_TRUE(err.empty());
+
+  auto max = parse_node_args({"--port", "65535", "--lightserver-port", "1"}, &err);
+  ASSERT_TRUE(max.has_value());
+  ASSERT_EQ(max->p2p_port, 65535);
+  ASSERT_EQ(max->lightserver_port, 1);
+
+  struct Bad {
+    const char* flag;
+    const char* value;
+    const char* reported;
+  };
+  for (const Bad& b : {Bad{"--port", "0", "error: value out of range for --port"},
+                       Bad{"--port", "65536", "error: value out of range for --port"},
+                       Bad{"--port", "-1", "error: value out of range for --port"},
+                       Bad{"--port", "80x", "error: invalid numeric value for --port"},
+                       Bad{"--port", "x80", "error: invalid numeric value for --port"},
+                       Bad{"--port", "", "error: invalid numeric value for --port"},
+                       Bad{"--lightserver-port", "0", "error: value out of range for --lightserver-port"},
+                       Bad{"--lightserver-port", "70000", "error: value out of range for --lightserver-port"},
+                       Bad{"--lightserver-port", "19544abc", "error: invalid numeric value for --lightserver-port"}}) {
+    auto cfg = parse_node_args({b.flag, b.value}, &err);
+    if (cfg.has_value()) throw std::runtime_error(std::string("accepted ") + b.flag + " '" + b.value + "'");
+    if (err.find(b.reported) == std::string::npos) {
+      throw std::runtime_error(std::string(b.flag) + " '" + b.value + "' reported: " + err);
+    }
+  }
+
+  ASSERT_TRUE(!parse_node_args({"--port"}, &err).has_value());
+  ASSERT_TRUE(err.find("missing value for --port") != std::string::npos);
 }

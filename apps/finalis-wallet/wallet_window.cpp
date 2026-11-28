@@ -83,6 +83,7 @@
 #include "common/keystore.hpp"
 #include "lightserver/client.hpp"
 #include "onboarding/validator_onboarding.hpp"
+#include "wallet/amount.hpp"
 #include "wallet/confidential_builder.hpp"
 #include "wallet/confidential_keys.hpp"
 #include "utxo/confidential_tx.hpp"
@@ -575,24 +576,7 @@ QString elide_middle(const QString& value, int keep = 14) {
 }
 
 std::optional<std::uint64_t> parse_coin_amount(const QString& value) {
-  const QString trimmed = value.trimmed();
-  if (trimmed.isEmpty()) return std::nullopt;
-  const QStringList parts = trimmed.split('.');
-  if (parts.size() > 2) return std::nullopt;
-  bool whole_ok = false;
-  const std::uint64_t whole = parts[0].isEmpty() ? 0 : parts[0].toULongLong(&whole_ok);
-  if (!whole_ok && !parts[0].isEmpty()) return std::nullopt;
-  std::uint64_t units = whole * consensus::BASE_UNITS_PER_COIN;
-  if (parts.size() == 2) {
-    QString frac = parts[1];
-    if (frac.size() > 8) return std::nullopt;
-    while (frac.size() < 8) frac.append('0');
-    bool frac_ok = false;
-    const std::uint64_t frac_units = frac.isEmpty() ? 0 : frac.toULongLong(&frac_ok);
-    if (!frac_ok) return std::nullopt;
-    units += frac_units;
-  }
-  return units;
+  return wallet::parse_coin_amount(value.toStdString());
 }
 
 QString format_coin_amount(std::uint64_t units) {
