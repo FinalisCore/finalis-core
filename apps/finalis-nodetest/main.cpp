@@ -349,6 +349,38 @@ class Runner {
     return std::make_pair(k, c);
   }
 
+  // The inputs of one split (see split_input_indices), all from the key whose qualifying plain coins hold
+  // the most, so one signature covers them. Taken out of coins_.
+  std::optional<std::pair<std::uint32_t, std::vector<Coin>>> take_split_inputs(std::uint64_t min_coin,
+                                                                               std::uint64_t want_units) {
+    std::optional<std::uint32_t> best;
+    std::uint64_t best_total = 0;
+    for (const auto& [k, cs] : coins_) {
+      std::uint64_t total = 0;
+      for (const auto& c : cs)
+        if (c.second.value >= min_coin && is_p2pkh_script_pubkey(c.second.script_pubkey, nullptr)) total += c.second.value;
+      if (total > best_total) best = k, best_total = total;
+    }
+    if (!best) return std::nullopt;
+    auto& cs = coins_[*best];
+    std::vector<std::size_t> plain;
+    std::vector<std::uint64_t> values;
+    for (std::size_t i = 0; i < cs.size(); ++i)
+      if (is_p2pkh_script_pubkey(cs[i].second.script_pubkey, nullptr)) {
+        plain.push_back(i);
+        values.push_back(cs[i].second.value);
+      }
+    auto pick = split_input_indices(values, min_coin, want_units);
+    if (pick.empty()) return std::nullopt;
+    std::vector<std::size_t> idx;
+    for (const auto p : pick) idx.push_back(plain[p]);
+    std::vector<Coin> taken;
+    for (const auto i : idx) taken.push_back(cs[i]);
+    std::sort(idx.rbegin(), idx.rend());
+    for (const auto i : idx) cs.erase(cs.begin() + static_cast<std::ptrdiff_t>(i));
+    return std::make_pair(*best, std::move(taken));
+  }
+
   void put_back(std::uint32_t k, const std::vector<Coin>& cs) {
     for (const auto& c : cs) coins_[k].push_back(c);
   }
@@ -681,19 +713,21 @@ class Runner {
     if (split_in_flight_) return false;
     const std::size_t work = work_coins();
     if (work >= target_work_coins_) return false;
-    auto taken = take_coin(3 * kWorkCoinUnits, true);
+    const std::size_t want = std::min<std::size_t>(target_work_coins_ - work, kMaxSplitOutputs);
+    auto taken = take_split_inputs(3 * kWorkCoinUnits, (want + 1) * kWorkCoinUnits);
     if (!taken) return false;
-    auto& [k, coin] = *taken;
-    const std::size_t n =
-        std::min<std::size_t>({target_work_coins_ - work, coin.second.value / kWorkCoinUnits - 1, kMaxSplitOutputs});
+    auto& [k, ins] = *taken;
+    std::uint64_t total = 0;
+    for (const auto& c : ins) total += c.second.value;
+    const std::size_t n = std::min<std::size_t>(want, total / kWorkCoinUnits - 1);
     std::vector<TxOut> outs;
     for (std::size_t i = 0; i < n; ++i) outs.push_back(TxOut{kWorkCoinUnits, w_.keys[random_key()].script});
-    const std::uint64_t fee = fee_for(base_fee_, 200 + 40 * n);
-    outs.push_back(TxOut{coin.second.value - n * kWorkCoinUnits - fee, w_.keys[k].script});
+    const std::uint64_t fee = fee_for(base_fee_, 200 + 40 * n + kSplitInputBytes * ins.size());
+    outs.push_back(TxOut{total - n * kWorkCoinUnits - fee, w_.keys[k].script});
     std::string e;
-    auto tx = build_signed_p2pkh_tx_single_input(domain_, coin.first, coin.second, w_.keys[k].priv, outs, &e);
+    auto tx = build_signed_p2pkh_tx_multi_input(domain_, ins, w_.keys[k].priv, outs, &e);
     if (!tx) {
-      put_back(k, {coin});
+      put_back(k, ins);
       return false;
     }
     Built b;
@@ -701,7 +735,7 @@ class Runner {
     b.key = k;
     b.bytes = tx->serialize();
     b.txid = tx->txid();
-    b.inputs = {coin};
+    b.inputs = ins;
     b.expire_after = tip_ + kExpireBlocks;
     if (!send(b, false)) return false;
     split_in_flight_ = true;

@@ -161,6 +161,15 @@ inline constexpr std::size_t kMaxSplitOutputs = 150;
 std::size_t work_coin_target(double rate);
 // FLS base units a wallet needs for work_coin_target(rate) coins.
 std::uint64_t work_coin_funding_units(double rate);
+// The inputs one split spends (indices into `values`, the plain coins of one key): the largest coins of
+// at least `min_coin` units, largest first, until they hold `want_units`, at most kMaxSplitInputs.
+// Empty if no coin qualifies. A wallet reused from an earlier run holds its funds in many medium coins
+// (the end-of-run sweep makes one per key and confidential coin); splitting one random coin at a time
+// made 2-6 work coins per block and setup timed out short (2026-11-26).
+inline constexpr std::size_t kMaxSplitInputs = 40;
+inline constexpr std::size_t kSplitInputBytes = 150;  // a signed P2PKH input is ~139 bytes; fee estimate
+std::vector<std::size_t> split_input_indices(const std::vector<std::uint64_t>& values, std::uint64_t min_coin,
+                                             std::uint64_t want_units);
 
 // Send pacing: one transaction every 1/rate seconds (no catch-up after a pause), pushed back by the
 // backoff after retryable rejects.
