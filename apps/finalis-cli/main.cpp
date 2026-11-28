@@ -58,6 +58,7 @@
 #include "storage/db.hpp"
 #include "storage/snapshot.hpp"
 #include "utxo/signing.hpp"
+#include "wallet/amount.hpp"
 #include "wallet/light_verifier.hpp"
 #include "wallet/utxo_selection.hpp"
 #include "wallet/verified_balance.hpp"
@@ -221,51 +222,6 @@ std::optional<std::string> http_post_json(const std::string& url, const std::str
 using HttpHeaders = std::vector<std::pair<std::string, std::string>>;
 std::optional<std::string> http_post_json_with_headers(const std::string& url, const std::string& body,
                                                        const HttpHeaders& headers, std::string* err);
-
-std::optional<std::uint64_t> parse_coin_amount_text(const std::string& text) {
-  auto trim_local = [](const std::string& in) {
-    const auto first = in.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return std::string{};
-    const auto last = in.find_last_not_of(" \t\r\n");
-    return in.substr(first, last - first + 1);
-  };
-  const std::string trimmed = trim_local(text);
-  if (trimmed.empty()) return std::nullopt;
-  const auto dot = trimmed.find('.');
-  if (dot != std::string::npos && trimmed.find('.', dot + 1) != std::string::npos) return std::nullopt;
-
-  const std::string whole_part = dot == std::string::npos ? trimmed : trimmed.substr(0, dot);
-  const std::string frac_part = dot == std::string::npos ? std::string{} : trimmed.substr(dot + 1);
-  if (!whole_part.empty() &&
-      !std::all_of(whole_part.begin(), whole_part.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
-    return std::nullopt;
-  }
-  if (!frac_part.empty() &&
-      !std::all_of(frac_part.begin(), frac_part.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
-    return std::nullopt;
-  }
-  if (frac_part.size() > 8) return std::nullopt;
-
-  std::uint64_t units = 0;
-  if (!whole_part.empty()) {
-    try {
-      const std::uint64_t whole = std::stoull(whole_part);
-      units = whole * finalis::consensus::BASE_UNITS_PER_COIN;
-    } catch (...) {
-      return std::nullopt;
-    }
-  }
-  if (!frac_part.empty()) {
-    std::string padded = frac_part;
-    padded.append(8 - padded.size(), '0');
-    try {
-      units += std::stoull(padded);
-    } catch (...) {
-      return std::nullopt;
-    }
-  }
-  return units;
-}
 
 // The shared lightserver client: http:// and https:// (system trust store, or FINALIS_CA_FILE), a
 // bounded response.
@@ -4134,9 +4090,9 @@ int run_cli(int argc, char** argv) {
       return 1;
     }
     if (!amount_text.empty()) {
-      auto parsed = parse_coin_amount_text(amount_text);
+      auto parsed = finalis::wallet::parse_coin_amount(amount_text);
       if (!parsed.has_value()) {
-        std::cerr << "invalid --amount (use whole coins or up to 8 decimals)\n";
+        std::cerr << "invalid --amount (use whole coins or up to 8 decimals, at most the 7,000,000 FLS supply)\n";
         return 1;
       }
       amount_units = *parsed;
@@ -4329,7 +4285,7 @@ int run_cli(int argc, char** argv) {
       return 1;
     }
     if (!amount_text.empty()) {
-      auto parsed = parse_coin_amount_text(amount_text);
+      auto parsed = finalis::wallet::parse_coin_amount(amount_text);
       if (!parsed.has_value()) {
         std::cerr << "invalid --amount\n";
         return 1;
@@ -4477,7 +4433,7 @@ int run_cli(int argc, char** argv) {
       return 1;
     }
     if (!amount_text.empty()) {
-      auto parsed = parse_coin_amount_text(amount_text);
+      auto parsed = finalis::wallet::parse_coin_amount(amount_text);
       if (!parsed.has_value()) {
         std::cerr << "invalid --amount\n";
         return 1;

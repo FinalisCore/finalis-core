@@ -290,6 +290,7 @@ add_library(finalis_core
   src/wallet/confidential_keys.cpp
   src/wallet/light_verifier.cpp
   src/wallet/verified_balance.cpp
+  src/wallet/amount.cpp
   src/utxo/tx.cpp
   src/utxo/confidential_tx.cpp
   src/utxo/validate.cpp
@@ -589,6 +590,7 @@ add_executable(finalis-tests
   tests/test_endpoints.cpp
   tests/test_join_queue.cpp
   tests/test_monetary.cpp
+  tests/test_wallet_amount.cpp
   tests/test_wide_arith.cpp
   tests/test_committee_schedule.cpp
   tests/test_upgrade_activation.cpp
