@@ -16335,6 +16335,8 @@ TEST(test_pf_failstop_non_safety_write_failure_halts_node) {
       pf_prevote_a0(*f);
       pf_require(pf_prevote(*f, 0, frontier_proposal_id(*f->a0), o.pubs[0]) == "accepted", m + ": prevote A0 from other[0]");
       int at_fence = 0;
+      // Otherwise the periodic status write can take the fault before the slashing record does.
+      t.pause_runtime_status_writes_for_test(true);
       {
         faults::Scoped fault(pf_db(*f), mode, kPfFaultCount);
         // other[0] prevotes B0 in the same round: equivocation evidence, stored by put_slashing_record.
