@@ -20,9 +20,13 @@ REPRODUCED"); they are not a gate.
 Tests tagged `isolate` inject storage faults and run in a child process (`finalis-tests --run NAME`), so
 an abort inside librocksdb (E1 below) fails that one test with its signal instead of ending the run.
 
-## Open (2026-11-17)
+## Open (2026-11-29)
 
-None. T1 (2026-11-17), N2, N3 and X3 (2026-11-16), N1 (2026-11-14), A1 and A2 (2026-11-11) are fixed:
+| Id | Defect | Plan and tests |
+|---|---|---|
+| B1 | Consensus, timing (every release). Nothing enforces the block interval (180 s): only the proposer's own timer waits, and validation needs only a timestamp later than the parent's. A modified leader skips the wait and the other validators finalize its early blocks, so height-based rules (height, inheritance and time locks, unbonding, emission) can come early. No fork or supply change was seen. Reproduced on a 4-node local cluster (quorum 3, 6 s interval, one node at 0.1 s): its round-0 blocks took 0.11-0.24 s, and 6.03-6.13 s at the same heights when all four nodes waited (2 runs each). | Step A (2026-11-29) stops unmodified public-network nodes from changing the interval (INVARIANTS D11). Step B, a block rule, is planned in `docs/reports/BLOCK_INTERVAL_PLAN.md`. `test_frontier_apply_requires_the_block_interval` (known-defect) fails until then. |
+
+T1 (2026-11-17), N2, N3 and X3 (2026-11-16), N1 (2026-11-14), A1 and A2 (2026-11-11) are fixed:
 
 | Id | Defect | Fix and tests |
 |---|---|---|

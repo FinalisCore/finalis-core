@@ -791,6 +791,14 @@ bool Node::init_mainnet_genesis() {
     std::cerr << "embedded genesis hash mismatch; binary may be corrupted\n";
     return false;
   }
+  if (embedded.has_value() && ghash == embedded->hash) {
+    const auto& canonical = cfg_.network.name == "testnet" ? testnet_network() : mainnet_network();
+    if (cfg_.network.min_block_interval_ms != canonical.min_block_interval_ms) {
+      std::cerr << "min block interval " << cfg_.network.min_block_interval_ms << " ms is not allowed on "
+                << cfg_.network.name << "; all its nodes must use " << canonical.min_block_interval_ms << " ms\n";
+      return false;
+    }
+  }
   expected_genesis_hash_ = ghash;
 
   const Bytes ghash_b(ghash.begin(), ghash.end());

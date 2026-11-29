@@ -67,8 +67,11 @@ applied but not yet build-verified is marked `[ ]` with status `applied — pend
       `--validator-join-limit-window-blocks`, `--validator-join-limit-max-new`, `--liveness-window-blocks`,
       `--miss-rate-suspend-threshold-percent`, `--miss-rate-exit-threshold-percent`,
       `--suspend-duration-blocks`, `--deferred-exit-activation-height`, `--deferred-exit-activation-epoch-start`
-  - Not locked: `--round-timeout-ms`, `--min-block-interval-ms`. These only set local
-    proposer/round pacing and don't affect block validity.
+  - Not locked: `--round-timeout-ms`. It only sets local round pacing and doesn't affect block validity.
+  - `--min-block-interval-ms`: restricted to local devnets on 2026-11-29 (it needs `--genesis` and
+    `--allow-unsafe-genesis-override`, and `Node::init` refuses another interval on a network's
+    embedded genesis). It doesn't affect block validity either, but other validators finalize a
+    leader's early blocks, and locks, unbonding and emission count blocks.
   - Follow-ups:
     - ~~`scripts/start.sh` auto-injects `--deferred-exit-activation-height`.~~ Removed 2026-10-13
       (with `AUTO_DEFERRED_EXIT_ACTIVATION_EXTREME`).
