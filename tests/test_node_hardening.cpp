@@ -15,6 +15,7 @@
 #include <ctime>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <string>
@@ -27,6 +28,7 @@
 #define getpid _getpid
 #endif
 
+#include "genesis/embedded.hpp"
 #include "node/node.hpp"
 #include "node/node_internal.hpp"
 
@@ -254,6 +256,69 @@ TEST(test_node_freeze_exit_is_restartable_and_on_by_default) {
   ASSERT_TRUE(cfg.has_value());
   ASSERT_EQ(cfg->freeze_exit_seconds, 300U);
   ASSERT_EQ(node::NodeConfig{}.freeze_exit_seconds, 0U);
+}
+
+TEST(test_min_block_interval_flag_needs_an_unsafe_genesis_override) {
+  const auto parse = [](std::vector<std::string> args) {
+    args.insert(args.begin(), "finalis-node");
+    std::vector<char*> argv;
+    for (auto& a : args) argv.push_back(a.data());
+    return node::parse_args(static_cast<int>(argv.size()), argv.data());
+  };
+  const std::vector<std::string> flag{"--min-block-interval-ms", "100"};
+  const std::vector<std::string> genesis{"--genesis", "devnet.bin"};
+  const std::vector<std::string> unsafe{"--allow-unsafe-genesis-override"};
+  const auto join = [](std::vector<std::vector<std::string>> parts) {
+    std::vector<std::string> out;
+    for (const auto& part : parts) out.insert(out.end(), part.begin(), part.end());
+    return out;
+  };
+  for (const auto& net : std::vector<std::vector<std::string>>{{}, {"--testnet"}}) {
+    ASSERT_TRUE(!parse(join({net, flag})).has_value());
+    ASSERT_TRUE(!parse(join({net, genesis, flag})).has_value());
+    ASSERT_TRUE(!parse(join({net, unsafe, flag})).has_value());
+    // Local devnets (scripts/chaos_devnet.py), in any argument order.
+    for (const auto& args : {join({net, genesis, unsafe, flag}), join({net, flag, unsafe, genesis})}) {
+      const auto cfg = parse(args);
+      ASSERT_TRUE(cfg.has_value());
+      ASSERT_EQ(cfg->network.min_block_interval_ms, 100U);
+    }
+    const auto plain = parse(net);
+    ASSERT_TRUE(plain.has_value());
+    ASSERT_EQ(plain->network.min_block_interval_ms, 180'000U);
+  }
+}
+
+TEST(test_public_genesis_refuses_another_block_interval) {
+  const auto embedded = genesis::embedded_genesis_for("testnet");
+  ASSERT_TRUE(embedded.has_value());
+  const auto base = unique_test_base("/tmp/finalis_test_public_genesis_interval");
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  const auto genesis_path = base + "/genesis.bin";
+  {
+    std::ofstream out(genesis_path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(embedded->data), static_cast<std::streamsize>(embedded->len));
+    ASSERT_TRUE(out.good());
+  }
+  int run = 0;
+  const auto inits = [&](const std::string& path, std::uint32_t interval_ms) {
+    auto cfg = make_cfg(base + "/db" + std::to_string(run++));
+    cfg.network = testnet_network();
+    cfg.genesis_path = path;
+    cfg.allow_unsafe_genesis_override = !path.empty();
+    cfg.network.min_block_interval_ms = interval_ms;
+    node::Node n(cfg);
+    const bool ok = n.init();
+    n.stop();
+    return ok;
+  };
+  // The canonical interval starts, from the embedded genesis or from the same genesis as a file.
+  ASSERT_TRUE(inits("", 180'000));
+  ASSERT_TRUE(inits(genesis_path, 180'000));
+  ASSERT_TRUE(!inits("", 100));
+  // Passing the public genesis as an "override" does not unlock the interval.
+  ASSERT_TRUE(!inits(genesis_path, 100));
 }
 
 TEST(test_node_queue_overflow_while_locked_neither_deadlocks_nor_scores) {

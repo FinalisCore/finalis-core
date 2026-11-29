@@ -2182,6 +2182,32 @@ TEST(test_frontier_apply_requires_increasing_timestamp) {
   }
 }
 
+// B1: a block's timestamp must be at least one block interval after its parent's. Checks timestamps,
+// not arrival times: the 60 s drift bound still lets a leader run up to 60 s ahead.
+TEST_TAGS(test_frontier_apply_requires_the_block_interval, "known-defect");
+TEST(test_frontier_apply_requires_the_block_interval) {
+  const auto cfg = test_cfg();
+  const std::uint64_t interval_s = cfg.network.min_block_interval_ms / 1'000;
+  ASSERT_EQ(interval_s, 180u);
+  const auto from = key_from_byte(0xA5);
+  const auto to = key_from_byte(0xA6);
+
+  OutPoint op{};
+  op.txid.fill(0xB4);
+  op.index = 0;
+  const auto prev = p2pkh_out_for_pub(from.public_key, 10'000);
+  auto parent = build_parent_state_with_utxo(cfg, 0, op, prev);
+  parent.finalized_timestamp = 1'000;
+
+  auto record = make_frontier_record(parent, {raw_signed_spend(op, prev, from, to.public_key, 9'900)});
+  consensus::CanonicalDerivedState out;
+  std::string err;
+  record.transition.timestamp = parent.finalized_timestamp + interval_s;
+  ASSERT_TRUE(consensus::apply_frontier_record(cfg, parent, record, &out, &err));
+  record.transition.timestamp = parent.finalized_timestamp + interval_s - 1;
+  ASSERT_TRUE(!consensus::apply_frontier_record(cfg, parent, record, &out, &err));
+}
+
 TEST(test_checkpoint_derivation_ignores_below_difficulty_ticket_hashes) {
   auto cfg = live_activation_cfg();
   cfg.max_committee = 5;

@@ -42,6 +42,7 @@ static std::optional<NodeConfig> parse_args_unchecked(int argc, char** argv, std
   cfg.lightserver_admin_socket = default_admin_socket_path(cfg.network.name);
   bool bind_explicit = false;
   bool db_explicit = false;
+  bool block_interval_explicit = false;
   std::string validator_passphrase_env;
   // Flags that change consensus-derived state or validator rules. Every node of a public network
   // (mainnet, testnet) must use its canonical NetworkConfig values, so these are rejected there.
@@ -291,6 +292,7 @@ static std::optional<NodeConfig> parse_args_unchecked(int argc, char** argv, std
       auto v = next(a);
       if (!v) return std::nullopt;
       cfg.network.min_block_interval_ms = static_cast<std::uint32_t>(std::stoul(*v));
+      block_interval_explicit = true;
     } else if (a == "--round-timeout-ms") {
       auto v = next(a);
       if (!v) return std::nullopt;
@@ -439,6 +441,14 @@ static std::optional<NodeConfig> parse_args_unchecked(int argc, char** argv, std
     }
   }
 
+  // Height is the chain's clock (locks, unbonding, emission), so public networks keep their interval.
+  // Only a local devnet with its own genesis may change it; Node::init refuses a public genesis
+  // passed as the override.
+  if (block_interval_explicit && (cfg.genesis_path.empty() || !cfg.allow_unsafe_genesis_override)) {
+    std::cerr << "error: --min-block-interval-ms is only for local devnets and needs --genesis and "
+                 "--allow-unsafe-genesis-override\n";
+    return std::nullopt;
+  }
   // Overriding a genesis compiled into the binary is unsafe; a network with none embedded yet
   // (testnet before its genesis is frozen) needs --genesis.
   if (!cfg.genesis_path.empty() && !cfg.allow_unsafe_genesis_override &&
