@@ -233,6 +233,12 @@ bool Node::inject_tx_for_test(const AnyTx& tx, bool relay) {
   return mempool_.accept_tx(tx, utxos_, &err);
 }
 
+void Node::pause_runtime_status_writes_for_test(bool pause) {
+  // The event loop writes the status while holding mu_.
+  std::lock_guard<std::mutex> lk(mu_);
+  pause_runtime_status_writes_ = pause;
+}
+
 bool Node::pause_proposals_for_test(bool pause) {
   pause_proposals_.store(pause);
   std::lock_guard<std::mutex> lk(mu_);

@@ -1350,7 +1350,7 @@ void Node::event_loop() {
       mempool_.set_validation_context(special_validation_context_locked(h));
       const std::uint64_t now_ms = this->now_ms();
       const std::uint64_t now_unix_ms = now_unix() * 1000;
-      if (now_ms >= last_runtime_status_persist_ms_ + 1000) {
+      if (!pause_runtime_status_writes_ && now_ms >= last_runtime_status_persist_ms_ + 1000) {
         auto runtime = build_runtime_status_snapshot_locked(now_unix_ms);
         bool changed = !last_persisted_runtime_status_.has_value();
         if (!changed) {
