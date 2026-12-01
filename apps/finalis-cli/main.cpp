@@ -773,11 +773,8 @@ using CoinList = std::vector<std::pair<finalis::OutPoint, finalis::TxOut>>;
 // The record of this key's sends, next to the key file, so every command that spends with the key shares
 // it. nullptr (after saying why) if it cannot be used: without it a payment could be made twice.
 std::unique_ptr<finalis::wallet::PendingSendsFile> open_pending_sends(const std::string& key_file) {
-  std::error_code ec;
-  auto path = std::filesystem::weakly_canonical(key_file, ec);
-  if (ec) path = key_file;
   std::string err;
-  auto file = finalis::wallet::PendingSendsFile::open(path.string() + ".sends", &err);
+  auto file = finalis::wallet::PendingSendsFile::open(finalis::wallet::pending_sends_path(key_file), &err);
   if (file == nullptr) std::cerr << "nothing was sent: " << err << "\n";
   return file;
 }

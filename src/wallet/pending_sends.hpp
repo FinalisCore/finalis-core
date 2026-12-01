@@ -21,7 +21,9 @@ namespace finalis::wallet {
 
 struct PendingCoin {
   OutPoint outpoint;
-  Bytes leaf;  // its UTXO-tree leaf (transparent_utxo_leaf), which a proof needs
+  // Its UTXO-tree leaf (transparent_utxo_leaf). Empty for a confidential coin: a proof can then still show
+  // it spent, but not unspent, and a coin list says nothing about it.
+  Bytes leaf;
 };
 
 struct PendingSend {
@@ -98,6 +100,9 @@ class PendingSends {
   std::vector<PendingSend> pending_;
   std::set<OutPoint> spent_;
 };
+
+// The record that goes with a key file. Every path and link to that file gives the same one.
+std::string pending_sends_path(const std::string& key_file);
 
 // PendingSends in a file, locked against other processes for this object's lifetime.
 class PendingSendsFile {

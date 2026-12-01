@@ -98,8 +98,6 @@ namespace {
 constexpr const char* kSettingsOrg = "finalis";
 constexpr const char* kSettingsApp = "finalis-wallet";
 constexpr const char* kLegacySettingsApp = "reference-wallet";
-constexpr std::uint64_t kPendingSendReleaseMinTipDelta = 2;
-constexpr std::uint64_t kPendingSendReleaseMinAgeMs = 120000;
 constexpr const char* kDisplayTicker = "FLS";
 
 enum class ThemeMode { Light, Dark };
@@ -876,7 +874,7 @@ QString local_history_state(const QString& line, LocalPendingState pending) {
       case LocalPendingState::Finalized:
         return "finalized on chain";
       case LocalPendingState::Released:
-        return "released, not finalized";
+        return "finished: check history before paying again";
       case LocalPendingState::NoLongerTracked:
         return "no longer pending";
       default:
@@ -901,30 +899,9 @@ QString format_relative_duration_ms(std::uint64_t ms) {
                           : QString("%1h %2m").arg(hours).arg(rem_minutes);
 }
 
-QString pending_release_state_text(const WalletStore::PendingSpend& pending, std::uint64_t current_tip_height,
-                                   std::uint64_t now_ms) {
+QString pending_release_state_text(const WalletStore::PendingSpend& pending) {
   const QString txid_text = pending.txid_hex.empty() ? "-" : elide_middle(QString::fromStdString(pending.txid_hex), 10);
-  const std::uint64_t tip_delta =
-      current_tip_height >= pending.created_tip_height ? (current_tip_height - pending.created_tip_height) : 0;
-  const std::uint64_t age_ms = now_ms >= pending.created_unix_ms ? (now_ms - pending.created_unix_ms) : 0;
-  const std::uint64_t tip_remaining =
-      tip_delta >= kPendingSendReleaseMinTipDelta ? 0 : (kPendingSendReleaseMinTipDelta - tip_delta);
-  const std::uint64_t age_remaining =
-      age_ms >= kPendingSendReleaseMinAgeMs ? 0 : (kPendingSendReleaseMinAgeMs - age_ms);
-  if (tip_remaining == 0 && age_remaining == 0) {
-    return QString("Pending tx %1. Release-eligible after explicit not_found. Tip +%2/%3, age %4/%5")
-        .arg(txid_text)
-        .arg(tip_delta)
-        .arg(kPendingSendReleaseMinTipDelta)
-        .arg(format_relative_duration_ms(age_ms))
-        .arg(format_relative_duration_ms(kPendingSendReleaseMinAgeMs));
-  }
-  return QString("Pending tx %1. Reserved. Release gate: tip +%2/%3, age %4/%5")
-      .arg(txid_text)
-      .arg(tip_delta)
-      .arg(kPendingSendReleaseMinTipDelta)
-      .arg(format_relative_duration_ms(age_ms))
-      .arg(format_relative_duration_ms(kPendingSendReleaseMinAgeMs));
+  return QString("Pending tx %1. Reserved until validator signatures prove that it is finished").arg(txid_text);
 }
 
 QString badge_text(const QString& status) {
@@ -1543,6 +1520,7 @@ void WalletWindow::build_ui() {
   connect(send_review_button_, &QPushButton::clicked, this, [this]() { validate_send_form(); });
   connect(send_button_, &QPushButton::clicked, this, [this]() { submit_send(); });
   connect(send_cancel_timed_button_, &QPushButton::clicked, this, [this]() { cancel_timed_send(); });
+  connect(send_page_->pending_sends_button(), &QPushButton::clicked, this, [this]() { manage_pending_sends(); });
   connect(send_read_sealed_button_, &QPushButton::clicked, this, [this]() { read_sealed_data(); });
   connect(validator_action_button_, &QPushButton::clicked, this, [this]() { start_validator_onboarding_clicked(); });
   connect(validator_refresh_button_, &QPushButton::clicked, this, [this]() { refresh_validator_readiness_panel(true); });
@@ -2070,12 +2048,13 @@ void WalletWindow::update_crosscheck_summary(const std::vector<EndpointObservati
   if (crosscheck_detail_view_) crosscheck_detail_view_->setPlainText(crosscheck_detail_text_);
 }
 
-std::optional<lightserver::BroadcastResult> WalletWindow::broadcast_tx_with_failover(const Bytes& tx_bytes, std::string* err,
-                                                                                      QString* used_endpoint) {
+std::vector<lightserver::BroadcastResult> WalletWindow::broadcast_to_endpoints(const Bytes& tx_bytes, std::string* err,
+                                                                               QString* used_endpoint) {
+  std::vector<lightserver::BroadcastResult> answers;
   QStringList endpoints = ordered_lightserver_endpoints();
   if (endpoints.isEmpty()) {
     if (err) *err = "configure at least one lightserver endpoint first";
-    return std::nullopt;
+    return answers;
   }
   if (!last_refresh_endpoint_.isEmpty()) {
     const int idx = endpoints.indexOf(last_refresh_endpoint_);
@@ -2085,18 +2064,123 @@ std::optional<lightserver::BroadcastResult> WalletWindow::broadcast_tx_with_fail
   for (int i = 0; i < endpoints.size(); ++i) {
     const QString endpoint = endpoints[i];
     std::string call_err;
-    auto result = lightserver::rpc_broadcast_tx(endpoint.toStdString(), tx_bytes, &call_err);
-    if (result.outcome == lightserver::BroadcastOutcome::Ambiguous) {
+    answers.push_back(lightserver::rpc_broadcast_tx(endpoint.toStdString(), tx_bytes, &call_err));
+    if (answers.back().outcome == lightserver::BroadcastOutcome::Ambiguous) {
       record_lightserver_failure(endpoint, QString::fromStdString(call_err));
       continue;
     }
     if (used_endpoint) *used_endpoint = endpoint;
     record_lightserver_success(endpoint, i > 0);
     if (err) err->clear();
-    return result;
+    return answers;
   }
   if (err) *err = last_lightserver_error_.toStdString();
-  return std::nullopt;
+  return answers;
+}
+
+bool WalletWindow::reload_pending_sends(std::string* err) {
+  pending_sends_error_.clear();
+  if (!wallet_) {
+    pending_sends_error_ = "no wallet is open";
+  } else if (auto file = PendingSendsFile::open(pending_sends_path(wallet_->file_path), &pending_sends_error_)) {
+    pending_sends_ = std::move(file->sends);
+  }
+  if (err) *err = pending_sends_error_;
+  return pending_sends_error_.empty();
+}
+
+PendingSend WalletWindow::make_pending_send(const Bytes& raw, const std::vector<OutPoint>& inputs) const {
+  PendingSend send;
+  send.raw = raw;
+  if (const auto tx = parse_any_tx(raw); tx.has_value()) {
+    send.txid = txid_any(*tx);
+  } else if (const auto timed = TxTimed::parse(raw); timed.has_value()) {
+    send.txid = timed->txid();
+    send.unlock_height = timed->unlock_height;
+  }
+  // Coins can come from a server ahead of the one the tip was read from.
+  send.min_proof_height = std::max(tip_height_, balance_verified_height_);
+  for (const auto& utxo : utxos_) send.min_proof_height = std::max(send.min_proof_height, utxo.height);
+  for (const auto& op : inputs) send.inputs.push_back(PendingCoin{op, {}});
+  send.created_unix_ms = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+  return send;
+}
+
+SendReport WalletWindow::record_and_broadcast(PendingSend send, const std::optional<Hash32>& replaces,
+                                              QString* used_endpoint) {
+  SendReport report;
+  if (!wallet_) {
+    report.error = "no wallet is open";
+    return report;
+  }
+  std::map<OutPoint, Bytes> leaves;
+  for (const auto& utxo : utxos_) {
+    if (const auto txid = decode_hex32_string(utxo.txid_hex)) {
+      leaves[OutPoint{*txid, utxo.vout}] = transparent_utxo_leaf(utxo.value, utxo.script_pubkey);
+    }
+  }
+  for (auto* coins : {&send.inputs, &send.body_inputs}) {
+    for (auto& c : *coins) {
+      if (const auto it = leaves.find(c.outpoint); c.leaf.empty() && it != leaves.end()) c.leaf = it->second;
+    }
+  }
+  auto file = PendingSendsFile::open(pending_sends_path(wallet_->file_path), &report.error);
+  if (file == nullptr) {
+    pending_sends_error_ = report.error;
+    return report;
+  }
+  report = wallet::record_and_send(file.get(), std::move(send), replaces, [&](const Bytes& raw) {
+    std::string err;
+    return broadcast_to_endpoints(raw, &err, used_endpoint);
+  });
+  pending_sends_ = file->sends;
+  pending_sends_error_.clear();
+  return report;
+}
+
+bool WalletWindow::confirm_not_a_repeat(const std::string& recipient, std::uint64_t amount) {
+  const auto* same = pending_sends_.same_payment(recipient, amount);
+  if (same == nullptr) return true;
+  return QMessageBox::warning(
+             this, "Possible Second Payment",
+             QString("A payment of %1 to %2 is unfinished and can still go through:\n%3\n\n"
+                     "Sending again makes a SECOND payment. To retry the first one, choose No and use "
+                     "Unfinished Sends.\n\nPay a second time?")
+                 .arg(format_coin_amount(amount))
+                 .arg(elide_middle(QString::fromStdString(recipient)))
+                 .arg(QString::fromStdString(hex_encode32(same->txid))),
+             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+}
+
+void WalletWindow::apply_pending_evidence(const CoinEvidenceMap& evidence) {
+  if (!wallet_ || evidence.empty()) return;
+  std::string err;
+  auto file = PendingSendsFile::open(pending_sends_path(wallet_->file_path), &err);
+  if (file == nullptr) return;  // in use or damaged: keep everything, and try again at the next refresh
+  const auto finished = file->sends.apply(evidence);
+  if (!file->save(&err)) return;
+  pending_sends_ = file->sends;
+  pending_sends_error_.clear();
+  std::map<std::string, std::string> body_of;
+  if (WalletStore::State state; store_.load(&state)) {
+    for (const auto& record : state.timed_sends) body_of[record.timed_txid_hex] = record.body_txid_hex;
+  }
+  for (const auto& txid : finished) {
+    std::vector<std::string> done{hex_encode32(txid)};
+    if (const auto it = body_of.find(done.front()); it != body_of.end()) done.push_back(it->second);
+    for (const auto& txid_hex : done) {
+      pending_wallet_spends_.erase(txid_hex);
+      (void)store_.remove_pending_spend(txid_hex);
+      // Still listed as sent: no server has shown it final yet. It may be, or another transaction took a
+      // coin, or a lock expired, so this must never read as "not paid".
+      if (std::erase(local_sent_txids_, txid_hex) == 0) continue;
+      (void)store_.remove_sent_txid(txid_hex);
+      const QString line =
+          QString("[info] pending send released %1").arg(elide_middle(QString::fromStdString(txid_hex), 12));
+      local_history_lines_.push_back(line);
+      (void)store_.append_local_event(line.toStdString());
+    }
+  }
 }
 
 void WalletWindow::update_wallet_views() {
@@ -3043,15 +3127,26 @@ void WalletWindow::start_onboarding_registration_clicked() {
   }
 
   QString used_endpoint;
-  auto broadcast = broadcast_tx_with_failover(tx->serialize(), &err, &used_endpoint);
-  if (!broadcast || broadcast->outcome != lightserver::BroadcastOutcome::Sent) {
-    const QString reason = broadcast
-                               ? (!broadcast->error_message.empty()
-                                      ? QString::fromStdString(broadcast->error_message)
-                                      : (!broadcast->error.empty() ? QString::fromStdString(broadcast->error)
-                                                                   : QString::fromStdString(err)))
-                               : QString::fromStdString(err);
-    QMessageBox::warning(this, "Register Onboarding Operator", "Broadcast failed: " + reason);
+  std::vector<OutPoint> inputs;
+  for (const auto& [op, _] : selected_prevs) inputs.push_back(op);
+  auto record = make_pending_send(tx->serialize(), inputs);
+  // The anchor came from the local database, which can be ahead of the server.
+  if (const auto tip = db.get_tip(); tip.has_value()) record.min_proof_height = std::max(record.min_proof_height, tip->height);
+  const auto report = record_and_broadcast(std::move(record), std::nullopt, &used_endpoint);
+  if (!report.pending) {
+    const std::string reason = !report.attempted                         ? "nothing was sent: " + report.error
+                               : !report.answer.error_message.empty() ? report.answer.error_message
+                                                                      : report.answer.error;
+    QMessageBox::warning(this, "Register Onboarding Operator", "Broadcast failed: " + QString::fromStdString(reason));
+    return;
+  }
+  if (report.outcome != lightserver::BroadcastOutcome::Sent) {
+    append_local_event(QString("[onboarding] SCONBREG result unknown txid=%1")
+                           .arg(QString::fromStdString(finalis::hex_encode32(tx->txid()))));
+    QMessageBox::warning(this, "Register Onboarding Operator",
+                         QString("No server confirmed the registration, but it may still go through. Do not register "
+                                 "again: use Unfinished Sends to send the same transaction again.\n\nTxid: %1")
+                             .arg(QString::fromStdString(finalis::hex_encode32(tx->txid()))));
     return;
   }
 
@@ -3247,7 +3342,7 @@ void WalletWindow::render_confidential_receive_views() {
     const auto reservation_it = pending_confidential_reservations_.find(coin.outpoint);
     const bool reserved = reservation_it != pending_confidential_reservations_.end();
     const QString reservation_text =
-        reserved ? pending_release_state_text(reservation_it->second, tip_height_, now_ms) : "Not reserved";
+        reserved ? pending_release_state_text(reservation_it->second) : "Not reserved";
     const int row = coin_row++;
     auto* status_item = new QTableWidgetItem(coin.spent ? "Spent" : (reserved ? "Reserved" : "Unspent"));
     if (reserved) status_item->setData(Qt::UserRole, QString::fromStdString(reservation_it->second.txid_hex));
@@ -3509,6 +3604,8 @@ void WalletWindow::load_wallet_local_state() {
   }
   confidential_storage_locked_ = false;
   pending_wallet_spends_.clear();
+  pending_sends_ = {};
+  pending_sends_error_ = "no wallet is open";
   pending_confidential_reservations_.clear();
   pending_tx_status_cache_.clear();
   finalized_tx_summary_cache_.clear();
@@ -3585,6 +3682,7 @@ void WalletWindow::load_wallet_local_state() {
     };
   }
   local_sent_txids_ = state.sent_txids;
+  (void)reload_pending_sends(nullptr);
   for (const auto& pending : state.pending_spends) {
     pending_wallet_spends_[pending.txid_hex] = pending.inputs;
     for (const auto& input : pending.inputs) pending_confidential_reservations_[input] = pending;
@@ -3908,69 +4006,160 @@ void WalletWindow::cancel_timed_send() {
                             QMessageBox::No) != QMessageBox::Yes) {
     return;
   }
+  const auto raw_txid = decode_hex32_string(record.timed_txid_hex);
+  if (raw_txid) cancel_pending_send(*raw_txid);
+}
+
+// Spends the send's own coins back to this wallet in ONE transaction. Two transactions without a common
+// coin would not conflict with each other, so one could be finalized together with the send.
+void WalletWindow::cancel_pending_send(const Hash32& txid) {
+  const QString title = "Cancel Send";
   std::string err;
-  auto key = load_wallet_key(&err);
-  auto own_decoded = finalis::address::decode(wallet_->address);
-  const auto chain_domain = signing_chain_domain();
-  if (!key || !own_decoded || !chain_domain) {
-    QMessageBox::warning(this, "Cancel Time-Locked Send",
-                         key ? QString("Not connected to a verified endpoint.") : QString::fromStdString(err));
+  QString refresh_err;
+  if (!wallet_ || !reload_pending_sends(&err) || !refresh_finalized_send_state(&refresh_err)) {
+    QMessageBox::warning(this, title, err.empty() ? refresh_err : "Nothing was sent: " + QString::fromStdString(err));
     return;
   }
-  const auto own_script = finalis::address::p2pkh_script_pubkey(own_decoded->pubkey_hash);
-  const auto privkey_holder = key_bytes(key->privkey);  // wiped on scope exit
-    const auto& privkey = privkey_holder.bytes;
-  const auto self_spend = [&](const std::vector<std::pair<OutPoint, TxOut>>& coins) -> std::optional<Tx> {
-    std::uint64_t total = 0;
-    for (const auto& [_, out] : coins) total += out.value;
-    if (total <= send_fee_units(kSendSizeEstimateBytes)) return std::nullopt;
-    return finalis::build_signed_p2pkh_tx_multi_input(*chain_domain, coins, privkey,
-                                                      {TxOut{total - send_fee_units(kSendSizeEstimateBytes), own_script}}, &err);
-  };
-  const auto cancel = self_spend(record.body_inputs);
-  if (!cancel) {
-    QMessageBox::warning(this, "Cancel Time-Locked Send", "Could not build the cancelling spend: " + QString::fromStdString(err));
+  const auto* target = pending_sends_.find(txid);
+  if (target == nullptr) {
+    QMessageBox::information(this, title, "This send is finished or is not recorded. Check the history.");
+    return;
+  }
+  std::set<OutPoint> wanted;
+  if (!target->inputs_done) {
+    for (const auto& c : target->inputs) wanted.insert(c.outpoint);
+  }
+  if (!target->body_done) {
+    for (const auto& c : target->body_inputs) wanted.insert(c.outpoint);
+  }
+  std::vector<std::pair<OutPoint, TxOut>> coins;
+  std::uint64_t total = 0;
+  for (const auto& utxo : utxos_) {
+    const auto coin_txid = decode_hex32_string(utxo.txid_hex);
+    if (!coin_txid || !wanted.contains(OutPoint{*coin_txid, utxo.vout})) continue;
+    coins.push_back({OutPoint{*coin_txid, utxo.vout}, TxOut{utxo.value, utxo.script_pubkey}});
+    total += utxo.value;
+  }
+  if (coins.empty() || coins.size() != wanted.size()) {
+    QMessageBox::warning(this, title,
+                         "Its coins are not all available. It may just have been finalized, or it spends confidential "
+                         "coins, which cannot be cancelled here. You can still send the same transaction again.");
+    return;
+  }
+  auto key = load_wallet_key(&err);
+  const auto own = finalis::address::decode(wallet_->address);
+  const auto chain_domain = signing_chain_domain();
+  const auto fee = send_fee_units(kSendSizeEstimateBytes + 150 * coins.size());
+  if (!key || !own || !chain_domain || total <= fee) {
+    QMessageBox::warning(this, title,
+                         !key                ? QString::fromStdString(err)
+                         : !own || !chain_domain ? QString("Not connected to a verified endpoint.")
+                                                 : QString("Its coins do not cover the fee."));
+    return;
+  }
+  const auto privkey = key_bytes(key->privkey);  // wiped on scope exit
+  const auto tx = finalis::build_signed_p2pkh_tx_multi_input(
+      *chain_domain, coins, privkey.bytes,
+      {TxOut{total - fee, finalis::address::p2pkh_script_pubkey(own->pubkey_hash)}}, &err);
+  if (!tx) {
+    QMessageBox::warning(this, title, "Could not build the cancelling spend: " + QString::fromStdString(err));
+    return;
+  }
+  std::vector<OutPoint> inputs;
+  for (const auto& [op, _] : coins) inputs.push_back(op);
+  QString used_endpoint;
+  const auto report = record_and_broadcast(make_pending_send(tx->serialize(), inputs), txid, &used_endpoint);
+  if (!report.pending) {
+    const std::string reason = !report.attempted                         ? "nothing was sent: " + report.error
+                               : !report.answer.error_message.empty() ? report.answer.error_message
+                                                                      : report.answer.error;
+    QMessageBox::warning(this, title, "Not cancelled: " + QString::fromStdString(reason));
+    return;
+  }
+  const std::string cancel_txid_hex = hex_encode32(tx->txid());
+  local_sent_txids_.push_back(cancel_txid_hex);
+  pending_wallet_spends_[cancel_txid_hex] = inputs;
+  (void)store_.add_sent_txid(cancel_txid_hex);
+  (void)store_.upsert_pending_spend(cancel_txid_hex, inputs, tip_height_,
+                                    static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch()));
+  // timed_sends keeps the lock selectable: until this spend is final, it can still open.
+  mark_refresh_state_changed();
+  save_wallet_local_state();
+  append_local_event(QString("[pending] cancelling send %1 (%2)")
+                         .arg(elide_middle(QString::fromStdString(hex_encode32(txid)), 12))
+                         .arg(elide_middle(QString::fromStdString(cancel_txid_hex), 12)));
+  refresh_chain_state(false);
+  show_send_inline_status(report.outcome == lightserver::BroadcastOutcome::Sent
+                              ? QString("Cancelling spend submitted, not final. Until it is, either one can go through.")
+                              : QString("The result of the cancelling spend is unknown. Either one can go through."));
+}
+
+void WalletWindow::manage_pending_sends() {
+  const QString title = "Unfinished Sends";
+  if (ensure_wallet_loaded(title) == nullptr) return;
+  if (std::string err; !reload_pending_sends(&err)) {
+    QMessageBox::warning(this, title, "Nothing can be sent: " + QString::fromStdString(err));
+    return;
+  }
+  if (pending_sends_.pending().empty()) {
+    QMessageBox::information(this, title, "There are no unfinished sends.");
+    return;
+  }
+  QStringList labels;
+  std::vector<Hash32> txids;
+  for (const auto& p : pending_sends_.pending()) {
+    labels << QString("%1. %2 to %3 (%4)")
+                  .arg(labels.size() + 1)
+                  .arg(format_coin_amount(p.amount))
+                  .arg(p.recipient.empty() ? QString("this wallet or data") : elide_middle(QString::fromStdString(p.recipient)))
+                  .arg(elide_middle(QString::fromStdString(hex_encode32(p.txid)), 10));
+    txids.push_back(p.txid);
+  }
+  bool ok = false;
+  const QString chosen = QInputDialog::getItem(this, title, "These can still go through:", labels, 0, false, &ok);
+  if (!ok) return;
+  const Hash32 txid = txids[static_cast<std::size_t>(labels.indexOf(chosen))];
+  QMessageBox box(QMessageBox::Question, title,
+                  "Send Again sends the same signed transaction, so it is paid at most once.\n\n"
+                  "Cancel Send spends its coins back to you. It is cancelled only once that spend is final. "
+                  "Cancelling a time lock that is already in a block loses its bond.",
+                  QMessageBox::Close, this);
+  auto* resend = box.addButton("Send Again", QMessageBox::AcceptRole);
+  auto* cancel = box.addButton("Cancel Send", QMessageBox::DestructiveRole);
+  box.exec();
+  if (box.clickedButton() == cancel) {
+    const auto* p = pending_sends_.find(txid);
+    if (p != nullptr && p->unlock_height != 0 && p->inputs_done &&
+        QMessageBox::warning(this, title, "This time lock is in a block. Cancelling it loses its bond. Continue?",
+                             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+      return;
+    }
+    cancel_pending_send(txid);
+    return;
+  }
+  if (box.clickedButton() != resend) return;
+  std::string err;
+  auto file = PendingSendsFile::open(pending_sends_path(wallet_->file_path), &err);
+  if (file == nullptr) {
+    QMessageBox::warning(this, title, "Nothing was sent: " + QString::fromStdString(err));
     return;
   }
   QString used_endpoint;
-  const auto result = broadcast_tx_with_failover(cancel->serialize(), &err, &used_endpoint);
-  if (!result || result->outcome != lightserver::BroadcastOutcome::Sent) {
-    const std::string reason = result ? (!result->error_message.empty() ? result->error_message : result->error) : err;
-    QMessageBox::warning(this, "Cancel Time-Locked Send", "Broadcast rejected: " + QString::fromStdString(reason));
-    return;
+  const auto report = resend_pending(file.get(), txid, [&](const Bytes& raw) {
+    std::string send_err;
+    return broadcast_to_endpoints(raw, &send_err, &used_endpoint);
+  });
+  pending_sends_ = file->sends;
+  file.reset();
+  if (report.outcome == lightserver::BroadcastOutcome::Sent) {
+    show_send_inline_status("The same transaction was submitted again, not final.");
+  } else {
+    const std::string reason = !report.attempted ? report.error : report.answer.error;
+    QMessageBox::information(this, title,
+                             QString("It stays recorded and can still go through. Last answer: %1")
+                                 .arg(QString::fromStdString(reason)));
   }
-  const std::string cancel_txid_hex = result->txid_hex;
-  // The cancelling spend now holds the transfer's coins.
-  std::vector<OutPoint> body_inputs;
-  for (const auto& [op, _] : record.body_inputs) body_inputs.push_back(op);
-  pending_wallet_spends_.erase(record.body_txid_hex);
-  (void)store_.remove_pending_spend(record.body_txid_hex);
-  local_sent_txids_.push_back(cancel_txid_hex);
-  pending_wallet_spends_[cancel_txid_hex] = body_inputs;
-  (void)store_.add_sent_txid(cancel_txid_hex);
-  (void)store_.upsert_pending_spend(cancel_txid_hex, body_inputs, tip_height_,
-                                    static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch()));
-  QString fee_note;
-  if (envelope_pending) {
-    if (const auto fee_spend = self_spend({record.fee_coin}); fee_spend.has_value()) {
-      std::string fee_err;
-      QString fee_endpoint;
-      const auto fee_result = broadcast_tx_with_failover(fee_spend->serialize(), &fee_err, &fee_endpoint);
-      fee_note = fee_result && fee_result->outcome == lightserver::BroadcastOutcome::Sent
-                     ? QString(" The fee coin spend was submitted too.")
-                     : QString(" The fee coin could not be spent (the envelope may already be in a block).");
-    }
-  }
-  auto updated = record;
-  updated.cancel_txid_hex = cancel_txid_hex;
-  (void)store_.upsert_timed_send(updated);
-  mark_refresh_state_changed();
-  save_wallet_local_state();
-  append_local_event(QString("[pending] cancelled time-locked send %1 (%2)")
-                         .arg(elide_middle(QString::fromStdString(record.timed_txid_hex), 12))
-                         .arg(elide_middle(QString::fromStdString(cancel_txid_hex), 12)));
   refresh_chain_state(false);
-  show_send_inline_status("Cancelling spend submitted, not final." + fee_note);
 }
 
 std::optional<std::vector<std::pair<OutPoint, TxOut>>> WalletWindow::send_available_prevs(std::size_t* reserved_excluded,
@@ -3980,6 +4169,10 @@ std::optional<std::vector<std::pair<OutPoint, TxOut>>> WalletWindow::send_availa
   if (reserved_excluded) *reserved_excluded = 0;
   if (pending_reserved_excluded) *pending_reserved_excluded = 0;
   if (onboarding_reserved_excluded) *onboarding_reserved_excluded = 0;
+  if (std::string sends_err; !reload_pending_sends(&sends_err)) {
+    if (err) *err = QString("Nothing can be sent: %1").arg(QString::fromStdString(sends_err));
+    return std::nullopt;
+  }
   QString refresh_err;
   if (!refresh_finalized_send_state(&refresh_err)) {
     if (err) *err = refresh_err;
@@ -4050,7 +4243,7 @@ std::optional<std::vector<std::pair<OutPoint, TxOut>>> WalletWindow::send_availa
 }
 
 std::set<OutPoint> WalletWindow::pending_wallet_reserved_outpoints() const {
-  std::set<OutPoint> out;
+  std::set<OutPoint> out = pending_sends_.unavailable();
   for (const auto& [_, inputs] : pending_wallet_spends_) {
     out.insert(inputs.begin(), inputs.end());
   }
@@ -4592,6 +4785,18 @@ WalletWindow::RefreshResult WalletWindow::build_refresh_result(const RefreshRequ
     }
     balance = verify_claimed_balance(verifier, claims, confidential, proof_endpoints);
     if (verifier) {
+      std::string prove_err;
+      for (const auto& endpoint : proof_endpoints) {
+        result.pending_evidence = prove_coins(verifier, endpoint, request.coins_to_prove, &prove_err);
+        if (result.pending_evidence.size() == request.coins_to_prove.size()) break;
+      }
+    } else if (!LightVerifier::for_network(finalis::network_by_name(wallet_network_name.toStdString())).has_value()) {
+      // No genesis to verify against. The probe read the tip before the coin list.
+      std::set<OutPoint> listed;
+      for (const auto& u : *utxos) listed.insert(OutPoint{u.txid, u.vout});
+      result.pending_evidence = listed_evidence(request.coins_to_prove, listed, status->tip_height);
+    }
+    if (verifier) {
       result.light_verifier_state = verifier->save();
       for (std::size_t i = 0; i < balance.confidential.size(); ++i) {
         if (balance.confidential[i] == UtxoProofStatus::Unspent) slot->confidential_leaves[confidential[i].first] = confidential[i].second;
@@ -4782,21 +4987,15 @@ WalletWindow::RefreshResult WalletWindow::build_refresh_result(const RefreshRequ
   }
 
   std::map<std::string, std::vector<OutPoint>> pending_spends = request.pending_wallet_spends;
-  std::map<std::string, WalletStore::PendingSpend> pending_spend_meta;
-  for (const auto& pending : request.pending_spend_records) {
-    pending_spend_meta.emplace(pending.txid_hex, pending);
-  }
   std::vector<std::string> remaining_sent_txids;
   std::set<std::string> remove_pending;
   std::set<std::string> remove_sent;
   std::vector<OutPoint> spent_confidential_outpoints;
   std::vector<std::pair<Hash32, Bytes>> finalized_sent_txs;
-  std::vector<std::string> released_pending_txids;
   remaining_sent_txids.reserve(request.local_sent_txids.size());
   const std::uint64_t now_ms = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
   for (const auto& txid_hex : request.local_sent_txids) {
     bool finalized_direct = finalized_seen.count(txid_hex) != 0;
-    bool dropped_from_runtime = false;
     if (!finalized_direct) {
       auto txid = decode_hex32_string(txid_hex);
       if (txid) {
@@ -4804,18 +5003,7 @@ WalletWindow::RefreshResult WalletWindow::build_refresh_result(const RefreshRequ
         auto tx_status = lightserver::rpc_get_tx_status(active_endpoint.toStdString(), *txid, &rpc_err);
         if (tx_status.has_value()) {
           finalized_direct = tx_status->finalized;
-          const auto meta_it = pending_spend_meta.find(txid_hex);
-          const std::uint64_t created_tip_height =
-              meta_it == pending_spend_meta.end() ? 0 : meta_it->second.created_tip_height;
-          const std::uint64_t created_unix_ms =
-              meta_it == pending_spend_meta.end() ? 0 : meta_it->second.created_unix_ms;
-          const bool release_height_ok =
-              status->tip_height >= created_tip_height + kPendingSendReleaseMinTipDelta;
-          const bool release_age_ok =
-              created_unix_ms == 0 || now_ms >= created_unix_ms + kPendingSendReleaseMinAgeMs;
-          dropped_from_runtime = tip_changed && !tx_status->finalized &&
-                                 QString::fromStdString(tx_status->status).trimmed().compare("not_found", Qt::CaseInsensitive) == 0 &&
-                                 release_height_ok && release_age_ok;
+          // not_found is no reason to drop it: another node can still hold it (apply_pending_evidence).
         }
       }
     }
@@ -4834,13 +5022,6 @@ WalletWindow::RefreshResult WalletWindow::build_refresh_result(const RefreshRequ
       remove_pending.insert(txid_hex);
       remove_sent.insert(txid_hex);
       finalized_seen.insert(txid_hex);
-      continue;
-    }
-    if (dropped_from_runtime) {
-      pending_spends.erase(txid_hex);
-      remove_pending.insert(txid_hex);
-      remove_sent.insert(txid_hex);
-      released_pending_txids.push_back(txid_hex);
       continue;
     }
     remaining_sent_txids.push_back(txid_hex);
@@ -4898,7 +5079,6 @@ WalletWindow::RefreshResult WalletWindow::build_refresh_result(const RefreshRequ
   result.mark_spent_confidential_outpoints.insert(result.mark_spent_confidential_outpoints.end(),
                                                   proven_spent_confidential.begin(), proven_spent_confidential.end());
   result.finalized_sent_txs = std::move(finalized_sent_txs);
-  result.released_pending_txids = std::move(released_pending_txids);
   {
     std::lock_guard<std::mutex> lock(state->mu);
     result.probe_results = state->results;
@@ -4956,6 +5136,7 @@ void WalletWindow::apply_refresh_result(std::uint64_t generation, std::uint64_t 
   chain_records_ = std::move(result.chain_records);
   local_sent_txids_ = std::move(result.local_sent_txids);
   pending_wallet_spends_ = std::move(result.pending_wallet_spends);
+  apply_pending_evidence(result.pending_evidence);
   finalized_history_cursor_height_ = result.finalized_history_cursor_height;
   finalized_history_cursor_txid_ = result.finalized_history_cursor_txid;
   finalized_tx_summary_cache_ = std::move(result.finalized_tx_summary_cache);
@@ -4994,12 +5175,6 @@ void WalletWindow::apply_refresh_result(std::uint64_t generation, std::uint64_t 
   }
   for (const auto& txid : result.remove_sent_txids) {
     const QString line = QString("[finalized] pending send finalized %1")
-                             .arg(elide_middle(QString::fromStdString(txid), 12));
-    local_history_lines_.push_back(line);
-    (void)store_.append_local_event(line.toStdString());
-  }
-  for (const auto& txid : result.released_pending_txids) {
-    const QString line = QString("[info] pending send released %1")
                              .arg(elide_middle(QString::fromStdString(txid), 12));
     local_history_lines_.push_back(line);
     (void)store_.append_local_event(line.toStdString());
@@ -5168,10 +5343,10 @@ void WalletWindow::refresh_chain_state(bool interactive) {
   request.current_chain_records = chain_records_;
   request.local_sent_txids = local_sent_txids_;
   request.pending_wallet_spends = pending_wallet_spends_;
+  if (reload_pending_sends(nullptr)) request.coins_to_prove = pending_sends_.coins_to_prove();
   if (wallet_) {
     WalletStore::State local_state;
     if (store_.load(&local_state)) {
-      request.pending_spend_records = std::move(local_state.pending_spends);
       for (const auto& coin : local_state.confidential_coins) {
         auto txid = decode_hex32_string(coin.txid_hex);
         if (!coin.spent && txid) request.confidential_unspent.push_back(OutPoint{*txid, coin.vout});
@@ -6025,6 +6200,7 @@ void WalletWindow::validate_send_form() {
       return;
     }
     QString plan_err;
+    (void)reload_pending_sends(nullptr);  // checked again before anything is sent
     auto plan = plan_confidential_send(*chain_domain, state, pending_wallet_reserved_outpoints(), recipient_text, *amount_units, send_fee_units(kSendSizeEstimateBytes), &plan_err);
     if (!plan) {
       show_send_inline_warning(plan_err);
@@ -6703,6 +6879,7 @@ void WalletWindow::submit_send() {
       return;
     }
     QString plan_err;
+    (void)reload_pending_sends(nullptr);  // checked again before anything is sent
     auto plan = plan_confidential_send(*chain_domain, state, pending_wallet_reserved_outpoints(), destination, amount, send_fee_units(kSendSizeEstimateBytes), &plan_err);
     if (!plan) {
       QMessageBox::warning(this, "Send", plan_err);
@@ -6798,12 +6975,33 @@ void WalletWindow::submit_send() {
     reserved_inputs.push_back(coin->outpoint);
   }
 
-  auto result = broadcast_tx_with_failover(tx_bytes, &err, &used_endpoint);
-  if (!result) {
-    QMessageBox::warning(this, "Send", QString::fromStdString(err));
+  if (std::string sends_err; !reload_pending_sends(&sends_err)) {
+    QMessageBox::warning(this, "Send", "Nothing was sent: " + QString::fromStdString(sends_err));
     return;
   }
-  if (result->outcome != lightserver::BroadcastOutcome::Sent) {
+  const std::string recipient = mode == WalletSendMode::TimedReveal ? std::string() : destination.toStdString();
+  if (!confirm_not_a_repeat(recipient, amount)) {
+    show_send_inline_status("Send cancelled");
+    return;
+  }
+  auto record = make_pending_send(tx_bytes, reserved_inputs);
+  record.recipient = recipient;
+  record.amount = amount;
+  if (timed_record.has_value()) {
+    for (const auto& [op, out] : timed_record->body_inputs) {
+      record.body_inputs.push_back(PendingCoin{op, transparent_utxo_leaf(out.value, out.script_pubkey)});
+    }
+  }
+  std::string sent_txid_hex = hex_encode32(record.txid);
+  auto report = record_and_broadcast(std::move(record), std::nullopt, &used_endpoint);
+  if (!report.attempted) {
+    QMessageBox::warning(this, "Send", "Nothing was sent: " + QString::fromStdString(report.error));
+    return;
+  }
+  const auto* result = &report.answer;
+  bool retried = false;
+  // Every server that answered gave a verdict against it, so it is no longer recorded.
+  if (!report.pending) {
     if (result->error_code == "mempool_full_not_good_enough") {
       QString detail = "Network is busy. Your transaction was not accepted because its fee rate is too low for current mempool pressure. Try again later.";
       if (result->min_fee_rate_to_enter_when_full.has_value()) {
@@ -6811,8 +7009,6 @@ void WalletWindow::submit_send() {
                       .arg(QString::number(*result->min_fee_rate_to_enter_when_full));
       }
       QMessageBox::warning(this, "Send", detail);
-    } else if (result->error_code == "relay_unavailable") {
-      QMessageBox::warning(this, "Send", "Unable to reach the relay service. Try again shortly.");
     } else if (result->error == "missing utxo" || result->error_code == "tx_missing_or_unconfirmed_input") {
       QString refresh_err;
       (void)refresh_finalized_send_state(&refresh_err);
@@ -6838,39 +7034,30 @@ void WalletWindow::submit_send() {
                   retry_plan->outputs, &err);
               if (retry_tx) {
                 Bytes retry_bytes = retry_tx->serialize();
-                QString retry_endpoint;
-                auto retry_result = broadcast_tx_with_failover(retry_bytes, &err, &retry_endpoint);
-                if (retry_result && retry_result->outcome == lightserver::BroadcastOutcome::Sent) {
-                  local_sent_txids_.push_back(retry_result->txid_hex);
-                  reserved_inputs.clear();
-                  reserved_inputs.reserve(retry_plan->selected_prevs.size());
-                  for (const auto& [op, _] : retry_plan->selected_prevs) reserved_inputs.push_back(op);
-                  pending_wallet_spends_[retry_result->txid_hex] = reserved_inputs;
-                  mark_refresh_state_changed();
-                  (void)store_.add_sent_txid(retry_result->txid_hex);
-                  (void)store_.upsert_pending_spend(retry_result->txid_hex, reserved_inputs, tip_height_,
-                                                    static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch()));
-                  save_wallet_local_state();
-                  append_local_event(QString("[pending] sent %1 -> %2 (%3) [auto-refreshed]")
-                                         .arg(format_coin_amount(amount))
-                                         .arg(elide_middle(destination))
-                                         .arg(elide_middle(QString::fromStdString(retry_result->txid_hex), 12)));
-                  refresh_chain_state(false);
-                  const QString retry_note = retry_endpoint.isEmpty()
-                                                 ? QString{}
-                                                 : QString(" via %1").arg(display_lightserver_endpoint(retry_endpoint));
-                  show_send_inline_status(QString("Submitted, not final%1 after auto-refresh.").arg(retry_note));
-                  statusBar()->showMessage(QString("Transaction submitted, not final%1.").arg(retry_note), 3000);
-                  return;
+                std::vector<OutPoint> retry_inputs;
+                for (const auto& [op, _] : retry_plan->selected_prevs) retry_inputs.push_back(op);
+                auto retry_record = make_pending_send(retry_bytes, retry_inputs);
+                retry_record.recipient = recipient;
+                retry_record.amount = amount;
+                const std::string retry_txid_hex = hex_encode32(retry_record.txid);
+                // Safe only because the first transaction is no longer recorded: it cannot go through too.
+                auto retry_report = record_and_broadcast(std::move(retry_record), std::nullopt, &used_endpoint);
+                if (retry_report.pending) {
+                  report = std::move(retry_report);
+                  reserved_inputs = std::move(retry_inputs);
+                  sent_txid_hex = retry_txid_hex;
+                  retried = true;
                 }
               }
             }
           }
         }
       }
+      if (!retried) {
       QMessageBox::warning(
           this, "Send",
           "Broadcast rejected: missing utxo.\n\nThe finalized spendable set changed before broadcast. The wallet refreshed its finalized state. Review and send again.");
+      }
     } else if (result->error_code == "tx_duplicate" || result->error_code == "tx_conflict_in_mempool") {
       QMessageBox::warning(
           this, "Send",
@@ -6879,15 +7066,15 @@ void WalletWindow::submit_send() {
       const std::string reason = !result->error_message.empty() ? result->error_message : result->error;
       QMessageBox::warning(this, "Send", QString("Broadcast rejected: %1").arg(QString::fromStdString(reason)));
     }
-    return;
+    if (!retried) return;
   }
+  const bool accepted = report.outcome == lightserver::BroadcastOutcome::Sent;
 
-  local_sent_txids_.push_back(result->txid_hex);
-  pending_wallet_spends_[result->txid_hex] = reserved_inputs;
+  local_sent_txids_.push_back(sent_txid_hex);
+  pending_wallet_spends_[sent_txid_hex] = reserved_inputs;
   if (timed_record.has_value()) {
-    // The sealed transfer's coins stay unspent until block unlock + 1. Reserve them under its own txid,
-    // dated at the unlock height: a pending spend that is not found is released only two blocks after
-    // its creation height, so they stay reserved until the transfer has opened (or failed to).
+    // The sealed transfer's coins stay unspent until it opens. pending_sends_ keeps them reserved; this
+    // lists them under the transfer's own txid.
     std::vector<OutPoint> body_inputs;
     for (const auto& [op, _] : timed_record->body_inputs) body_inputs.push_back(op);
     local_sent_txids_.push_back(timed_record->body_txid_hex);
@@ -6909,16 +7096,27 @@ void WalletWindow::submit_send() {
     }
   }
   mark_refresh_state_changed();
-  (void)store_.add_sent_txid(result->txid_hex);
-  (void)store_.upsert_pending_spend(result->txid_hex, reserved_inputs, tip_height_,
+  (void)store_.add_sent_txid(sent_txid_hex);
+  (void)store_.upsert_pending_spend(sent_txid_hex, reserved_inputs, tip_height_,
                                     static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch()));
   save_wallet_local_state();
   append_local_event(QString("[pending] sent %1 -> %2 (%3)")
                          .arg(mode == WalletSendMode::TimedReveal ? QString("sealed data")
                                                                    : format_coin_amount(amount))
                          .arg(mode == WalletSendMode::TimedReveal ? QString("reveal") : elide_middle(destination))
-                         .arg(elide_middle(QString::fromStdString(result->txid_hex), 12)));
+                         .arg(elide_middle(QString::fromStdString(sent_txid_hex), 12)));
   refresh_chain_state(false);
+  if (!report.error.empty()) {
+    QMessageBox::warning(this, "Send", QString::fromStdString(report.error));
+  }
+  if (!accepted) {
+    show_send_inline_status("Result unknown: it may still go through. Its coins stay reserved.");
+    QMessageBox::warning(this, "Send",
+                         QString("No server confirmed this payment, but it may still go through. Do NOT make it again. "
+                                 "Use Unfinished Sends to send the same transaction again or to cancel it.\n\nTxid: %1")
+                             .arg(QString::fromStdString(sent_txid_hex)));
+    return;
+  }
   const QString endpoint_note = used_endpoint.isEmpty() ? QString{} : QString(" via %1").arg(display_lightserver_endpoint(used_endpoint));
   show_send_inline_status(QString("Submitted, not final%1. Not paid until finalized; inputs stay reserved until then.")
                               .arg(endpoint_note));
@@ -6998,7 +7196,7 @@ void WalletWindow::update_selected_history_detail() {
     const bool reserved = reservation_it != pending_confidential_reservations_.end();
     const std::uint64_t now_ms = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
     const QString reservation_text =
-        reserved ? pending_release_state_text(reservation_it->second, tip_height_, now_ms) : "No active reservation";
+        reserved ? pending_release_state_text(reservation_it->second) : "No active reservation";
     activity_detail_title_label_->setText(
         QString("%1 · Confidential Coin").arg(coin.spent ? "Spent" : (reserved ? "Reserved" : "Finalized")));
     activity_detail_view_->setPlainText(

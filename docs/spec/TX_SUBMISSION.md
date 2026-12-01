@@ -1,8 +1,8 @@
 # Transaction submission and safe retries
 
 What a send result means, when a retry is safe, and when a node refuses submissions. This applies to
-payments and time locks. The node, the shared client and the CLI's wallet commands follow these rules.
-The desktop wallet and `validator-register` do not yet (U1 in `tests/KNOWN_DEFECTS.md`).
+payments and time locks. The node, the shared client, the CLI's wallet commands and the desktop wallet
+follow these rules. `validator-register` does not yet (U1 in `tests/KNOWN_DEFECTS.md`).
 
 ## Results of `broadcast_tx`
 
@@ -57,6 +57,24 @@ does not know about these sends. If the file is damaged or cannot be saved, noth
   change that. Without one, the CLI uses the server's own coin list and tip, as it already does to
   choose coins.
 - `broadcast_tx` and the `build_*` commands work on raw transactions and use no record.
+
+## How the desktop wallet does it
+
+Payments, time locks, confidential sends, cancellations and onboarding registration all go through
+`WalletWindow::record_and_broadcast`. It uses the same `<key file>.sends` file as the CLI, so each
+program sees the other's unfinished sends for that file. If the record is in use, damaged or cannot be
+saved, nothing is sent.
+
+- A refresh frees coins only on proofs. Without an embedded genesis it uses the server's coin list for
+  transparent coins. That list never shows confidential coins, so a confidential send stays reserved
+  there until proofs are available.
+- **Unfinished Sends** sends the same bytes again, or cancels with one transaction that spends all of the
+  send's open coins. Two cancelling transactions without a common coin could both be finalized.
+  Confidential sends cannot be cancelled there.
+- The wallet asks before paying the same amount to the same recipient while such a payment is
+  unfinished.
+- A send can finish without being seen final. The history then says to check it before paying again: the
+  payment may have gone through.
 
 ## When a node refuses submissions
 

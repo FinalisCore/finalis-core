@@ -87,6 +87,7 @@ CoinEvidenceMap listed_evidence(const std::vector<PendingCoin>& coins, const std
                                 std::uint64_t tip_height) {
   CoinEvidenceMap out;
   for (const auto& c : coins) {
+    if (c.leaf.empty()) continue;  // SAFETY: confidential coins are never listed
     out[c.outpoint] =
         CoinEvidence{listed.contains(c.outpoint) ? UtxoProofStatus::Unspent : UtxoProofStatus::Spent, tip_height};
   }
@@ -312,6 +313,12 @@ std::optional<PendingSends> PendingSends::parse(const Bytes& data) {
   }
   if (!r.eof()) return std::nullopt;
   return out;
+}
+
+std::string pending_sends_path(const std::string& key_file) {
+  std::error_code ec;
+  const auto path = std::filesystem::weakly_canonical(key_file, ec);
+  return (ec ? std::filesystem::path(key_file) : path).string() + ".sends";
 }
 
 std::unique_ptr<PendingSendsFile> PendingSendsFile::open(const std::string& path, std::string* error) {

@@ -291,6 +291,32 @@ TEST(test_pending_sends_file_is_locked_and_fails_closed_when_damaged) {
   ASSERT_TRUE(error.find("damaged") != std::string::npos);
 }
 
+// A server's coin list never holds confidential coins (recorded without a leaf), so not being listed says
+// nothing about them.
+TEST(test_listed_evidence_says_nothing_about_confidential_coins) {
+  const PendingCoin confidential{coin_at(30), {}};
+  const auto evidence = listed_evidence({coin(10), coin(11), confidential}, {coin_at(11)}, 120);
+  ASSERT_EQ(evidence.size(), 2u);
+  ASSERT_TRUE(evidence.at(coin_at(10)).status == UtxoProofStatus::Spent && evidence.at(coin_at(10)).height == 120);
+  ASSERT_TRUE(evidence.at(coin_at(11)).status == UtxoProofStatus::Unspent);
+  PendingSends s;
+  ASSERT_TRUE(s.begin(payment(1, {confidential}), std::nullopt, nullptr));
+  ASSERT_TRUE(s.apply(evidence).empty());
+  ASSERT_TRUE(unavailable(s, 30));
+}
+
+TEST(test_pending_sends_path_is_shared_by_every_way_to_name_the_key_file) {
+  const auto path = fresh_path("path");
+  const auto dir = std::filesystem::path(path).parent_path();
+  std::ofstream(dir / "key.json").close();
+  std::filesystem::create_directories(dir / "sub");
+  const auto direct = pending_sends_path((dir / "key.json").string());
+  ASSERT_EQ(direct, (std::filesystem::canonical(dir) / "key.json.sends").string());
+  ASSERT_EQ(pending_sends_path((dir / "sub" / ".." / "key.json").string()), direct);
+  std::filesystem::create_symlink(dir / "key.json", dir / "link.json");
+  ASSERT_EQ(pending_sends_path((dir / "link.json").string()), direct);
+}
+
 namespace {
 
 lightserver::BroadcastResult answer(BroadcastOutcome outcome, const std::string& error = {}) {
