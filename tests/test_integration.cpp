@@ -45,6 +45,7 @@
 #include "common/trusted_proxy.hpp"
 #include "wallet/confidential_builder.hpp"
 #include "wallet/light_verifier.hpp"
+#include "wallet/pending_sends.hpp"
 #include "wallet/verified_balance.hpp"
 #include "common/keystore.hpp"
 #include "common/merkle.hpp"
@@ -13300,6 +13301,44 @@ TEST(test_light_verifier_checks_utxos_over_rpc_and_refuses_a_lying_server) {
                                                                            wallet::UtxoProofStatus::Spent,
                                                                            wallet::UtxoProofStatus::Different}));
   ASSERT_EQ(verifier->trusted_epoch_start(), consensus::committee_epoch_start(tip, 2));
+
+  // U1: each coin is proven on its own, at its own height. What cannot be proven finishes nothing.
+  {
+    std::optional<std::pair<OutPoint, Bytes>> wrong_leaf;
+    for (const auto& [op, entry] : utxos) {
+      if (op.txid == real_op.txid && op.index == real_op.index) continue;
+      wrong_leaf = {op, wallet::transparent_utxo_leaf(entry.out.value + 1, entry.out.script_pubkey)};
+      break;
+    }
+    ASSERT_TRUE(wrong_leaf.has_value());
+    const std::vector<wallet::PendingCoin> coins = {
+        {claims[0].first, claims[0].second}, {claims[1].first, claims[1].second}, {wrong_leaf->first, wrong_leaf->second}};
+    const auto evidence = wallet::prove_coins(&*verifier, url, coins, &err);
+    ASSERT_EQ(evidence.size(), 2u);  // a coin with other contents is no evidence
+    ASSERT_TRUE(evidence.at(real_op).status == wallet::UtxoProofStatus::Unspent);
+    ASSERT_TRUE(evidence.at(unknown_op).status == wallet::UtxoProofStatus::Spent);
+    ASSERT_EQ(evidence.at(real_op).height, tip);
+    ASSERT_EQ(evidence.at(unknown_op).height, tip);
+    ASSERT_TRUE(wallet::prove_coins(&*verifier, "http://127.0.0.1:1/rpc", coins, &err).empty());
+    ASSERT_TRUE(wallet::prove_coins(nullptr, url, coins, &err).empty());
+    auto wrong_chain = genesis_hash;
+    wrong_chain[0] ^= 1;
+    auto foreign = wallet::LightVerifier::from_genesis(cfg.network, *doc, wrong_chain);
+    ASSERT_TRUE(wallet::prove_coins(&*foreign, url, coins, &err).empty());
+
+    wallet::PendingSends sends;
+    wallet::PendingSend send;
+    send.txid.fill(0x11);
+    send.raw = Bytes{1};
+    send.inputs = {coins[1]};
+    send.min_proof_height = tip + 1;  // made after the proof: absent may mean "not created yet"
+    ASSERT_TRUE(sends.begin(send, std::nullopt, nullptr));
+    ASSERT_TRUE(sends.apply(evidence).empty());
+    wallet::PendingSends current;
+    send.min_proof_height = tip;
+    ASSERT_TRUE(current.begin(send, std::nullopt, nullptr));
+    ASSERT_EQ(current.apply(evidence).size(), 1u);
+  }
 
   // Saved progress resumes on a fresh verifier; another chain's or garbage state is refused.
   auto resumed = wallet::LightVerifier::from_genesis(cfg.network, *doc, genesis_hash);

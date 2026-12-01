@@ -291,6 +291,7 @@ add_library(finalis_core
   src/wallet/light_verifier.cpp
   src/wallet/verified_balance.cpp
   src/wallet/amount.cpp
+  src/wallet/pending_sends.cpp
   src/utxo/tx.cpp
   src/utxo/confidential_tx.cpp
   src/utxo/validate.cpp
@@ -618,6 +619,7 @@ add_executable(finalis-tests
   tests/test_paths.cpp
   tests/test_keystore.cpp
   tests/test_wallet_send_policy.cpp
+  tests/test_pending_sends.cpp
   tests/test_validator_onboarding.cpp
   tests/test_wallet_store.cpp
   tests/test_wallet_confidential_memo.cpp
