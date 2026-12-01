@@ -134,8 +134,10 @@ std::string default_rpc_url() {
 }
 
 // A refused broadcast: machine fields first (scripts parse them), then advice for people.
+// Any outcome but Sent. Ambiguous is not a refusal: the node may hold the transaction.
 void print_broadcast_rejection(const finalis::lightserver::BroadcastResult& result) {
-  std::cout << "accepted=no\n";
+  const bool unknown = result.outcome == finalis::lightserver::BroadcastOutcome::Ambiguous;
+  std::cout << (unknown ? "accepted=unknown\n" : "accepted=no\n");
   if (!result.error_code.empty()) std::cout << "error_code=" << result.error_code << "\n";
   if (!result.error_message.empty()) std::cout << "error_message=" << result.error_message << "\n";
   else if (!result.error.empty()) std::cout << "error_message=" << result.error << "\n";
@@ -4233,11 +4235,6 @@ int run_cli(int argc, char** argv) {
     std::cout << "rpc_url=" << rpc_url << "\n";
     std::cout << "txid=" << finalis::hex_encode32(tx->txid()) << "\n";
 
-    if (!err.empty() && result.outcome == finalis::lightserver::BroadcastOutcome::Ambiguous) {
-      std::cout << "accepted=unknown\n";
-      std::cout << "error_message=" << err << "\n";
-      return 1;
-    }
     if (result.outcome != finalis::lightserver::BroadcastOutcome::Sent) {
       print_broadcast_rejection(result);
       return 1;
@@ -4889,11 +4886,6 @@ int run_cli(int argc, char** argv) {
     std::cout << "validator_address=" << validator_key.address << "\n";
     std::cout << "expiry_height=" << expiry_height << "\n";
     std::cout << "txid=" << finalis::hex_encode32(tx->txid()) << "\n";
-    if (!err.empty() && result.outcome == finalis::lightserver::BroadcastOutcome::Ambiguous) {
-      std::cout << "accepted=unknown\n";
-      std::cout << "error_message=" << err << "\n";
-      return 1;
-    }
     if (result.outcome != finalis::lightserver::BroadcastOutcome::Sent) {
       print_broadcast_rejection(result);
       return 1;
@@ -5022,11 +5014,6 @@ int run_cli(int argc, char** argv) {
     std::cout << "rpc_url=" << rpc_url << "\n";
     std::cout << "txid=" << finalis::hex_encode32(tx->txid()) << "\n";
 
-    if (!err.empty() && result.outcome == finalis::lightserver::BroadcastOutcome::Ambiguous) {
-      std::cout << "accepted=unknown\n";
-      std::cout << "error_message=" << err << "\n";
-      return 1;
-    }
     if (result.outcome != finalis::lightserver::BroadcastOutcome::Sent) {
       print_broadcast_rejection(result);
       return 1;
@@ -5491,7 +5478,11 @@ int run_cli(int argc, char** argv) {
     std::string err;
     const auto result = finalis::lightserver::rpc_broadcast_tx(rpc_url, *raw, &err);
     std::cout << "rpc_url=" << rpc_url << "\n";
-    std::cout << "accepted=" << ((result.outcome == finalis::lightserver::BroadcastOutcome::Sent) ? "yes" : "no") << "\n";
+    std::cout << "accepted="
+              << (result.outcome == finalis::lightserver::BroadcastOutcome::Sent        ? "yes"
+                  : result.outcome == finalis::lightserver::BroadcastOutcome::Ambiguous ? "unknown"
+                                                                                        : "no")
+              << "\n";
     if (!result.txid_hex.empty()) std::cout << "txid=" << result.txid_hex << "\n";
     if (!result.message.empty()) std::cout << "message=" << result.message << "\n";
     if (!result.error_code.empty()) std::cout << "error_code=" << result.error_code << "\n";

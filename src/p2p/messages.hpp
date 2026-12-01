@@ -142,6 +142,10 @@ struct TxMsg {
 };
 
 // The node's mempool verdict on a SUBMIT_TX. reason is empty when accepted.
+// A TX_RESULT reason starting with this is no verdict on the transaction: the node cannot put anything on
+// the chain now. It may still hold the transaction from before, so it is not proof of rejection.
+inline constexpr const char* kSubmissionRefusedPrefix = "node cannot submit: ";
+
 struct TxResultMsg {
   Hash32 txid{};
   bool accepted{false};

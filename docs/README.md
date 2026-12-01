@@ -13,6 +13,7 @@ explain.
 - [AVAILABILITY_STATE_COMPLETENESS.md](spec/AVAILABILITY_STATE_COMPLETENESS.md): consensus-relevant availability state
 - [LIGHT_CLIENT.md](spec/LIGHT_CLIENT.md): how a wallet checks its balance against validator signatures
 - [LIGHTSERVER_NOISE.md](spec/LIGHTSERVER_NOISE.md): lightserver on the node's P2P port, encrypted to its endpoint key
+- [TX_SUBMISSION.md](spec/TX_SUBMISSION.md): what a send result means, safe retries, and when a node refuses submissions
 - [SIGNALED_ACTIVATION.md](spec/SIGNALED_ACTIVATION.md): on-chain upgrade signals, lock-in and activation
 
 ## Protocol

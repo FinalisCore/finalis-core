@@ -1298,9 +1298,15 @@ BroadcastResult rpc_broadcast_tx(const std::string& rpc_url, const Bytes& tx_byt
   if (!body) {
     out.outcome = BroadcastOutcome::Ambiguous;
     if (err && !err->empty()) out.error = *err;
+    out.hint = broadcast_error_hint("relay_unavailable");
     return out;
   }
-  auto root = minijson::parse(*body);
+  return parse_broadcast_response(*body, err);
+}
+
+BroadcastResult parse_broadcast_response(const std::string& body, std::string* err) {
+  BroadcastResult out;
+  auto root = minijson::parse(body);
   if (!root.has_value()) {
     out.outcome = BroadcastOutcome::Ambiguous;
     if (err) *err = "invalid rpc response";
@@ -1315,7 +1321,7 @@ BroadcastResult rpc_broadcast_tx(const std::string& rpc_url, const Bytes& tx_byt
   }
   const auto accepted = result->get("accepted");
   const auto accepted_bool = accepted ? accepted->as_bool() : std::nullopt;
-  out.outcome = accepted_bool.value_or(false) ? BroadcastOutcome::Sent : BroadcastOutcome::Rejected;
+  if (accepted_bool.has_value()) out.outcome = *accepted_bool ? BroadcastOutcome::Sent : BroadcastOutcome::Rejected;
   if (auto txid_hex = object_string(result, "txid"); txid_hex) out.txid_hex = *txid_hex;
   if (auto error_str = object_string(result, "error"); error_str) out.error = *error_str;
   if (auto error_code = object_string(result, "error_code"); error_code) out.error_code = *error_code;
@@ -1330,6 +1336,16 @@ BroadcastResult rpc_broadcast_tx(const std::string& rpc_url, const Bytes& tx_byt
     out.min_fee_rate_to_enter_when_full = min_rate;
   }
   if (out.error.empty() && !out.error_message.empty()) out.error = out.error_message;
+  // SAFETY: no verdict from the node (or a server failure) is not a refusal. The node may hold the
+  // transaction, so it must stay pending (docs/spec/TX_SUBMISSION.md).
+  if (out.outcome == BroadcastOutcome::Rejected &&
+      (out.error_code == "relay_unavailable" || out.error_code == "internal_error")) {
+    out.outcome = BroadcastOutcome::Ambiguous;
+  }
+  if (out.outcome == BroadcastOutcome::Ambiguous) {
+    if (out.error.empty()) out.error = out.error_code.empty() ? "no verdict in the rpc response" : out.error_code;
+    if (err && err->empty()) *err = out.error;
+  }
   return out;
 }
 
@@ -1481,7 +1497,8 @@ std::string default_rpc_url(const char* env_finalis_rpc, std::uint16_t lightserv
 
 std::string broadcast_error_hint(const std::string& error_code) {
   if (error_code == "relay_unavailable") {
-    return "temporary: the node is busy or still starting and accepted nothing; safe to send again in a minute";
+    return "no answer from the node, so it may hold this transaction: check its status and send only the same signed "
+           "transaction again, never a new payment";
   }
   if (error_code == "tx_missing_or_unconfirmed_input" || error_code == "missing_utxo") {
     return "an input is already spent or not final yet; wait about one block for the earlier transaction, refresh, retry";

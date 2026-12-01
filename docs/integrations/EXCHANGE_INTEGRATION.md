@@ -233,7 +233,8 @@ Interpretation of `broadcast_tx`:
 - `accepted=false` with a tx error code is that node's mempool verdict, which can be
   stricter than the lightserver's own finalized-state check (for example
   `tx_conflict_in_mempool`, or `tx_missing_or_unconfirmed_input` while the node syncs)
-- `error_code=relay_unavailable` means no verdict was received; resubmitting the same
+- `error_code=relay_unavailable` means no verdict was received, so the node may hold the transaction: never
+  replace it with a new payment from other coins (`docs/spec/TX_SUBMISSION.md`); resubmitting the same
   signed transaction is safe
 
 Explorer `GET /api/v1/tx/<txid>` answers 404 until the transaction is finalized. The error

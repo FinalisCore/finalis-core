@@ -810,6 +810,7 @@ void Node::on_peer_event(int peer_id, p2p::PeerManager::PeerEventType type, cons
     peer_last_ingress_tips_sent_ms_.erase(peer_id);
     peer_last_ingress_tips_request_ms_.erase(peer_id);
     peer_validator_pubkeys_.erase(peer_id);
+    lightserver_peers_.erase(peer_id);
     peer_finalized_tips_.erase(peer_id);
     peer_finalized_tip_seen_ms_.erase(peer_id);
     peer_ingress_tips_.erase(peer_id);
@@ -1245,6 +1246,10 @@ void Node::on_version(int peer_id, const Bytes& payload) {
             return all;
           });
     }
+  }
+  if (v->node_software_version.rfind("finalis-lightserver/", 0) == 0) {
+    std::lock_guard<std::mutex> lk(mu_);
+    lightserver_peers_.insert(peer_id);
   }
   const auto peer_genesis = software_fingerprint_value(v->node_software_version, "genesis");
   const auto peer_nid = software_fingerprint_value(v->node_software_version, "network_id");
@@ -3150,6 +3155,26 @@ std::size_t Node::established_peer_count() const {
     if (p2p_.get_peer_info(id).established()) ++n;
   }
   return n;
+}
+
+std::string Node::submission_refusal_locked() const {
+  if (cfg_.disable_p2p) return {};  // local bus only: no peers to lose
+  const std::uint64_t next_height = finalized_height_ + 1;
+  detail::SubmissionState s;
+  const auto required = upgrade_required_from_height_locked();
+  s.upgrade_required = required.has_value() && next_height >= *required;
+  for (const auto& member : committee_for_height_round(next_height, 0)) {
+    if (member != local_key_.public_key) s.needs_peers = true;
+  }
+  for (int id : p2p_.peer_ids()) {
+    if (lightserver_peers_.count(id) == 0 && p2p_.get_peer_info(id).established()) ++s.network_peers;
+  }
+  s.finalized_height = finalized_height_;
+  s.finalized_timestamp = canonical_state_.has_value() ? canonical_state_->finalized_timestamp : 0;
+  s.now_unix = now_unix();
+  s.max_tip_age_s = cfg_.max_submission_tip_age_s != 0 ? cfg_.max_submission_tip_age_s
+                                                       : detail::max_submission_tip_age_s(cfg_.network);
+  return detail::submission_refusal(s);
 }
 
 std::size_t Node::outbound_peer_count() const {

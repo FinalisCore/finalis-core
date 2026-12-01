@@ -1,0 +1,69 @@
+# Transaction submission and safe retries
+
+What a send result means, when a retry is safe, and when a node refuses submissions. This applies to
+payments and time locks. The node and shared-client rules are implemented. The rules under "What a
+wallet must do" apply to the wallet, the CLI and validator onboarding, which do not follow them yet
+(U1 in `tests/KNOWN_DEFECTS.md`).
+
+## Results of `broadcast_tx`
+
+| Answer | Meaning |
+|---|---|
+| `accepted: true` | The node took the transaction and can normally pass it on. It is **not final**. |
+| `accepted: false` with `relay_unavailable` or `internal_error`, no answer, or a malformed answer | **Unknown.** The node may hold the transaction, and it can still be finalized. |
+| `accepted: false` with any other code | The node's verdict on these bytes. It says nothing about earlier attempts or other servers. |
+
+`get_tx_status` returning `not_found` proves nothing: that server may be behind or cut off, and
+transactions that are not final are not in its index.
+
+## What a wallet must do
+
+1. Save the exact signed bytes and reserve their inputs **before** the first broadcast.
+2. Retry only with the **same signed bytes**, on any server. They can be finalized at most once.
+3. Keep the transaction and its inputs until it is proven finished. It is finished when:
+   - it is final, or
+   - one of its inputs is final-spent by another transaction, or
+   - it is a time lock whose envelope is not in a block, and its fee coin is proven unspent at a
+     height at or above the unlock height. A block above the unlock height cannot include it.
+
+   The proof's height must not be below the height at which the transaction was made. At a lower
+   height a coin can be missing because it does not exist yet. Once its envelope is included, a time
+   lock's body coins stay reserved until the lock has settled.
+4. Never build from a coin this wallet has already spent in a final transaction. A server that is
+   behind can still list it. A time lock sealed over such a coin is forfeited and loses its bond.
+5. To cancel, spend one of the **same** inputs. At most one of the two can be finalized. Keep both
+   until one is. For a time lock, spending its body coins does not save the bond once the envelope is
+   included.
+6. Ask for explicit confirmation before sending the same amount to the same recipient while an
+   earlier such payment is unfinished.
+7. Treat a send as rejected only if **every** attempt got a verdict against it, and nothing was
+   pending for these bytes before.
+
+A wallet cannot protect against a server that takes a transaction, says it was rejected, and sends it
+on later. Rules 2 and 5 limit the damage: the same bytes, or the same coin, still pay only once.
+
+## When a node refuses submissions
+
+A node refuses a wallet's submission (`SUBMIT_TX`) without looking at the transaction if any of these
+is true:
+
+- a required upgrade has stopped it from signing the next height;
+- the next committee has another member, and the node has no established peer except lightservers;
+- it is above height 0 and its last block is older than the limit: 10 minutes or three block
+  intervals, whichever is longer.
+
+The last rule also covers outdated nodes connected only to each other, nodes that are syncing, and a
+chain that has stopped. The block's own timestamp is used, so a restart does not reset it. Only the
+node's own state counts. A peer's claim to run other rules is unproven, so it could be used to switch
+off honest nodes. Gossip between nodes is not affected.
+
+The reason starts with `node cannot submit: ` and reaches clients as `relay_unavailable`, because the
+node may already hold the transaction from before.
+
+**Limits:**
+- Until its tip is too old, a node connected only to other outdated nodes can still answer
+  `accepted`. A node can also lose its connections just after accepting a transaction. The wallet
+  rules above cover both cases.
+- Lightservers are recognised by the software name they send. A client that sends another name counts
+  as a peer, so the tip-age rule is the backstop.
+- A node whose clock is ahead by more than the limit refuses submissions.

@@ -462,6 +462,54 @@ TEST(test_quorum_wait_logged_only_when_block_overdue) {
   ASSERT_TRUE(!quorum_wait_is_overdue(last - 1, last, min_interval, round_timeout));  // clock behind: never
 }
 
+// U1: a node takes a wallet's transaction only while it can put it on the chain.
+TEST(test_submission_refusal_covers_every_way_to_be_cut_off) {
+  using node::detail::submission_refusal;
+  node::detail::SubmissionState ok;
+  ok.needs_peers = true;
+  ok.network_peers = 1;
+  ok.finalized_height = 100;
+  ok.finalized_timestamp = 1'000'000;
+  ok.now_unix = 1'000'600;
+  ok.max_tip_age_s = 600;
+  ASSERT_EQ(submission_refusal(ok), std::string());
+
+  auto s = ok;
+  s.upgrade_required = true;  // signaled upgrade, whatever else looks fine
+  ASSERT_TRUE(submission_refusal(s).find("upgrade required") != std::string::npos);
+
+  s = ok;
+  s.network_peers = 0;  // only lightservers connected, or nobody
+  ASSERT_TRUE(submission_refusal(s).find("no network connection") != std::string::npos);
+  s.needs_peers = false;  // a lone validator finalizes by itself
+  ASSERT_EQ(submission_refusal(s), std::string());
+
+  s = ok;
+  s.now_unix = 1'000'601;  // connected, but only to nodes as outdated as this one (or it is syncing)
+  ASSERT_TRUE(submission_refusal(s).find("not following the chain") != std::string::npos);
+  s.needs_peers = false;
+  ASSERT_TRUE(!submission_refusal(s).empty());
+
+  s = ok;
+  s.finalized_timestamp = ok.now_unix + 60;  // a block dated ahead of this clock is fresh, not ancient
+  ASSERT_EQ(submission_refusal(s), std::string());
+
+  s = ok;
+  s.finalized_height = 0;  // genesis may be long ago, and no coin exists yet
+  s.finalized_timestamp = 1;
+  ASSERT_EQ(submission_refusal(s), std::string());
+}
+
+TEST(test_max_submission_tip_age_allows_three_block_intervals) {
+  NetworkConfig net = mainnet_network();
+  net.min_block_interval_ms = 100;
+  ASSERT_EQ(node::detail::max_submission_tip_age_s(net), 600u);
+  net.min_block_interval_ms = 180'000;
+  ASSERT_EQ(node::detail::max_submission_tip_age_s(net), 600u);
+  net.min_block_interval_ms = 600'000;
+  ASSERT_EQ(node::detail::max_submission_tip_age_s(net), 1'800u);
+}
+
 TEST(test_quorum_diagnosis_reports_upgrade_required) {
   std::vector<PubKey32> committee(3);
   for (std::size_t i = 0; i < committee.size(); ++i) committee[i].fill(static_cast<std::uint8_t>(0x20 + i));

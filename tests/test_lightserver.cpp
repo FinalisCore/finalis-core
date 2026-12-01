@@ -2018,7 +2018,9 @@ TEST(test_lightserver_broadcast_returns_relay_unavailable_code_when_relay_path_f
   ASSERT_TRUE(resp.find("\"accepted\":false") != std::string::npos);
   ASSERT_TRUE(resp.find("\"error_code\":\"relay_unavailable\"") != std::string::npos);
   // Feedback 2026-11-10: the code stays, a plain-language hint comes with it.
-  ASSERT_TRUE(resp.find("\"hint\":\"temporary: the node is busy") != std::string::npos);
+  // U1: it must not say that the transaction is gone; only the same signed one may be sent again.
+  ASSERT_TRUE(resp.find("\"hint\":\"no answer from the node") != std::string::npos);
+  ASSERT_TRUE(resp.find("send only the same signed transaction again") != std::string::npos);
   ASSERT_TRUE(resp.find("\"retryable\":true") != std::string::npos);
   ASSERT_TRUE(resp.find("\"retry_class\":\"transport\"") != std::string::npos);
 }
@@ -3385,14 +3387,15 @@ namespace {
 
 // A stand-in node for broadcast_tx's relay: answers the handshake only after `handshake_delay_ms`
 // (testnet 2026-11-07: the 1-vCPU .39 node sent VERACK 3.07 s after connect while it applied block
-// 4158), then accepts the submitted transaction. answer=false: never answers at all.
+// 4158), then accepts the submitted transaction. answer=false: never answers at all. verdict=false: takes
+// the transaction and closes without a TX_RESULT.
 struct SlowRelayNode {
   net::SocketHandle listen_fd{net::kInvalidSocket};
   std::uint16_t port{0};
   std::thread th;
   std::atomic<bool> got_submit{false};
 
-  SlowRelayNode(const NetworkConfig& net, std::uint32_t handshake_delay_ms, bool answer) {
+  SlowRelayNode(const NetworkConfig& net, std::uint32_t handshake_delay_ms, bool answer, bool verdict = true) {
     if (!net::ensure_sockets()) throw std::runtime_error("sockets");
     listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     (void)net::set_reuseaddr(listen_fd);
@@ -3407,7 +3410,7 @@ struct SlowRelayNode {
     socklen_t len = sizeof(bound);
     ::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&bound), &len);
     port = ntohs(bound.sin_port);
-    th = std::thread([this, net, handshake_delay_ms, answer]() {
+    th = std::thread([this, net, handshake_delay_ms, answer, verdict]() {
       const auto fd = ::accept(listen_fd, nullptr, nullptr);
       if (!net::valid_socket(fd)) return;
       std::this_thread::sleep_for(std::chrono::milliseconds(handshake_delay_ms));
@@ -3426,6 +3429,7 @@ struct SlowRelayNode {
         if (!f) break;
         if (f->msg_type != p2p::MsgType::SUBMIT_TX) continue;
         got_submit = true;
+        if (!verdict) break;
         auto tx = p2p::de_tx(f->payload);
         p2p::TxResultMsg r;
         if (tx) {
@@ -3500,6 +3504,43 @@ TEST(test_lightserver_relay_gives_up_before_the_client_does) {
   if (secs >= 14.0) throw std::runtime_error("relay took " + std::to_string(secs) + " s");
 }
 
+// U1: the node took the transaction and its answer was lost, so it may hold it. The client must hear
+// "unknown, send the same transaction again", never that nothing was accepted: a new payment from another
+// coin could then pay twice.
+TEST(test_broadcast_without_a_verdict_is_unknown_not_rejected) {
+  SlowRelayNode silent(mainnet_network(), 0, true, false);
+  auto [ls, body] = relay_test_server(unique_test_base("/tmp/finalis_light_relay_no_verdict"), silent.port);
+  const auto resp = ls->handle_rpc_for_test(body);
+  ASSERT_TRUE(silent.got_submit.load());
+  ASSERT_TRUE(resp.find("\"accepted\":false") != std::string::npos);
+  ASSERT_TRUE(resp.find("\"error_code\":\"relay_unavailable\"") != std::string::npos);
+  if (resp.find("accepted nothing") != std::string::npos) throw std::runtime_error("claims nothing was accepted: " + resp);
+  ASSERT_TRUE(resp.find("same signed transaction") != std::string::npos);
+  const auto parsed = lightserver::parse_broadcast_response(resp, nullptr);
+  ASSERT_TRUE(parsed.outcome == lightserver::BroadcastOutcome::Ambiguous);
+  ASSERT_EQ(parsed.error_code, std::string("relay_unavailable"));
+  ASSERT_TRUE(!parsed.error.empty());
+}
+
+// U1: every other rejection is the node's own verdict and stays a rejection.
+TEST(test_broadcast_response_outcomes) {
+  const auto outcome = [](const std::string& result) {
+    return lightserver::parse_broadcast_response(R"({"jsonrpc":"2.0","id":5,"result":)" + result + "}", nullptr).outcome;
+  };
+  ASSERT_TRUE(outcome(R"({"accepted":true,"txid":"00"})") == lightserver::BroadcastOutcome::Sent);
+  ASSERT_TRUE(outcome(R"({"accepted":false,"error_code":"tx_invalid"})") == lightserver::BroadcastOutcome::Rejected);
+  ASSERT_TRUE(outcome(R"({"accepted":false,"error_code":"tx_fee_below_min_relay"})") ==
+              lightserver::BroadcastOutcome::Rejected);
+  ASSERT_TRUE(outcome(R"({"accepted":false,"error_code":"relay_unavailable"})") ==
+              lightserver::BroadcastOutcome::Ambiguous);
+  ASSERT_TRUE(outcome(R"({"accepted":false,"error_code":"internal_error"})") ==
+              lightserver::BroadcastOutcome::Ambiguous);
+  // No verdict at all: a malformed answer proves nothing.
+  ASSERT_TRUE(outcome(R"({"error_code":"tx_invalid"})") == lightserver::BroadcastOutcome::Ambiguous);
+  ASSERT_TRUE(lightserver::parse_broadcast_response("not json", nullptr).outcome ==
+              lightserver::BroadcastOutcome::Ambiguous);
+}
+
 // Feedback 2026-11-10: a wrong default port read like a wallet failure; FINALIS_RPC sets the URL once.
 TEST(test_cli_rpc_url_resolution_and_unreachable_lightserver_error) {
   ASSERT_EQ(lightserver::default_rpc_url(nullptr, 19544), std::string("http://127.0.0.1:19544/rpc"));
@@ -3528,7 +3569,10 @@ TEST(test_broadcast_error_codes_have_plain_language_hints) {
     ASSERT_TRUE(!hint.empty());
     ASSERT_TRUE(hint.find('"') == std::string::npos);
   }
-  ASSERT_TRUE(lightserver::broadcast_error_hint("relay_unavailable").find("safe to send again") != std::string::npos);
+  // U1: the node may hold it, so only the same signed transaction may be sent again.
+  const auto unknown = lightserver::broadcast_error_hint("relay_unavailable");
+  ASSERT_TRUE(unknown.find("accepted nothing") == std::string::npos);
+  ASSERT_TRUE(unknown.find("same signed transaction") != std::string::npos);
   ASSERT_TRUE(lightserver::broadcast_error_hint("no_such_code").empty());
   ASSERT_TRUE(lightserver::broadcast_error_hint("").empty());
 }

@@ -17108,24 +17108,99 @@ void run_outdated_node_must_not_accept(UpgradeKind kind, bool time_lock, const s
 
 }  // namespace
 
-TEST_TAGS(test_outdated_node_must_not_accept_payment_after_signaled_upgrade, "known-defect");
 TEST(test_outdated_node_must_not_accept_payment_after_signaled_upgrade) {
   run_outdated_node_must_not_accept(UpgradeKind::Signaled, false, unique_test_base("/tmp/finalis_it_u1_pay_signaled"));
 }
 
-TEST_TAGS(test_outdated_node_must_not_accept_time_lock_after_signaled_upgrade, "known-defect");
 TEST(test_outdated_node_must_not_accept_time_lock_after_signaled_upgrade) {
   run_outdated_node_must_not_accept(UpgradeKind::Signaled, true, unique_test_base("/tmp/finalis_it_u1_lock_signaled"));
 }
 
-TEST_TAGS(test_outdated_node_must_not_accept_payment_after_fixed_height_upgrade, "known-defect");
 TEST(test_outdated_node_must_not_accept_payment_after_fixed_height_upgrade) {
   run_outdated_node_must_not_accept(UpgradeKind::FixedHeight, false, unique_test_base("/tmp/finalis_it_u1_pay_fixed"));
 }
 
-TEST_TAGS(test_outdated_node_must_not_accept_time_lock_after_fixed_height_upgrade, "known-defect");
 TEST(test_outdated_node_must_not_accept_time_lock_after_fixed_height_upgrade) {
   run_outdated_node_must_not_accept(UpgradeKind::FixedHeight, true, unique_test_base("/tmp/finalis_it_u1_lock_fixed"));
+}
+
+// A cut-off node that took the transaction earlier must not call it accepted when the wallet sends it
+// again, and must not say that it has nothing either.
+TEST(test_outdated_node_gives_no_verdict_on_a_payment_it_already_holds) {
+  for (const auto kind : {UpgradeKind::Signaled, UpgradeKind::FixedHeight}) {
+    auto f = make_outdated_node_fixture(kind, unique_test_base("/tmp/finalis_it_u1_held"));
+    const auto tx = f->payment(0, 1'000'000, outdated_test_recipient(0xA8));
+    ASSERT_TRUE(f->outdated().inject_tx_for_test(tx, true));
+    ASSERT_TRUE(f->outdated().mempool_contains_for_test(tx.txid()));
+    const auto response = f->broadcast(3, tx.serialize());
+    if (broadcast_accepted(response)) throw std::runtime_error("accepted again: " + response);
+    ASSERT_TRUE(lightserver::parse_broadcast_response(response, nullptr).outcome ==
+                lightserver::BroadcastOutcome::Ambiguous);
+    ASSERT_TRUE(response.find("accepted nothing") == std::string::npos);
+  }
+}
+
+// Two outdated nodes connected only to each other, and the updated majority out of reach. Each has an
+// established peer with the same rules, so only the age of the tip shows that they are cut off.
+TEST(test_outdated_nodes_connected_only_to_each_other_do_not_accept) {
+  constexpr std::uint64_t kHeight = 40;
+  constexpr std::uint64_t kMaxTipAgeS = 90;  // above the 60 s a block may be dated ahead
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_u1_island"), 7, 7, MAX_COMMITTEE,
+                              [&](node::NodeConfig& cfg) {
+                                const bool old = cfg.node_id >= 5;
+                                cfg.network.upgrade_signal_activation_height =
+                                    old ? std::numeric_limits<std::uint64_t>::max() : kHeight;
+                                cfg.max_submission_tip_age_s = kMaxTipAgeS;
+                              });
+  auto& nodes = cluster.nodes;
+  const auto keys = node::Node::deterministic_test_keypairs();
+  std::optional<FundedTestWallet> funded;
+  ASSERT_TRUE(wait_for([&]() {
+    for (const auto& n : nodes) {
+      if (n->status().height < kHeight + 2) return false;
+    }
+    funded = find_funded_test_wallet(*nodes[6], keys, 2'000'000, 1);
+    return funded.has_value();
+  }, ci_timeout_seconds(240)));
+  for (std::size_t i : {std::size_t{5}, std::size_t{6}}) {
+    nodes[i]->stop();
+    nodes[i].reset();
+  }
+  for (std::size_t i : {std::size_t{5}, std::size_t{6}}) {
+    nodes[i] = std::make_unique<node::Node>(cluster.configs[i]);
+    ASSERT_TRUE(nodes[i]->init());
+    nodes[i]->start();
+  }
+  ASSERT_TRUE(wait_for([&]() { return nodes[5]->status().established_peers == 1 && nodes[6]->status().established_peers == 1; },
+                       ci_timeout_seconds(90)));
+  const auto stuck = nodes[6]->status().height;
+  ASSERT_TRUE(wait_for([&]() { return nodes[0]->status().height > stuck + 10; }, ci_timeout_seconds(120)));
+
+  const auto& sender = keys[funded->key_index];
+  const auto& coin = funded->utxos.front();
+  std::string err;
+  const auto tx = build_signed_p2pkh_tx_single_input(
+      node_chain_domain(nodes[6]), coin.first, coin.second, Bytes(sender.private_key.begin(), sender.private_key.end()),
+      {TxOut{coin.second.value - 10'000, address::p2pkh_script_pubkey(outdated_test_recipient(0xA9))}}, &err);
+  ASSERT_TRUE(tx.has_value());
+  lightserver::Config lcfg;
+  lcfg.network = cluster.configs[6].network;
+  lcfg.db_path = cluster.configs[6].db_path;
+  lcfg.tx_relay_port = cluster.configs[6].p2p_port;
+  lcfg.admin_socket_path.clear();
+  lightserver::Server ls(lcfg);
+  ASSERT_TRUE(ls.init());
+  // Not a race with the clock: the tip cannot move, and at most 60 s of it can lie ahead.
+  std::this_thread::sleep_for(std::chrono::seconds(kMaxTipAgeS + 65));
+  ASSERT_EQ(nodes[6]->status().height, stuck);
+  ASSERT_EQ(nodes[6]->status().established_peers, 1u);
+  const auto response = ls.handle_rpc_for_test(
+      std::string(R"({"jsonrpc":"2.0","id":1,"method":"broadcast_tx","params":{"tx_hex":")") +
+      hex_encode(tx->serialize()) + R"("}})");
+  std::cout << "outdated-node island response=" << response << "\n";
+  ASSERT_TRUE(!broadcast_accepted(response));
+  ASSERT_TRUE(response.find("not following the chain") != std::string::npos);
+  ASSERT_TRUE(!nodes[6]->mempool_contains_for_test(tx->txid()));
 }
 
 // The payment is unconfirmed and its coin unspent. The same signed bytes sent through an updated node

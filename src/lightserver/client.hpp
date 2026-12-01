@@ -127,8 +127,9 @@ enum class BroadcastOutcome : std::uint8_t {
   Sent = 1,
   // Lightserver returned an explicit rejection result.
   Rejected = 2,
-  // Caller could not trust the RPC result path itself. This is transport or
-  // response ambiguity, not a chain-level verdict.
+  // No verdict: the RPC failed, or the node did not answer (relay_unavailable) or the server
+  // failed (internal_error). The transaction may have been received and can still be finalized, so
+  // only the same signed bytes may be sent again.
   Ambiguous = 3,
 };
 
@@ -226,6 +227,8 @@ std::optional<std::vector<p2p::EndpointAnnouncement>> rpc_get_lightserver_endpoi
 bool probe_announced_endpoint(const p2p::EndpointAnnouncement& a, const Hash32& chain_domain, bool allow_private,
                               std::uint64_t now_unix, std::string* why);
 std::optional<TimedRevealView> rpc_get_timed_reveal(const std::string& rpc_url, const Hash32& timed_txid, std::string* err);
+// The answer to a broadcast_tx request, as rpc_broadcast_tx reads it.
+BroadcastResult parse_broadcast_response(const std::string& body, std::string* err);
 BroadcastResult rpc_broadcast_tx(const std::string& rpc_url, const Bytes& tx_bytes, std::string* err);
 // Admin RPCs: only served on the lightserver admin Unix socket (see default_admin_rpc_url); a TCP
 // endpoint answers them with "method not found".

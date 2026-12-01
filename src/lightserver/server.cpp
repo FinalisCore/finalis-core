@@ -1260,6 +1260,7 @@ std::string node_reject_error_code(const std::string& reason) {
       reason == "timed pool full" || reason == "no canonical state") {
     return "relay_unavailable";
   }
+  if (reason.rfind(p2p::kSubmissionRefusedPrefix, 0) == 0) return "relay_unavailable";
   if (reason == "double spend in mempool") return "tx_conflict_in_mempool";
   if (reason == "fee below min relay fee") return "tx_fee_below_min_relay";
   if (reason == mempool::kMempoolFullNotGoodEnough) return "mempool_full_not_good_enough";
