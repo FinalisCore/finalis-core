@@ -1,8 +1,8 @@
 # Transaction submission and safe retries
 
 What a send result means, when a retry is safe, and when a node refuses submissions. This applies to
-payments and time locks. The node, the shared client, the CLI's wallet commands and the desktop wallet
-follow these rules. `validator-register` does not yet (U1 in `tests/KNOWN_DEFECTS.md`).
+payments, time locks and validator joins. The node, the shared client, the CLI's wallet commands, the
+desktop wallet and `validator-register` follow these rules.
 
 ## Results of `broadcast_tx`
 
@@ -75,6 +75,17 @@ saved, nothing is sent.
   unfinished.
 - A send can finish without being seen final. The history then says to check it before paying again: the
   payment may have gone through.
+
+## Validator joins
+
+A second join that does not conflict with the first can be finalized too. It then stays queued, because
+the key is already registered, and its bond may stay locked. No test covers what happens to that bond.
+
+The `validator_onboarding_start` RPC and the local service that `validator-register` falls back to
+record joins in the same `<key file>.sends` file. While a join is unfinished, only its saved bytes are
+sent again. Time never turns it into a failure. Once its proof of work is too old for any later block, it
+is rebuilt **from the same coins**. Both joins stay recorded until one of those coins is spent. Both paths
+take evidence about the coins from their own node's finalized state.
 
 ## When a node refuses submissions
 

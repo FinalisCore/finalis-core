@@ -46,6 +46,8 @@
 #include "utxo/confidential_tx.hpp"
 #include "utxo/validate.hpp"
 #include "utxo/signing.hpp"
+#include "onboarding/join_sends.hpp"
+#include "wallet/send_flow.hpp"
 #include "wallet/utxo_selection.hpp"
 
 #ifndef _WIN32
@@ -3179,20 +3181,78 @@ std::string Server::handle_rpc_body(const std::string& body, RpcSurface surface)
     };
 
     const auto own_pkh = crypto::h160(Bytes(key->pubkey.begin(), key->pubkey.end()));
-    const auto spendable = wallet::spendable_p2pkh_utxos_for_pubkey_hash(live_db, own_pkh, nullptr);
-    auto selection = wallet::select_deterministic_utxos(spendable, record->required_amount, &err);
-    if (!selection.has_value()) {
+    const auto fail_start = [&](const char* code, const std::string& message) {
       record->state = onboarding::ValidatorOnboardingState::FAILED;
-      record->last_error_code = "selection_failed";
-      record->last_error_message = err;
+      record->last_error_code = code;
+      record->last_error_message = message;
       return make_result(id, onboarding_record_json_for_rpc(cfg_.network, db_, *record));
-    }
+    };
+    // SAFETY: every join is saved before it is sent, in the record that the wallets and the local
+    // onboarding service share. While one can still be finalized, only its own bytes are sent again.
+    auto sends = wallet::PendingSendsFile::open(wallet::pending_sends_path(*key_file), &err);
+    if (sends == nullptr) return fail_start("sends_record_unavailable", err);
+    const auto sends_tip = live_db.get_tip();
+    (void)sends->sends.apply(onboarding::node_coin_evidence(live_db, sends->sends.coins_to_prove()));
+    if (!sends->save(&err)) return fail_start("sends_record_unavailable", err);
+    const auto relay_broadcast = [&](const Bytes& raw) {
+      const auto relay = relay_tx_to_peer(raw);
+      lightserver::BroadcastResult answer;
+      answer.error = relay.detail;
+      if (relay.outcome == TxRelayResult::Outcome::Accepted) {
+        answer.outcome = BroadcastOutcome::Sent;
+      } else {
+        const bool verdict = relay.outcome == TxRelayResult::Outcome::Rejected &&
+                             node_reject_error_code(relay.detail) != "relay_unavailable";
+        answer.error_code = verdict ? "tx_rejected" : "relay_unavailable";
+        answer.outcome = verdict ? BroadcastOutcome::Rejected : BroadcastOutcome::Ambiguous;
+      }
+      return std::vector{answer};
+    };
+    const auto finish_start = [&](const wallet::SendReport& report, const Hash32& join_txid) {
+      record->txid_hex = hex_encode32(join_txid);
+      if (!report.attempted) return fail_start("not_sent", report.error);
+      if (!report.pending) {
+        record->state = onboarding::ValidatorOnboardingState::FAILED;
+        record->last_error_code = "tx_rejected";
+        record->last_error_message = report.answer.error;
+        map_rejoin_policy_error(report.answer.error, &*record);
+        return make_result(id, onboarding_record_json_for_rpc(cfg_.network, db_, *record));
+      }
+      record->state = onboarding::ValidatorOnboardingState::WAITING_FOR_FINALIZATION;
+      record->broadcast_outcome = report.outcome == BroadcastOutcome::Sent
+                                      ? onboarding::ValidatorOnboardingBroadcastOutcome::SENT
+                                      : onboarding::ValidatorOnboardingBroadcastOutcome::AMBIGUOUS;
+      record->broadcast_result = report.answer.error;
+      record->rpc_endpoint = "lightserver";
+      record->last_error_code.clear();
+      record->last_error_message.clear();
+      return make_result(id, onboarding_record_json_for_rpc(cfg_.network, db_, *record));
+    };
+
     std::vector<std::pair<OutPoint, TxOut>> prevs;
-    prevs.reserve(selection->selected.size());
-    for (const auto& utxo : selection->selected) {
-      prevs.push_back({utxo.outpoint, utxo.prevout});
-      record->selected_inputs.push_back(onboarding::ReservedInput{utxo.outpoint, utxo.prevout.value});
+    std::optional<Hash32> replaces;
+    if (const auto* join = onboarding::pending_join(sends->sends, key->pubkey); join != nullptr) {
+      if (!onboarding::join_tx_admission_pow_expired(cfg_.network, live_db, join->raw)) {
+        const Hash32 join_txid = join->txid;
+        for (const auto& c : join->inputs) record->selected_inputs.push_back(onboarding::ReservedInput{c.outpoint, 0});
+        record->selected_inputs_reserved = true;
+        return finish_start(wallet::resend_pending(sends.get(), join_txid, relay_broadcast), join_txid);
+      }
+      // No later block can include it. Its replacement still uses the same coins.
+      replaces = join->txid;
+      for (const auto& c : join->inputs) {
+        const auto out = live_db.get_utxo(c.outpoint);
+        if (!out.has_value()) return fail_start("reserved_input_unavailable", "a coin of the earlier join is spent");
+        prevs.push_back({c.outpoint, *out});
+      }
+    } else {
+      const auto unavailable = sends->sends.unavailable();
+      const auto spendable = wallet::spendable_p2pkh_utxos_for_pubkey_hash(live_db, own_pkh, &unavailable);
+      const auto selection = wallet::select_deterministic_utxos(spendable, record->required_amount, &err);
+      if (!selection.has_value()) return fail_start("selection_failed", err);
+      for (const auto& utxo : selection->selected) prevs.push_back({utxo.outpoint, utxo.prevout});
     }
+    for (const auto& [op, out] : prevs) record->selected_inputs.push_back(onboarding::ReservedInput{op, out.value});
     record->selected_inputs_reserved = true;
     auto own_address = address::decode(key->address);
     if (!own_address.has_value()) {
@@ -3260,22 +3320,8 @@ std::string Server::handle_rpc_body(const std::string& body, RpcSurface surface)
       record->txid_hex = hex_encode32(txid);
       return make_result(id, onboarding_record_json_for_rpc(cfg_.network, db_, *record));
     }
-    if (const auto relay = relay_tx_to_peer(tx_bytes); relay.outcome != TxRelayResult::Outcome::Accepted) {
-      record->state = onboarding::ValidatorOnboardingState::FAILED;
-      record->last_error_code =
-          relay.outcome == TxRelayResult::Outcome::Unavailable ? "relay_unavailable" : "tx_rejected";
-      record->last_error_message = relay.detail;
-      map_rejoin_policy_error(relay.detail, &*record);
-      record->txid_hex = hex_encode32(txid);
-      return make_result(id, onboarding_record_json_for_rpc(cfg_.network, db_, *record));
-    }
-    record->state = onboarding::ValidatorOnboardingState::WAITING_FOR_FINALIZATION;
-    record->txid_hex = hex_encode32(txid);
-    record->broadcast_outcome = onboarding::ValidatorOnboardingBroadcastOutcome::SENT;
-    record->rpc_endpoint = "lightserver";
-    record->last_error_code.clear();
-    record->last_error_message.clear();
-    return make_result(id, onboarding_record_json_for_rpc(cfg_.network, db_, *record));
+    auto join_send = onboarding::join_pending_send(*tx, prevs, key->pubkey, sends_tip ? sends_tip->height : 0);
+    return finish_start(wallet::record_and_send(sends.get(), std::move(join_send), replaces, relay_broadcast), txid);
   }
 
   if (*method == "validate_address") {

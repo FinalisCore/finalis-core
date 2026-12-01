@@ -41,6 +41,7 @@
 #include "storage/snapshot.hpp"
 #include "crypto/smt.hpp"
 #include "utxo/signing.hpp"
+#include "wallet/pending_sends.hpp"
 #include "wallet/confidential_builder.hpp"
 #include "wallet/utxo_selection.hpp"
 
@@ -3037,6 +3038,190 @@ TEST(test_lightserver_validator_onboarding_rpc_start_and_status_support_live_reg
   ASSERT_TRUE(get_status_resp.find("\"validator_registry_status\":\"NOT_REGISTERED\"") != std::string::npos);
   ASSERT_TRUE(get_status_resp.find("\"onboarding_reward_eligible\":true") != std::string::npos);
   ASSERT_TRUE(get_status_resp.find("\"onboarding_reward_score_units\":7") != std::string::npos);
+}
+
+namespace {
+
+struct JoinFixture {
+  std::string base;
+  std::string key_file;
+  std::string passphrase{"pass"};
+  keystore::ValidatorKey key;
+  std::vector<Bytes> relayed;
+  lightserver::TxRelayResult answer{lightserver::TxRelayResult::Outcome::Unavailable, "relay unconfirmed: no verdict from node"};
+  std::unique_ptr<lightserver::Server> server;
+
+  void add_coin(std::uint8_t tag, std::uint64_t value) {
+    storage::DB db;
+    if (!db.open(base)) throw std::runtime_error("join fixture db");
+    OutPoint op{};
+    op.txid.fill(tag);
+    const TxOut out{value, address::p2pkh_script_pubkey(crypto::h160(Bytes(key.pubkey.begin(), key.pubkey.end())))};
+    if (!db.put_utxo(op, out) || !db.put_script_utxo(crypto::sha256(out.script_pubkey), op, out, 1) || !db.flush()) {
+      throw std::runtime_error("join fixture coin");
+    }
+  }
+
+  std::string start() {
+    return server->handle_admin_rpc_for_test(
+        std::string(R"({"jsonrpc":"2.0","id":1,"method":"validator_onboarding_start","params":{"key_file":")") + key_file +
+        R"(","passphrase":")" + passphrase + R"(","fee":10000,"wait_for_sync":true}})");
+  }
+};
+
+std::unique_ptr<JoinFixture> make_join_fixture(const std::string& name, std::uint32_t pow_bits = 0) {
+  auto f = std::make_unique<JoinFixture>();
+  f->base = unique_test_base("/tmp/finalis_light_join_" + name);
+  std::filesystem::remove_all(f->base);
+  std::filesystem::create_directories(f->base + "/keystore");
+  f->key_file = f->base + "/keystore/validator.json";
+  std::string err;
+  if (!keystore::create_validator_keystore(f->key_file, f->passphrase, "mainnet", "sc", std::nullopt, &f->key, &err)) {
+    throw std::runtime_error(err);
+  }
+  storage::DB db;
+  if (!db.open(f->base)) throw std::runtime_error("join fixture db");
+  Hash32 tip_hash{};
+  tip_hash[31] = 0xA5;
+  (void)db.set_tip(storage::TipState{25, tip_hash});
+  storage::NodeRuntimeStatusSnapshot snapshot;
+  snapshot.chain_id_ok = true;
+  snapshot.db_open = true;
+  snapshot.local_finalized_height = 25;
+  snapshot.observed_network_height_known = true;
+  snapshot.observed_network_finalized_height = 25;
+  snapshot.healthy_peer_count = 2;
+  snapshot.established_peer_count = 2;
+  snapshot.next_height_committee_available = true;
+  snapshot.next_height_proposer_available = true;
+  snapshot.registration_ready_preflight = true;
+  snapshot.readiness_stable_samples = 8;
+  snapshot.registration_ready = true;
+  snapshot.captured_at_unix_ms = static_cast<std::uint64_t>(std::time(nullptr)) * 1000ULL;
+  (void)db.put_node_runtime_status_snapshot(snapshot);
+  (void)db.flush();
+  db.close();
+  f->add_coin(0x6B, 500'000'000'000);
+  lightserver::Config cfg;
+  cfg.db_path = f->base;
+  cfg.network.onboarding_admission_pow_difficulty_bits = 0;
+  cfg.network.validator_join_admission_pow_difficulty_bits = pow_bits;
+  auto* raw = f.get();
+  cfg.tx_relay_override = [raw](const Bytes& bytes) {
+    raw->relayed.push_back(bytes);
+    return raw->answer;
+  };
+  f->server = std::make_unique<lightserver::Server>(cfg);
+  if (!f->server->init()) throw std::runtime_error("join fixture server");
+  return f;
+}
+
+}  // namespace
+
+// U1: the node may hold a join it gave no verdict on. A second start must send that same join: a new one
+// from the larger coin could be finalized too and lock a second bond.
+TEST(test_join_without_a_verdict_is_sent_again_unchanged) {
+  auto f = make_join_fixture("resend");
+  const auto first = f->start();
+  ASSERT_EQ(f->relayed.size(), 1u);
+  if (first.find("\"state\":\"failed\"") != std::string::npos) throw std::runtime_error("unknown reported as failed: " + first);
+  ASSERT_TRUE(first.find("\"broadcast_outcome\":\"ambiguous\"") != std::string::npos);
+
+  f->add_coin(0x01, 900'000'000'000);
+  f->answer = {lightserver::TxRelayResult::Outcome::Accepted, ""};
+  const auto second = f->start();
+  ASSERT_EQ(f->relayed.size(), 2u);
+  if (f->relayed[0] != f->relayed[1]) throw std::runtime_error("a second, different join was sent: " + second);
+  ASSERT_EQ(json_string_field(first, "txid_hex"), json_string_field(second, "txid_hex"));
+  ASSERT_TRUE(second.find("\"state\":\"waiting_for_finalization\"") != std::string::npos);
+
+  // A late rejection (e.g. from a node that is behind) does not clear it either.
+  f->answer = {lightserver::TxRelayResult::Outcome::Rejected, "input depends on unconfirmed or missing utxo"};
+  (void)f->start();
+  ASSERT_EQ(f->relayed.size(), 3u);
+  ASSERT_TRUE(f->relayed[2] == f->relayed[0]);
+}
+
+// U1: once its proof of work is too old for any later block, a join is rebuilt, but from the same coins.
+// Both it and the old one stay recorded until a coin is spent, so no third join can avoid them.
+TEST(test_join_rebuilt_after_its_proof_of_work_expires_uses_the_same_coins) {
+  auto f = make_join_fixture("expired", 1);
+  const auto first = f->start();
+  ASSERT_EQ(f->relayed.size(), 1u);
+  (void)f->start();
+  ASSERT_EQ(f->relayed.size(), 2u);
+  ASSERT_TRUE(f->relayed[1] == f->relayed[0]);  // not expired yet: the same bytes
+
+  f->add_coin(0x01, 900'000'000'000);
+  {
+    storage::DB db;
+    ASSERT_TRUE(db.open(f->base));
+    Hash32 hash{};
+    for (std::uint64_t h = 1; h <= 200; ++h) {
+      hash[0] = static_cast<std::uint8_t>(h);
+      ASSERT_TRUE(db.set_height_hash(h, hash));
+    }
+    ASSERT_TRUE(db.set_tip(storage::TipState{200, hash}));
+    auto snapshot = db.get_node_runtime_status_snapshot();
+    ASSERT_TRUE(snapshot.has_value());
+    snapshot->local_finalized_height = 200;
+    snapshot->observed_network_finalized_height = 200;
+    snapshot->captured_at_unix_ms = static_cast<std::uint64_t>(std::time(nullptr)) * 1000ULL;
+    ASSERT_TRUE(db.put_node_runtime_status_snapshot(*snapshot));
+    ASSERT_TRUE(db.flush());
+  }
+  const auto rebuilt = f->start();
+  if (f->relayed.size() != 3u) throw std::runtime_error("no rebuilt join: " + rebuilt);
+  ASSERT_TRUE(f->relayed[2] != f->relayed[0]);
+  const auto inputs = [](const Bytes& raw) {
+    std::set<std::pair<Hash32, std::uint32_t>> out;
+    const auto tx = Tx::parse(raw);
+    if (!tx.has_value()) throw std::runtime_error("join does not parse");
+    for (const auto& in : tx->inputs) out.insert({in.prev_txid, in.prev_index});
+    return out;
+  };
+  ASSERT_TRUE(inputs(f->relayed[2]) == inputs(f->relayed[0]));
+
+  // Unexpired again: the rebuilt one is now the join that is sent again.
+  (void)f->start();
+  ASSERT_EQ(f->relayed.size(), 4u);
+  ASSERT_TRUE(f->relayed[3] == f->relayed[2]);
+  std::string err;
+  auto sends = wallet::PendingSendsFile::open(wallet::pending_sends_path(f->key_file), &err);
+  ASSERT_TRUE(sends != nullptr);
+  ASSERT_EQ(sends->sends.pending().size(), 2u);
+}
+
+// U1: finalis-cli uses the local onboarding service when the RPC gives no answer, for example when the reply
+// to a join that was sent is lost.
+TEST(test_local_onboarding_sends_the_join_the_lightserver_already_sent) {
+  auto f = make_join_fixture("fallback");
+  (void)f->start();
+  ASSERT_EQ(f->relayed.size(), 1u);
+  const auto sent = parse_any_tx(f->relayed[0]);
+  ASSERT_TRUE(sent.has_value());
+  f->server.reset();
+  f->add_coin(0x01, 900'000'000'000);
+
+  onboarding::ValidatorOnboardingOptions options;
+  options.network = mainnet_network();
+  options.network.onboarding_admission_pow_difficulty_bits = 0;
+  options.network.validator_join_admission_pow_difficulty_bits = 0;
+  options.key_file = f->key_file;
+  options.passphrase = f->passphrase;
+  options.db_path = f->base;
+  options.rpc_url = "invalid-url";
+  options.fee = 10'000;
+  options.wait_for_sync = true;
+  std::string err;
+  const auto record = onboarding::ValidatorOnboardingService{}.start_or_resume(options, &err);
+  ASSERT_TRUE(record.has_value());
+  if (record->tx_bytes != f->relayed[0]) {
+    throw std::runtime_error("the local service built a different join: state=" +
+                             onboarding::validator_onboarding_state_name(record->state) + " " + record->last_error_code);
+  }
+  ASSERT_EQ(record->txid_hex, hex_encode32(txid_any(*sent)));
+  ASSERT_EQ(record->state, onboarding::ValidatorOnboardingState::WAITING_FOR_FINALIZATION);
 }
 
 // The node creates an unencrypted validator key on testnet, so `finalis-cli --testnet
