@@ -17456,3 +17456,283 @@ TEST(test_outdated_node_time_lock_same_bytes_work_before_the_unlock_height) {
   ASSERT_TRUE(f->advance_chain(8));
   ASSERT_EQ(f->received(to), f->coins[1].second.value - 500);
 }
+
+// U1, the real finalis-cli binary against a live node and its lightservers.
+namespace {
+
+struct CliRun {
+  int exit_code{-1};
+  std::string out;  // stdout and stderr
+
+  // Every value of `key=` at the start of a line.
+  std::vector<std::string> values(const std::string& key) const {
+    std::vector<std::string> found;
+    std::istringstream in(out);
+    for (std::string line; std::getline(in, line);) {
+      if (line.rfind(key + "=", 0) == 0) found.push_back(line.substr(key.size() + 1));
+    }
+    return found;
+  }
+  std::string value(const std::string& key) const {
+    const auto all = values(key);
+    if (all.empty()) throw std::runtime_error("no " + key + "= in: " + out);
+    return all.front();
+  }
+};
+
+struct CliFixture {
+  node::NodeConfig cfg;
+  std::unique_ptr<node::Node> node;
+  keystore::ValidatorKey key;
+  std::vector<std::unique_ptr<lightserver::Server>> servers;
+
+  ~CliFixture() {
+    for (auto& s : servers) s->stop();
+    if (node) node->stop();
+  }
+
+  CliRun run(const std::string& args) const {
+    const auto cli = std::filesystem::read_symlink("/proc/self/exe").parent_path() / "finalis-cli";
+    if (!std::filesystem::exists(cli)) throw std::runtime_error("finalis-cli is missing next to finalis-tests");
+    const std::string cmd = "HOME='" + cfg.db_path + "-home' '" + cli.string() + "' " + args + " --file '" +
+                            cfg.validator_key_file + "' --pass test-pass 2>&1";
+    CliRun r;
+    FILE* p = ::popen(cmd.c_str(), "r");
+    if (p == nullptr) throw std::runtime_error("popen");
+    char buf[512];
+    while (::fgets(buf, sizeof(buf), p) != nullptr) r.out += buf;
+    const int rc = ::pclose(p);
+    r.exit_code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+    return r;
+  }
+
+  // A lightserver over `db_path` that relays to `relay_port`; returns its URL.
+  std::string serve(const std::string& db_path, std::uint16_t relay_port) {
+    lightserver::Config lcfg;
+    lcfg.network = cfg.network;
+    lcfg.db_path = db_path;
+    lcfg.bind_ip = "127.0.0.1";
+    lcfg.port = 0;
+    lcfg.tx_relay_port = relay_port;
+    lcfg.admin_socket_path.clear();
+    servers.push_back(std::make_unique<lightserver::Server>(lcfg));
+    if (!servers.back()->init() || !servers.back()->start()) throw std::runtime_error("lightserver start failed");
+    return "http://127.0.0.1:" + std::to_string(servers.back()->bound_port()) + "/rpc";
+  }
+
+  bool final(const std::string& txid_hex) const {
+    const auto raw = hex_decode(txid_hex);
+    if (!raw || raw->size() != 32) throw std::runtime_error("bad txid " + txid_hex);
+    Hash32 txid{};
+    std::copy(raw->begin(), raw->end(), txid.begin());
+    bool found = false;
+    const bool read = wait_for([&]() {
+      storage::DB db;
+      if (!db.open_readonly(cfg.db_path)) return false;
+      found = db.get_tx_index(txid).has_value();
+      return true;
+    }, ci_timeout_seconds(30));
+    if (!read) throw std::runtime_error("cannot read the node's database");
+    return found;
+  }
+
+  std::uint64_t received(const std::array<std::uint8_t, 20>& pkh) const {
+    std::uint64_t total = 0;
+    for (const auto& [op, out] : node->find_utxos_by_pubkey_hash_for_test(pkh)) total += out.value;
+    return total;
+  }
+};
+
+// One validator whose wallet holds at least three coins.
+std::unique_ptr<CliFixture> make_cli_fixture(const std::string& base) {
+  auto f = std::make_unique<CliFixture>();
+  auto& cfg = f->cfg;
+  cfg.allow_unencrypted_keystore = true;  // test fixture: no passphrase
+  cfg.node_id = 0;
+  cfg.max_committee = 1;
+  cfg.dns_seeds = false;
+  cfg.network.default_seeds.clear();
+  cfg.outbound_target = 0;
+  cfg.network.min_block_interval_ms = 100;
+  cfg.network.round_timeout_ms = 200;
+  cfg.p2p_port = reserve_test_port();
+  cfg.db_path = base + "/node0";
+  cfg.genesis_path = base + "/genesis.json";
+  cfg.allow_unsafe_genesis_override = true;
+  cfg.validator_key_file = cfg.db_path + "/keystore/validator.json";
+  cfg.validator_passphrase = "test-pass";
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  if (cfg.p2p_port == 0 || !write_mainnet_genesis_file(cfg.genesis_path, 1)) throw std::runtime_error("cli fixture setup");
+  std::string err;
+  if (!keystore::create_validator_keystore(cfg.validator_key_file, cfg.validator_passphrase, "mainnet", "sc",
+                                           deterministic_seed_for_node_id(0), &f->key, &err)) {
+    throw std::runtime_error(err);
+  }
+  if (!restart_single_node_with_seeded_certified_ingress(cfg, {}, &f->node)) throw std::runtime_error("node start");
+  const auto pkh = crypto::h160(Bytes(f->key.pubkey.begin(), f->key.pubkey.end()));
+  if (!wait_for([&]() { return f->node->find_utxos_by_pubkey_hash_for_test(pkh).size() >= 3; }, ci_timeout_seconds(240))) {
+    throw std::runtime_error("wallet never had three coins");
+  }
+  return f;
+}
+
+std::string cli_test_address(std::uint8_t fill) {
+  std::array<std::uint8_t, 20> pkh{};
+  pkh.fill(fill);
+  const auto address = address::encode_p2pkh("sc", pkh);
+  if (!address.has_value()) throw std::runtime_error("address");
+  return *address;
+}
+
+}  // namespace
+
+// A server that is behind still lists a coin this wallet has already spent in a final payment. The
+// command must plan with the wallet's other coins. A time lock sealed over the spent one is included,
+// cannot open ("missing utxo") and loses its bond.
+static void run_cli_lagging_server(const std::string& command, const std::string& base) {
+  auto f = make_cli_fixture(base);
+  ASSERT_TRUE(f->node->pause_proposals_for_test(true));
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  const std::string frozen = f->cfg.db_path + "-frozen";
+  std::filesystem::copy(f->cfg.db_path, frozen, std::filesystem::copy_options::recursive);
+  ASSERT_TRUE(f->node->pause_proposals_for_test(false));
+  const auto live = f->serve(f->cfg.db_path, f->cfg.p2p_port);
+  const auto lagging = f->serve(frozen, f->cfg.p2p_port);
+
+  const auto sent = f->run("send --to " + cli_test_address(0xB1) + " --amount-units 1000000 --rpc " + live);
+  if (sent.exit_code != 0) throw std::runtime_error("send: " + sent.out);
+  const auto txid = sent.value("txid");
+  ASSERT_TRUE(wait_for([&]() { return f->final(txid); }, ci_timeout_seconds(60)));
+  // The payment is finished, so nothing but the memory of the spent coin protects it now.
+  const auto listing = f->run("pending_sends --rpc " + live);
+  const auto used = sent.values("input");
+  ASSERT_EQ(used.size(), 1u);
+
+  const auto next = f->run(command + " --to " + cli_test_address(0xB2) + " --rpc " + lagging);
+  std::cout << "cli lagging exit=" << next.exit_code << " " << command << "\n" << next.out;
+  std::size_t coins = 0;
+  for (const char* field : {"input", "fee_input", "body_input"}) {
+    for (const auto& coin : next.values(field)) {
+      ++coins;
+      if (coin == used.front()) throw std::runtime_error("reuses the spent coin as " + std::string(field) + "=" + coin);
+    }
+  }
+  ASSERT_TRUE(coins > 0);  // it planned with the other coins
+  if (listing.value("pending") != "0") throw std::runtime_error("the final payment is still pending: " + listing.out);
+}
+
+TEST(test_cli_send_does_not_reuse_a_spent_coin_a_lagging_server_lists) {
+  run_cli_lagging_server("send --amount-units 1000001", unique_test_base("/tmp/finalis_it_cli_lagging_send"));
+}
+
+TEST(test_cli_timed_send_does_not_reuse_a_spent_coin_a_lagging_server_lists) {
+  run_cli_lagging_server("timed_send --amount-units 1000002 --delay 3",
+                         unique_test_base("/tmp/finalis_it_cli_lagging_timed"));
+}
+
+// No answer to a payment (its server cannot reach the node). Sending it again must not build a second one,
+// another payment must not use its coins, and a resend must send the same bytes: it is paid once.
+TEST(test_cli_unknown_result_is_kept_and_the_same_payment_is_not_made_twice) {
+  auto f = make_cli_fixture(unique_test_base("/tmp/finalis_it_cli_unknown"));
+  const auto live = f->serve(f->cfg.db_path, f->cfg.p2p_port);
+  const auto cut_off = f->serve(f->cfg.db_path, 1);  // nothing listens on port 1
+  std::array<std::uint8_t, 20> to{};
+  to.fill(0xB3);
+  const std::string pay = "send --to " + cli_test_address(0xB3) + " --amount-units 1000000 --rpc ";
+
+  const auto first = f->run(pay + cut_off);
+  ASSERT_EQ(first.value("accepted"), std::string("unknown"));
+  const auto txid = first.value("txid");
+  const auto coin = first.value("input");
+
+  const auto again = f->run(pay + live);
+  if (again.exit_code == 0 || !again.values("txid").empty()) throw std::runtime_error("paid again: " + again.out);
+  ASSERT_TRUE(again.out.find(txid) != std::string::npos);         // says which payment is unfinished
+  ASSERT_TRUE(again.out.find("resend_pending") != std::string::npos);  // and what to do
+
+  const auto other = f->run("send --to " + cli_test_address(0xB4) + " --amount-units 2000000 --rpc " + live);
+  if (other.exit_code != 0) throw std::runtime_error("other payment: " + other.out);
+  for (const auto& input : other.values("input")) ASSERT_TRUE(input != coin);
+  const auto other_txid = other.value("txid");
+  ASSERT_TRUE(wait_for([&]() { return f->final(other_txid); }, ci_timeout_seconds(60)));
+  ASSERT_TRUE(!f->final(txid));
+
+  const auto resent = f->run("resend_pending --txid " + txid + " --rpc " + live);
+  ASSERT_EQ(resent.value("txid"), txid);
+  ASSERT_EQ(resent.value("accepted"), std::string("yes"));
+  ASSERT_TRUE(wait_for([&]() { return f->final(txid); }, ci_timeout_seconds(60)));
+  const auto tip = f->node->status().height;
+  ASSERT_TRUE(wait_for([&]() { return f->node->status().height >= tip + 10; }, ci_timeout_seconds(60)));
+  ASSERT_EQ(f->received(to), 1'000'000u);
+
+  // Once it is finished, the same payment is an ordinary new one.
+  const auto later = f->run(pay + live);
+  if (later.exit_code != 0) throw std::runtime_error("later payment: " + later.out);
+}
+
+// Cancelling spends the same coin, so the cancelled payment can never be finalized, even if its bytes turn
+// up later. Both stay recorded until one is final.
+TEST(test_cli_cancel_pending_spends_the_same_coin_and_the_payment_never_goes_through) {
+  auto f = make_cli_fixture(unique_test_base("/tmp/finalis_it_cli_cancel"));
+  const auto live = f->serve(f->cfg.db_path, f->cfg.p2p_port);
+  const auto cut_off = f->serve(f->cfg.db_path, 1);
+  std::array<std::uint8_t, 20> to{};
+  to.fill(0xB5);
+  const std::string pay = "send --to " + cli_test_address(0xB5) + " --amount-units 1000000 --rpc ";
+  const auto first = f->run(pay + cut_off);
+  ASSERT_EQ(first.value("accepted"), std::string("unknown"));
+  const auto txid = first.value("txid");
+
+  const auto cancel = f->run("cancel_pending --txid " + txid + " --rpc " + live);
+  if (cancel.exit_code != 0) throw std::runtime_error("cancel: " + cancel.out);
+  ASSERT_EQ(cancel.value("cancels"), txid);
+  const auto cancel_txid = cancel.value("txid");
+  ASSERT_TRUE(cancel_txid != txid);
+  ASSERT_TRUE(wait_for([&]() { return f->final(cancel_txid); }, ci_timeout_seconds(60)));
+
+  const auto late = f->run("resend_pending --txid " + txid + " --rpc " + live);
+  ASSERT_TRUE(late.exit_code != 0);
+  ASSERT_EQ(f->run("pending_sends --rpc " + live).value("pending"), std::string("0"));
+  const auto tip = f->node->status().height;
+  ASSERT_TRUE(wait_for([&]() { return f->node->status().height >= tip + 10; }, ci_timeout_seconds(60)));
+  ASSERT_TRUE(!f->final(txid));
+  ASSERT_EQ(f->received(to), 0u);
+  ASSERT_TRUE(f->run("cancel_pending --txid " + txid + " --rpc " + live).exit_code != 0);  // finished
+}
+
+// A second payment needs an explicit flag, a repeated --max is a second payment whatever its amount, and a
+// damaged record stops every send instead of forgetting what may have been sent.
+TEST(test_cli_second_payment_needs_a_flag_and_a_damaged_record_stops_sends) {
+  auto f = make_cli_fixture(unique_test_base("/tmp/finalis_it_cli_flags"));
+  const auto live = f->serve(f->cfg.db_path, f->cfg.p2p_port);
+  const auto cut_off = f->serve(f->cfg.db_path, 1);
+  const std::string to = " --to " + cli_test_address(0xB6);
+  const auto first = f->run("send" + to + " --amount-units 1000000 --rpc " + cut_off);
+  ASSERT_EQ(first.value("accepted"), std::string("unknown"));
+
+  for (const std::string& command : std::vector<std::string>{
+           "send" + to + " --amount-units 1000000", "send" + to + " --max",
+           "lock_send" + to + " --amount-units 1000000 --lock-blocks 50",
+           "timed_send" + to + " --amount-units 1000000 --delay 3"}) {
+    const auto r = f->run(command + " --rpc " + live);
+    if (r.exit_code == 0 || r.out.find("pending_txid=" + first.value("txid")) == std::string::npos) {
+      throw std::runtime_error(command + " was not stopped: " + r.out);
+    }
+  }
+  const auto second = f->run("send" + to + " --amount-units 1000000 --new-payment --rpc " + live);
+  if (second.exit_code != 0) throw std::runtime_error("--new-payment: " + second.out);
+  for (const auto& input : second.values("input")) ASSERT_TRUE(input != first.value("input"));
+
+  const std::string record = std::filesystem::weakly_canonical(f->cfg.validator_key_file).string() + ".sends";
+  ASSERT_TRUE(std::filesystem::exists(record));
+  std::filesystem::resize_file(record, std::filesystem::file_size(record) - 1);
+  const std::string resend = "resend_pending --txid " + first.value("txid");
+  for (const std::string& command :
+       std::vector<std::string>{"send" + to + " --amount-units 7 --new-payment", resend, "cancel_pending --txid " + first.value("txid")}) {
+    const auto r = f->run(command + " --rpc " + live);
+    if (r.exit_code == 0 || r.out.find("damaged") == std::string::npos || !r.values("accepted").empty()) {
+      throw std::runtime_error(command + " did not stop on a damaged record: " + r.out);
+    }
+  }
+}

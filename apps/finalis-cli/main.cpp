@@ -61,6 +61,8 @@
 #include "wallet/amount.hpp"
 #include "wallet/light_verifier.hpp"
 #include "wallet/utxo_selection.hpp"
+#include "wallet/pending_sends.hpp"
+#include "wallet/send_flow.hpp"
 #include "wallet/verified_balance.hpp"
 
 namespace {
@@ -764,6 +766,137 @@ std::optional<std::vector<finalis::lightserver::UtxoView>> proven_rpc_utxos(cons
     proven.push_back(finalis::lightserver::UtxoView{c.outpoint.txid, c.outpoint.index, c.value, c.height, c.script_pubkey});
   }
   return proven;
+}
+
+using CoinList = std::vector<std::pair<finalis::OutPoint, finalis::TxOut>>;
+
+// The record of this key's sends, next to the key file, so every command that spends with the key shares
+// it. nullptr (after saying why) if it cannot be used: without it a payment could be made twice.
+std::unique_ptr<finalis::wallet::PendingSendsFile> open_pending_sends(const std::string& key_file) {
+  std::error_code ec;
+  auto path = std::filesystem::weakly_canonical(key_file, ec);
+  if (ec) path = key_file;
+  std::string err;
+  auto file = finalis::wallet::PendingSendsFile::open(path.string() + ".sends", &err);
+  if (file == nullptr) std::cerr << "nothing was sent: " << err << "\n";
+  return file;
+}
+
+// The wallet's coins as `rpc_url` lists them, after applying what can be proven about the pending sends.
+struct WalletCoins {
+  std::vector<finalis::lightserver::UtxoView> all;
+  std::vector<finalis::lightserver::UtxoView> usable;  // without reserved and already spent ones
+  std::uint64_t min_proof_height{0};                   // for a transaction built from these coins
+};
+
+std::optional<WalletCoins> load_wallet_coins(finalis::wallet::PendingSendsFile* sends, const std::string& rpc_url,
+                                             const finalis::Hash32& scripthash, std::string* err) {
+  const auto before = finalis::lightserver::rpc_get_status(rpc_url, err);
+  if (!before.has_value()) return std::nullopt;
+  auto listed = proven_rpc_utxos(rpc_url, scripthash, err);
+  if (!listed.has_value()) return std::nullopt;
+  const auto after = finalis::lightserver::rpc_get_status(rpc_url, err);
+  if (!after.has_value()) return std::nullopt;
+
+  if (const auto coins = sends->sends.coins_to_prove(); !coins.empty()) {
+    finalis::wallet::CoinEvidenceMap evidence;
+    std::string verr;
+    if (auto verifier = finalis::wallet::LightVerifier::for_network(cli_network(), &verr); verifier.has_value()) {
+      if (std::ifstream in(light_verifier_state_path(), std::ios::binary); in) {
+        (void)verifier->load(finalis::Bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+      }
+      evidence = finalis::wallet::prove_coins(&*verifier, rpc_url, coins, &verr);
+    } else {
+      std::set<finalis::OutPoint> have;
+      for (const auto& u : *listed) have.insert(finalis::OutPoint{u.txid, u.vout});
+      evidence = finalis::wallet::listed_evidence(coins, have, before->tip_height);
+    }
+    (void)sends->sends.apply(evidence);
+    if (!sends->save(err)) return std::nullopt;
+  }
+
+  WalletCoins out;
+  out.min_proof_height = std::max(before->tip_height, after->tip_height);
+  const auto unavailable = sends->sends.unavailable();
+  for (const auto& u : *listed) {
+    if (!unavailable.contains(finalis::OutPoint{u.txid, u.vout})) out.usable.push_back(u);
+  }
+  out.all = std::move(*listed);
+  return out;
+}
+
+std::vector<finalis::wallet::PendingCoin> pending_coins(const CoinList& coins) {
+  std::vector<finalis::wallet::PendingCoin> out;
+  out.reserve(coins.size());
+  for (const auto& [op, prev] : coins) {
+    out.push_back({op, finalis::wallet::transparent_utxo_leaf(prev.value, prev.script_pubkey)});
+  }
+  return out;
+}
+
+finalis::wallet::PendingSend pending_send(const finalis::Hash32& txid, finalis::Bytes raw, const CoinList& coins,
+                                          std::uint64_t min_proof_height) {
+  finalis::wallet::PendingSend p;
+  p.txid = txid;
+  p.raw = std::move(raw);
+  p.inputs = pending_coins(coins);
+  p.min_proof_height = min_proof_height;
+  p.created_unix_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     std::chrono::system_clock::now().time_since_epoch())
+                                                     .count());
+  return p;
+}
+
+// False (after explaining) if the same payment is unfinished and --new-payment was not given. No `amount`
+// (--max): any unfinished payment to this address counts, since a repeat would send a different amount.
+bool allow_payment(const finalis::wallet::PendingSends& sends, const std::string& to,
+                   std::optional<std::uint64_t> amount, bool new_payment) {
+  const finalis::wallet::PendingSend* same = amount.has_value() ? sends.same_payment(to, *amount) : nullptr;
+  if (!amount.has_value()) {
+    for (const auto& p : sends.pending()) {
+      if (p.recipient == to) same = &p;
+    }
+  }
+  if (same == nullptr || new_payment) return true;
+  std::cerr << "nothing was sent: " << (amount.has_value() ? "a payment of this amount" : "a payment")
+            << " to this address is unfinished and may still go through\n"
+            << "pending_txid=" << finalis::hex_encode32(same->txid) << "\n"
+            << "to send that same payment again: resend_pending --txid " << finalis::hex_encode32(same->txid) << "\n"
+            << "to try to cancel it: cancel_pending --txid " << finalis::hex_encode32(same->txid) << "\n"
+            << "only to pay a second time on purpose: add --new-payment\n";
+  return false;
+}
+
+finalis::wallet::Broadcaster broadcast_to(const std::string& rpc_url) {
+  return [rpc_url](const finalis::Bytes& raw) {
+    std::string err;
+    return std::vector{finalis::lightserver::rpc_broadcast_tx(rpc_url, raw, &err)};
+  };
+}
+
+// Prints the result of a send; returns the exit code.
+int finish_send(const finalis::wallet::SendReport& report, const finalis::Hash32& txid) {
+  if (!report.attempted) {
+    std::cout << "accepted=no\n";
+    std::cerr << (report.error.find("nothing was sent") == 0 ? "" : "nothing was sent: ") << report.error << "\n";
+    return 1;
+  }
+  if (!report.error.empty()) std::cerr << "warning: " << report.error << "\n";
+  const bool sent = report.outcome == finalis::lightserver::BroadcastOutcome::Sent;
+  if (sent) {
+    std::cout << "accepted=yes\nstatus=accepted_for_relay\n";
+  } else {
+    print_broadcast_rejection(report.answer);
+  }
+  if (report.pending) {
+    std::cout << "pending=yes\n";
+    print_submitted_not_final(txid);
+    if (!sent) {
+      std::cout << "next=resend_pending --txid " << finalis::hex_encode32(txid)
+                << " sends the same transaction again; do not make a new payment\n";
+    }
+  }
+  return sent ? 0 : 1;
 }
 
 std::string platform_default_db_path_note() {
@@ -1540,10 +1673,13 @@ void print_user_cli_help(std::ostream& os) {
      << "  finalis-cli balance [--rpc <url>] [--address <addr> | --file <keystore> [--pass <pass>]] [--allow-unverified]  # proven against validator signatures\n"
      << "  finalis-cli getBalance [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--pass <pass>]  # local node DB, no lightserver\n"
      << "  finalis-cli getUTXO [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--pass <pass>]\n"
-     << "  finalis-cli lock_send --to <addr> (--amount <coins> | --amount-units <u64>) (--unlock-height <h> | --lock-blocks <n>) [--inheritance] [--fee <u64>] [--rpc <url>] [--file <keystore>] [--pass <pass>]  # spendable by <addr> only from <h>; --inheritance: you keep spending it, <addr> is the heir from <h>\n"
-     << "  finalis-cli timed_send (--to <addr> (--amount <coins> | --amount-units <u64>) | --data-text <text> | --data-hex <hex>) [--unlock-height <h> | --delay <blocks>] [--bond <u64>] [--prepaid-fee <u64>] [--fee <u64>] [--rpc <url>] [--file <keystore>] [--pass <pass>]  # sealed until <h> is final; past the current epoch: a long lock\n"
+     << "  finalis-cli lock_send --to <addr> (--amount <coins> | --amount-units <u64>) (--unlock-height <h> | --lock-blocks <n>) [--inheritance] [--new-payment] [--fee <u64>] [--rpc <url>] [--file <keystore>] [--pass <pass>]  # spendable by <addr> only from <h>; --inheritance: you keep spending it, <addr> is the heir from <h>\n"
+     << "  finalis-cli timed_send (--to <addr> (--amount <coins> | --amount-units <u64>) | --data-text <text> | --data-hex <hex>) [--unlock-height <h> | --delay <blocks>] [--bond <u64>] [--prepaid-fee <u64>] [--new-payment] [--fee <u64>] [--rpc <url>] [--file <keystore>] [--pass <pass>]  # sealed until <h> is final; past the current epoch: a long lock\n"
      << "  finalis-cli get_timed_reveal --txid <timed txid> [--rpc <url>]  # the data a reveal published\n"
-     << "  finalis-cli send --to <addr> (--amount <coins> | --amount-units <u64> | --max) [--fee <u64>] [--rpc <url>] [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--pass <pass>]\n"
+     << "  finalis-cli pending_sends [--rpc <url>] [--file <keystore>] [--pass <pass>]  # sends that may still be finalized (kept in <keystore>.sends)\n"
+     << "  finalis-cli resend_pending --txid <hex> [--rpc <url>] [--file <keystore>] [--pass <pass>]  # the same signed transaction again: it is paid at most once\n"
+     << "  finalis-cli cancel_pending --txid <hex> [--forfeit-bond] [--fee <u64>] [--rpc <url>] [--file <keystore>] [--pass <pass>]  # spends its coins back to you; done only once that is final\n"
+     << "  finalis-cli send --to <addr> (--amount <coins> | --amount-units <u64> | --max) [--new-payment] [--fee <u64>] [--rpc <url>] [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--pass <pass>]\n"
      << "  finalis-cli onboarding-register [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--validator-file <path>] [--rpc <url>] [--pass <pass>] [--fee <u64>]\n"
      << "  finalis-cli upgrade-status [--rpc <url>]\n"
      << "  finalis-cli reachability [--db ~/.finalis/" << net << "] [--json]  # can other nodes connect in, and what to do if not (exit 0 reachable, 2 waiting, 3 not reachable)\n"
@@ -4062,10 +4198,12 @@ int run_cli(int argc, char** argv) {
     std::uint64_t fee = finalis::DEFAULT_WALLET_SEND_FEE_UNITS;
     bool amount_units_set = false;
     bool send_max = false;
+    bool new_payment = false;
 
     for (int i = 2; i < argc; ++i) {
       std::string a = argv[i];
-      if (a == "--db" && i + 1 < argc) db_path = argv[++i];
+      if (a == "--new-payment") new_payment = true;
+      else if (a == "--db" && i + 1 < argc) db_path = argv[++i];
       else if (a == "--file" && i + 1 < argc) file_path = argv[++i];
       else if (a == "--pass" && i + 1 < argc) passphrase = argv[++i];
       else if (a == "--rpc" && i + 1 < argc) rpc_url = argv[++i];
@@ -4135,11 +4273,14 @@ int run_cli(int argc, char** argv) {
       return 1;
     }
 
-    auto rpc_utxos = proven_rpc_utxos(rpc_url, validated->scripthash, &err);
-    if (!rpc_utxos.has_value()) {
+    const auto sends = open_pending_sends(file_path);
+    if (sends == nullptr) return 1;
+    const auto wallet_coins = load_wallet_coins(sends.get(), rpc_url, validated->scripthash, &err);
+    if (!wallet_coins.has_value()) {
       std::cerr << "send failed to load finalized rpc utxos: " << err << "\n";
       return 1;
     }
+    if (!allow_payment(sends->sends, to_addr, send_max ? std::nullopt : std::optional(amount_units), new_payment)) return 1;
 
     // Height-locked coins count only once the next block may spend them.
     std::uint64_t spend_height = 0;
@@ -4151,8 +4292,8 @@ int run_cli(int argc, char** argv) {
     std::array<std::uint8_t, 20> own_pkh{};
     std::copy(own_decoded->pubkey_hash.begin(), own_decoded->pubkey_hash.end(), own_pkh.begin());
     std::vector<std::pair<finalis::OutPoint, finalis::TxOut>> available_prevs;
-    available_prevs.reserve(rpc_utxos->size());
-    for (const auto& utxo : *rpc_utxos) {
+    available_prevs.reserve(wallet_coins->usable.size());
+    for (const auto& utxo : wallet_coins->usable) {
       if (utxo.value == 0) continue;
       if (!finalis::script_spendable_by(utxo.script_pubkey, own_pkh, spend_height)) continue;
       available_prevs.push_back({finalis::OutPoint{utxo.txid, utxo.vout}, finalis::TxOut{utxo.value, utxo.script_pubkey}});
@@ -4164,7 +4305,11 @@ int run_cli(int argc, char** argv) {
     });
 
     if (available_prevs.empty()) {
-      std::cerr << "send failed: no spendable finalized inputs are currently available on rpc endpoint\n";
+      std::cerr << "send failed: no spendable finalized inputs are currently available on rpc endpoint";
+      if (!sends->sends.pending().empty()) {
+        std::cerr << " (" << sends->sends.pending().size() << " unfinished send(s) hold coins; see pending_sends)";
+      }
+      std::cerr << "\n";
       return 1;
     }
 
@@ -4220,7 +4365,10 @@ int run_cli(int argc, char** argv) {
       fee = required;
     }
 
-    auto result = finalis::lightserver::rpc_broadcast_tx(rpc_url, tx->serialize(), &err);
+    auto record = pending_send(tx->txid(), tx->serialize(), plan->selected_prevs, wallet_coins->min_proof_height);
+    record.recipient = to_addr;
+    record.amount = amount_units;
+    const auto report = finalis::wallet::record_and_send(sends.get(), std::move(record), std::nullopt, broadcast_to(rpc_url));
     std::cout << "db=" << db_path << "\n";
     std::cout << "key_file=" << file_path << "\n";
     std::cout << "address=" << vk.address << "\n";
@@ -4234,16 +4382,137 @@ int run_cli(int argc, char** argv) {
     }
     std::cout << "rpc_url=" << rpc_url << "\n";
     std::cout << "txid=" << finalis::hex_encode32(tx->txid()) << "\n";
+    return finish_send(report, tx->txid());
+  }
 
-    if (result.outcome != finalis::lightserver::BroadcastOutcome::Sent) {
-      print_broadcast_rejection(result);
+  // Sends that may still be finalized: list them, send one again unchanged, or try to cancel one.
+  if (cmd == "pending_sends" || cmd == "resend_pending" || cmd == "cancel_pending") {
+    std::string file_path = default_validator_key_path();
+    std::string passphrase;
+    std::string rpc_url = default_rpc_url();
+    std::string txid_hex;
+    std::uint64_t fee = finalis::DEFAULT_WALLET_SEND_FEE_UNITS;
+    bool forfeit_bond = false;
+    for (int i = 2; i < argc; ++i) {
+      std::string a = argv[i];
+      if (a == "--file" && i + 1 < argc) file_path = argv[++i];
+      else if (a == "--pass" && i + 1 < argc) passphrase = argv[++i];
+      else if (a == "--rpc" && i + 1 < argc) rpc_url = argv[++i];
+      else if (a == "--txid" && i + 1 < argc) txid_hex = argv[++i];
+      else if (a == "--fee" && i + 1 < argc) fee = std::stoull(argv[++i]);
+      else if (a == "--forfeit-bond") forfeit_bond = true;
+    }
+    finalis::Hash32 txid{};
+    if (cmd != "pending_sends") {
+      const auto raw = finalis::hex_decode(txid_hex);
+      if (!raw.has_value() || raw->size() != txid.size()) {
+        std::cerr << "--txid <64 hex characters> is required (see pending_sends)\n";
+        return 1;
+      }
+      std::copy(raw->begin(), raw->end(), txid.begin());
+    }
+    file_path = expand_user(file_path);
+    finalis::keystore::ValidatorKey vk;
+    std::string err;
+    if (!finalis::keystore::load_validator_keystore(file_path, passphrase, &vk, &err)) {
+      std::cerr << cmd << " failed to load key: " << err << "\n";
       return 1;
     }
+    const auto sends = open_pending_sends(file_path);
+    if (sends == nullptr) return 1;
 
-    std::cout << "accepted=yes\n";
-    std::cout << "status=accepted_for_relay\n";
-    print_submitted_not_final(tx->txid());
-    return 0;
+    if (cmd == "resend_pending") {
+      const auto report = finalis::wallet::resend_pending(sends.get(), txid, broadcast_to(rpc_url));
+      std::cout << "txid=" << finalis::hex_encode32(txid) << "\n";
+      return finish_send(report, txid);
+    }
+
+    auto validated = finalis::lightserver::rpc_validate_address(rpc_url, vk.address, &err);
+    std::optional<WalletCoins> wallet_coins;
+    if (validated.has_value() && validated->valid && validated->has_scripthash) {
+      wallet_coins = load_wallet_coins(sends.get(), rpc_url, validated->scripthash, &err);
+    }
+    if (cmd == "pending_sends") {
+      if (!wallet_coins.has_value()) std::cerr << "warning: not checked against the chain: " << err << "\n";
+      std::cout << "pending=" << sends->sends.pending().size() << "\n";
+      for (const auto& p : sends->sends.pending()) {
+        std::cout << "pending_txid=" << finalis::hex_encode32(p.txid) << " amount=" << p.amount
+                  << " recipient=" << (p.recipient.empty() ? "-" : p.recipient)
+                  << " kind=" << (p.unlock_height != 0 ? "time_lock" : "payment");
+        if (p.unlock_height != 0) {
+          std::cout << " unlock_height=" << p.unlock_height << " included_or_replaced=" << (p.inputs_done ? "yes" : "no");
+        }
+        std::cout << "\n";
+      }
+      return 0;
+    }
+
+    // cancel_pending: spends the send's own coins back to this wallet. At most one of the two can be
+    // finalized, and both stay recorded until one is.
+    const auto* target = sends->sends.find(txid);
+    if (target == nullptr) {
+      std::cerr << "cancel_pending: this transaction is not pending (it may be finished)\n";
+      return 1;
+    }
+    const auto own = finalis::address::decode(vk.address);
+    if (!wallet_coins.has_value() || !own.has_value()) {
+      std::cerr << "cancel_pending failed to load the wallet's coins: " << err << "\n";
+      return 1;
+    }
+    if (target->unlock_height != 0 && target->inputs_done && !forfeit_bond) {
+      std::cerr << "cancel_pending: this time lock is in a block (or its fee coin was spent elsewhere). Cancelling it "
+                   "now loses its bond; add --forfeit-bond to do that\n";
+      return 1;
+    }
+    std::set<finalis::OutPoint> wanted;
+    if (!target->inputs_done) {
+      for (const auto& c : target->inputs) wanted.insert(c.outpoint);
+    }
+    if (!target->body_done) {
+      for (const auto& c : target->body_inputs) wanted.insert(c.outpoint);
+    }
+    CoinList coins;
+    std::uint64_t total = 0;
+    for (const auto& u : wallet_coins->all) {
+      if (!wanted.contains(finalis::OutPoint{u.txid, u.vout})) continue;
+      coins.push_back({finalis::OutPoint{u.txid, u.vout}, finalis::TxOut{u.value, u.script_pubkey}});
+      total += u.value;
+    }
+    if (coins.size() != wanted.size()) {
+      std::cerr << "cancel_pending: the server does not list all of its coins; it may just have been finalized\n";
+      return 1;
+    }
+    const auto chain_domain = rpc_chain_domain(rpc_url, &err);
+    const auto status = finalis::lightserver::rpc_get_status(rpc_url, &err);
+    if (!chain_domain.has_value() || !status.has_value()) {
+      std::cerr << "cancel_pending failed to load the chain identity: " << err << "\n";
+      return 1;
+    }
+    std::optional<finalis::Tx> tx;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      if (total <= fee) {
+        std::cerr << "cancel_pending: its coins do not cover the fee\n";
+        return 1;
+      }
+      tx = finalis::build_signed_p2pkh_tx_multi_input(
+          *chain_domain, coins, finalis::Bytes(vk.privkey.begin(), vk.privkey.end()),
+          {finalis::TxOut{total - fee, finalis::address::p2pkh_script_pubkey(own->pubkey_hash)}}, &err);
+      if (!tx.has_value()) {
+        std::cerr << "cancel_pending build failed: " << err << "\n";
+        return 1;
+      }
+      const auto required = finalis::consensus::required_base_fee_units(status->base_fee_per_kib, tx->serialize().size());
+      if (fee >= required) break;
+      fee = required;
+    }
+    const auto report = finalis::wallet::record_and_send(
+        sends.get(), pending_send(tx->txid(), tx->serialize(), coins, wallet_coins->min_proof_height), txid,
+        broadcast_to(rpc_url));
+    std::cout << "cancels=" << finalis::hex_encode32(txid) << "\n";
+    std::cout << "fee=" << fee << "\n";
+    std::cout << "txid=" << finalis::hex_encode32(tx->txid()) << "\n";
+    std::cout << "note=not cancelled until this transaction is final; until then either one can be finalized\n";
+    return finish_send(report, tx->txid());
   }
 
   if (cmd == "lock_send") {
@@ -4260,9 +4529,11 @@ int run_cli(int argc, char** argv) {
     std::optional<std::uint64_t> unlock_height;
     std::optional<std::uint64_t> lock_blocks;
     bool inheritance = false;
+    bool new_payment = false;
     for (int i = 2; i < argc; ++i) {
       std::string a = argv[i];
-      if (a == "--file" && i + 1 < argc) file_path = argv[++i];
+      if (a == "--new-payment") new_payment = true;
+      else if (a == "--file" && i + 1 < argc) file_path = argv[++i];
       else if (a == "--pass" && i + 1 < argc) passphrase = argv[++i];
       else if (a == "--rpc" && i + 1 < argc) rpc_url = argv[++i];
       else if (a == "--to" && i + 1 < argc) to_addr = argv[++i];
@@ -4328,13 +4599,16 @@ int run_cli(int argc, char** argv) {
       std::cerr << "lock_send failed to validate wallet address: " << finalis::lightserver::explain_rpc_error(rpc_url, err) << "\n";
       return 1;
     }
-    auto rpc_utxos = proven_rpc_utxos(rpc_url, validated->scripthash, &err);
-    if (!rpc_utxos.has_value()) {
+    const auto sends = open_pending_sends(file_path);
+    if (sends == nullptr) return 1;
+    const auto wallet_coins = load_wallet_coins(sends.get(), rpc_url, validated->scripthash, &err);
+    if (!wallet_coins.has_value()) {
       std::cerr << "lock_send failed to load utxos: " << err << "\n";
       return 1;
     }
+    if (!allow_payment(sends->sends, to_addr, amount_units, new_payment)) return 1;
     std::vector<std::pair<finalis::OutPoint, finalis::TxOut>> coins;
-    for (const auto& u : *rpc_utxos) {
+    for (const auto& u : wallet_coins->usable) {
       if (u.value > 0 && finalis::script_spendable_by(u.script_pubkey, own_pkh, next_height)) {
         coins.push_back({finalis::OutPoint{u.txid, u.vout}, finalis::TxOut{u.value, u.script_pubkey}});
       }
@@ -4357,7 +4631,10 @@ int run_cli(int argc, char** argv) {
       std::cerr << "lock_send build failed: " << err << "\n";
       return 1;
     }
-    auto result = finalis::lightserver::rpc_broadcast_tx(rpc_url, tx->serialize(), &err);
+    auto record = pending_send(tx->txid(), tx->serialize(), plan->selected_prevs, wallet_coins->min_proof_height);
+    record.recipient = to_addr;
+    record.amount = amount_units;
+    const auto report = finalis::wallet::record_and_send(sends.get(), std::move(record), std::nullopt, broadcast_to(rpc_url));
     std::cout << "address=" << vk.address << "\n";
     std::cout << (inheritance ? "heir=" : "recipient=") << to_addr << "\n";
     std::cout << "form=" << (inheritance ? "inheritance" : "locked") << "\n";
@@ -4366,12 +4643,7 @@ int run_cli(int argc, char** argv) {
     std::cout << "fee=" << plan->applied_fee_units << "\n";
     std::cout << "txid=" << finalis::hex_encode32(tx->txid()) << "\n";
     std::cout << "locked_output=" << finalis::hex_encode32(tx->txid()) << ":0\n";
-    if (result.outcome != finalis::lightserver::BroadcastOutcome::Sent) {
-      print_broadcast_rejection(result);
-      return 1;
-    }
-    std::cout << "accepted=yes\n";
-    return 0;
+    return finish_send(report, tx->txid());
   }
 
   if (cmd == "timed_send") {
@@ -4394,9 +4666,11 @@ int run_cli(int argc, char** argv) {
     std::uint64_t delay = 2;
     bool delay_given = false;
     std::optional<finalis::Bytes> reveal_data;
+    bool new_payment = false;
     for (int i = 2; i < argc; ++i) {
       std::string a = argv[i];
-      if (a == "--file" && i + 1 < argc) file_path = argv[++i];
+      if (a == "--new-payment") new_payment = true;
+      else if (a == "--file" && i + 1 < argc) file_path = argv[++i];
       else if (a == "--pass" && i + 1 < argc) passphrase = argv[++i];
       else if (a == "--rpc" && i + 1 < argc) rpc_url = argv[++i];
       else if (a == "--to" && i + 1 < argc) to_addr = argv[++i];
@@ -4502,13 +4776,16 @@ int run_cli(int argc, char** argv) {
       std::cerr << "timed_send failed to validate wallet address: " << finalis::lightserver::explain_rpc_error(rpc_url, err) << "\n";
       return 1;
     }
-    auto rpc_utxos = proven_rpc_utxos(rpc_url, validated->scripthash, &err);
-    if (!rpc_utxos.has_value()) {
+    const auto sends = open_pending_sends(file_path);
+    if (sends == nullptr) return 1;
+    const auto wallet_coins = load_wallet_coins(sends.get(), rpc_url, validated->scripthash, &err);
+    if (!wallet_coins.has_value()) {
       std::cerr << "timed_send failed to load utxos: " << err << "\n";
       return 1;
     }
+    if (!reveal && !allow_payment(sends->sends, to_addr, amount_units, new_payment)) return 1;
     std::vector<std::pair<finalis::OutPoint, finalis::TxOut>> coins;
-    for (const auto& u : *rpc_utxos) {
+    for (const auto& u : wallet_coins->usable) {
       std::array<std::uint8_t, 20> own_pkh{};
       std::copy(own->pubkey_hash.begin(), own->pubkey_hash.end(), own_pkh.begin());
       // Plain coins only: a height-locked coin is not P2PKH, which a TxTimed fee input must be.
@@ -4576,7 +4853,14 @@ int run_cli(int argc, char** argv) {
                 << timed->body_ciphertext.size() - finalis::kTxTimedBodyTagBytes << " bytes); use fewer inputs\n";
       return 1;
     }
-    auto result = finalis::lightserver::rpc_broadcast_tx(rpc_url, timed->serialize(), &err);
+    auto record = pending_send(timed->txid(), timed->serialize(), {fee_coin}, wallet_coins->min_proof_height);
+    record.body_inputs = pending_coins(plan->selected_prevs);
+    record.unlock_height = unlock;
+    if (!reveal) {
+      record.recipient = to_addr;
+      record.amount = amount_units;
+    }
+    const auto report = finalis::wallet::record_and_send(sends.get(), std::move(record), std::nullopt, broadcast_to(rpc_url));
     std::cout << "address=" << vk.address << "\n";
     if (reveal) {
       std::cout << "reveal_bytes=" << reveal_data->size() << "\n";
@@ -4596,18 +4880,13 @@ int run_cli(int argc, char** argv) {
       std::cout << "body_fee=" << plan->applied_fee_units << "\n";
       std::cout << "body_txid=" << finalis::hex_encode32(body->txid()) << "\n";
     }
-    // To cancel before it opens, spend these back to yourself (build_p2pkh_multi_tx + broadcast_tx); once
-    // the envelope is in a block that forfeits the bond.
+    // cancel_pending spends these (and the fee coin) back to this wallet; once the envelope is in a block
+    // that forfeits the bond.
     for (const auto& [op, _] : plan->selected_prevs) {
       std::cout << "body_input=" << finalis::hex_encode32(op.txid) << ":" << op.index << "\n";
     }
     std::cout << "envelope_bytes=" << timed->serialize().size() << "\n";
-    if (result.outcome != finalis::lightserver::BroadcastOutcome::Sent) {
-      print_broadcast_rejection(result);
-      return 1;
-    }
-    std::cout << "accepted=yes\n";
-    return 0;
+    return finish_send(report, timed->txid());
   }
 
   // The data a timed send's reveal body published (timed_send --data-*), once it has opened.
@@ -4972,10 +5251,28 @@ int run_cli(int argc, char** argv) {
       return 1;
     }
 
+    const auto sends = open_pending_sends(file_path);
+    if (sends == nullptr) return 1;
+    auto validated = finalis::lightserver::rpc_validate_address(rpc_url, funding_key.address, &err);
+    std::optional<WalletCoins> wallet_coins;
+    if (validated.has_value() && validated->valid && validated->has_scripthash) {
+      wallet_coins = load_wallet_coins(sends.get(), rpc_url, validated->scripthash, &err);
+    }
+    if (!wallet_coins.has_value()) {
+      std::cerr << "onboarding-register failed to check unfinished sends: " << err << "\n";
+      return 1;
+    }
+    // The coins come from this node's database, which can be ahead of the server.
+    if (const auto tip = db.get_tip(); tip.has_value()) {
+      wallet_coins->min_proof_height = std::max(wallet_coins->min_proof_height, tip->height);
+    }
+    const auto unavailable = sends->sends.unavailable();
+
     const auto ordered_prevs = finalis::deterministic_largest_first_prevs(available_prevs);
     std::vector<std::pair<finalis::OutPoint, finalis::TxOut>> selected_prevs;
     std::uint64_t selected_units = 0;
     for (const auto& prev : ordered_prevs) {
+      if (unavailable.contains(prev.first)) continue;
       selected_prevs.push_back(prev);
       selected_units += prev.second.value;
       if (selected_units >= fee) break;
@@ -5001,7 +5298,9 @@ int run_cli(int argc, char** argv) {
     }
 
     const std::uint64_t change_units = selected_units - fee;
-    auto result = finalis::lightserver::rpc_broadcast_tx(rpc_url, tx->serialize(), &err);
+    const auto report = finalis::wallet::record_and_send(
+        sends.get(), pending_send(tx->txid(), tx->serialize(), selected_prevs, wallet_coins->min_proof_height),
+        std::nullopt, broadcast_to(rpc_url));
     std::cout << "db=" << db_path << "\n";
     std::cout << "funding_key_file=" << file_path << "\n";
     std::cout << "validator_key_file=" << validator_file_path << "\n";
@@ -5014,15 +5313,7 @@ int run_cli(int argc, char** argv) {
     std::cout << "rpc_url=" << rpc_url << "\n";
     std::cout << "txid=" << finalis::hex_encode32(tx->txid()) << "\n";
 
-    if (result.outcome != finalis::lightserver::BroadcastOutcome::Sent) {
-      print_broadcast_rejection(result);
-      return 1;
-    }
-
-    std::cout << "accepted=yes\n";
-    std::cout << "status=accepted_for_relay\n";
-    print_submitted_not_final(tx->txid());
-    return 0;
+    return finish_send(report, tx->txid());
   }
 
   if (cmd == "wallet_import") {

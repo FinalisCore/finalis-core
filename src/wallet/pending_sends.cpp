@@ -83,6 +83,16 @@ CoinEvidenceMap prove_coins(LightVerifier* verifier, const std::string& rpc_url,
   return out;
 }
 
+CoinEvidenceMap listed_evidence(const std::vector<PendingCoin>& coins, const std::set<OutPoint>& listed,
+                                std::uint64_t tip_height) {
+  CoinEvidenceMap out;
+  for (const auto& c : coins) {
+    out[c.outpoint] =
+        CoinEvidence{listed.contains(c.outpoint) ? UtxoProofStatus::Unspent : UtxoProofStatus::Spent, tip_height};
+  }
+  return out;
+}
+
 lightserver::BroadcastOutcome combine_broadcast_outcomes(const std::vector<lightserver::BroadcastOutcome>& attempts) {
   using lightserver::BroadcastOutcome;
   if (attempts.empty()) return BroadcastOutcome::Ambiguous;

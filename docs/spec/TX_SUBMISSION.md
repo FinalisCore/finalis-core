@@ -1,9 +1,8 @@
 # Transaction submission and safe retries
 
 What a send result means, when a retry is safe, and when a node refuses submissions. This applies to
-payments and time locks. The node and shared-client rules are implemented. The rules under "What a
-wallet must do" apply to the wallet, the CLI and validator onboarding, which do not follow them yet
-(U1 in `tests/KNOWN_DEFECTS.md`).
+payments and time locks. The node, the shared client and the CLI's wallet commands follow these rules.
+The desktop wallet and `validator-register` do not yet (U1 in `tests/KNOWN_DEFECTS.md`).
 
 ## Results of `broadcast_tx`
 
@@ -41,6 +40,23 @@ transactions that are not final are not in its index.
 
 A wallet cannot protect against a server that takes a transaction, says it was rejected, and sends it
 on later. Rules 2 and 5 limit the damage: the same bytes, or the same coin, still pay only once.
+
+## How the CLI does it
+
+`send`, `lock_send`, `timed_send` and `onboarding-register` record every transaction in
+`<key file>.sends` before sending it. All of them share that file, and only one process can use it at a
+time. **Back it up with the key.** A copy of the key used on another computer has its own record, so it
+does not know about these sends. If the file is damaged or cannot be saved, nothing is sent.
+
+- `pending_sends` lists unfinished sends. `resend_pending --txid` sends the saved bytes again.
+- `cancel_pending --txid` spends the same coins back to the wallet. It is done only once that spend is
+  final. For a time lock already in a block it needs `--forfeit-bond`.
+- The same amount to the same address while one is unfinished needs `--new-payment`. `--max` needs it
+  for any unfinished payment to that address.
+- On a network with an embedded genesis, only proofs finish a send. `--allow-unverified` does not
+  change that. Without one, the CLI uses the server's own coin list and tip, as it already does to
+  choose coins.
+- `broadcast_tx` and the `build_*` commands work on raw transactions and use no record.
 
 ## When a node refuses submissions
 

@@ -8,6 +8,7 @@
 
 #include "consensus/frontier_execution.hpp"
 #include "wallet/pending_sends.hpp"
+#include "wallet/send_flow.hpp"
 
 using namespace finalis;
 using namespace finalis::wallet;
@@ -288,4 +289,121 @@ TEST(test_pending_sends_file_is_locked_and_fails_closed_when_damaged) {
   error.clear();
   ASSERT_TRUE(PendingSendsFile::open(path, &error) == nullptr);
   ASSERT_TRUE(error.find("damaged") != std::string::npos);
+}
+
+namespace {
+
+lightserver::BroadcastResult answer(BroadcastOutcome outcome, const std::string& error = {}) {
+  lightserver::BroadcastResult r;
+  r.outcome = outcome;
+  r.error = error;
+  return r;
+}
+
+std::unique_ptr<PendingSendsFile> open_or_throw(const std::string& path) {
+  std::string error;
+  auto f = PendingSendsFile::open(path, &error);
+  if (f == nullptr) throw std::runtime_error(error);
+  return f;
+}
+
+}  // namespace
+
+// The transaction must be on disk when its bytes leave: the process may die before the answer arrives.
+TEST(test_send_is_on_disk_before_its_bytes_leave) {
+  const auto path = fresh_path("order");
+  auto f = open_or_throw(path);
+  bool saved_first = false;
+  const auto r = record_and_send(f.get(), payment(1, {coin(10)}), std::nullopt, [&](const Bytes& raw) {
+    std::ifstream in(path, std::ios::binary);
+    const Bytes data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto on_disk = PendingSends::parse(data);
+    const auto* p = on_disk ? on_disk->find(id(1)) : nullptr;
+    saved_first = p != nullptr && p->raw == raw && on_disk->unavailable().contains(coin_at(10));
+    return std::vector{answer(BroadcastOutcome::Sent)};
+  });
+  ASSERT_TRUE(saved_first);
+  ASSERT_TRUE(r.attempted && r.pending && r.outcome == BroadcastOutcome::Sent && r.error.empty());
+}
+
+TEST(test_send_that_cannot_be_saved_is_never_broadcast) {
+  const auto path = fresh_path("nosave");
+  auto f = open_or_throw(path);
+  std::filesystem::create_directories(path + ".tmp");  // save() cannot write its temporary file
+  bool sent = false;
+  const auto r = record_and_send(f.get(), payment(1, {coin(10)}), std::nullopt, [&](const Bytes&) {
+    sent = true;
+    return std::vector{answer(BroadcastOutcome::Sent)};
+  });
+  ASSERT_TRUE(!sent && !r.attempted && !r.pending);
+  ASSERT_TRUE(r.error.find("nothing was sent") != std::string::npos);
+  ASSERT_TRUE(!unavailable(f->sends, 10));  // its coins are not stuck either
+}
+
+// Server 1 may have taken it and its answer was lost; server 2, behind, refuses it. Dropping it here is
+// the double payment: the next one would use other coins.
+TEST(test_send_unknown_then_rejected_keeps_the_transaction_and_its_coins) {
+  const auto path = fresh_path("failover");
+  {
+    auto f = open_or_throw(path);
+    const auto r = record_and_send(f.get(), payment(1, {coin(10)}), std::nullopt, [](const Bytes&) {
+      return std::vector{answer(BroadcastOutcome::Ambiguous, "no answer"), answer(BroadcastOutcome::Rejected, "missing utxo")};
+    });
+    ASSERT_TRUE(r.attempted && r.pending);
+    ASSERT_TRUE(r.outcome == BroadcastOutcome::Ambiguous);
+    ASSERT_EQ(r.answer.error, std::string("no answer"));
+  }
+  auto f = open_or_throw(path);
+  ASSERT_TRUE(f->sends.find(id(1)) != nullptr && unavailable(f->sends, 10));
+}
+
+TEST(test_send_every_server_rejected_is_dropped_and_its_coins_are_free) {
+  const auto path = fresh_path("rejected");
+  {
+    auto f = open_or_throw(path);
+    const auto r = record_and_send(f.get(), payment(1, {coin(10)}), std::nullopt, [](const Bytes&) {
+      return std::vector{answer(BroadcastOutcome::Rejected, "fee too low"), answer(BroadcastOutcome::Rejected, "fee too low")};
+    });
+    ASSERT_TRUE(r.attempted && !r.pending && r.outcome == BroadcastOutcome::Rejected);
+    ASSERT_EQ(r.answer.error, std::string("fee too low"));
+  }
+  auto f = open_or_throw(path);
+  ASSERT_TRUE(f->sends.pending().empty() && !unavailable(f->sends, 10));
+}
+
+// The answer came, but the disk failed. Memory and disk must agree that it may have been sent.
+TEST(test_send_whose_result_cannot_be_saved_stays_pending) {
+  const auto path = fresh_path("result");
+  {
+    auto f = open_or_throw(path);
+    const auto r = record_and_send(f.get(), payment(1, {coin(10)}), std::nullopt, [&](const Bytes&) {
+      std::filesystem::create_directories(path + ".tmp");
+      return std::vector{answer(BroadcastOutcome::Rejected, "fee too low")};
+    });
+    ASSERT_TRUE(r.attempted && r.pending);
+    ASSERT_TRUE(r.error.find("possibly sent") != std::string::npos);
+    ASSERT_TRUE(unavailable(f->sends, 10));
+    std::filesystem::remove(path + ".tmp");
+  }
+  auto f = open_or_throw(path);
+  ASSERT_TRUE(f->sends.find(id(1)) != nullptr);
+}
+
+TEST(test_resend_uses_the_saved_bytes_and_a_rejection_does_not_drop_it) {
+  const auto path = fresh_path("resend");
+  auto f = open_or_throw(path);
+  std::vector<Bytes> sent;
+  const auto send = [&](BroadcastOutcome outcome) {
+    return [&sent, outcome](const Bytes& raw) {
+      sent.push_back(raw);
+      return std::vector{answer(outcome)};
+    };
+  };
+  (void)record_and_send(f.get(), payment(1, {coin(10)}), std::nullopt, send(BroadcastOutcome::Ambiguous));
+  const auto r = resend_pending(f.get(), id(1), send(BroadcastOutcome::Rejected));
+  ASSERT_TRUE(r.attempted && r.pending);
+  ASSERT_EQ(sent.size(), 2u);
+  ASSERT_TRUE(sent[0] == sent[1]);
+  ASSERT_TRUE(!resend_pending(f.get(), id(7), send(BroadcastOutcome::Sent)).attempted);
+  ASSERT_EQ(sent.size(), 2u);
 }

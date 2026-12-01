@@ -55,6 +55,12 @@ using CoinEvidenceMap = std::map<OutPoint, CoinEvidence>;
 CoinEvidenceMap prove_coins(LightVerifier* verifier, const std::string& rpc_url, const std::vector<PendingCoin>& coins,
                             std::string* error);
 
+// For networks with no genesis to verify against, where a wallet trusts its server's coin list anyway:
+// what that full list says about each coin. `tip_height` must be read before the list, so the evidence
+// never claims a newer height than the list has. Never use it where proofs are possible.
+CoinEvidenceMap listed_evidence(const std::vector<PendingCoin>& coins, const std::set<OutPoint>& listed,
+                                std::uint64_t tip_height);
+
 // The result of one send over several servers: a verdict against it only if every attempt had one.
 lightserver::BroadcastOutcome combine_broadcast_outcomes(const std::vector<lightserver::BroadcastOutcome>& attempts);
 
