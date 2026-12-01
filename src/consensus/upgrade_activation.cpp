@@ -20,6 +20,14 @@ Hash32 upgrade_id(const std::string& name, const Hash32& new_rules_fingerprint) 
   return crypto::sha256(w.take());
 }
 
+Hash32 block_interval_upgrade_id(const NetworkConfig& network) {
+  codec::ByteWriter w;
+  const std::string rule = "timestamp >= parent timestamp + interval";
+  w.varbytes(Bytes(rule.begin(), rule.end()));
+  w.u64le(block_interval_seconds(network));
+  return upgrade_id("block-interval", crypto::sha256(w.take()));
+}
+
 const char* upgrade_signal_reject_name(UpgradeSignalReject r) {
   switch (r) {
     case UpgradeSignalReject::None: return "none";

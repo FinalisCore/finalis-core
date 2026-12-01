@@ -26,8 +26,13 @@ namespace finalis::consensus {
 
 // Transition timestamps are bounded below by the chain (strictly increasing) and above by honest
 // validators, which refuse to prevote one stamped more than this far past their wall clock. A leader
-// does not propose height 1 until genesis time is within this bound.
+// does not propose height 1 until genesis time is within this bound (under the block interval rule,
+// kMaxProposalTimestampLeadS at every height).
 inline constexpr std::uint64_t kMaxTransitionTimestampDriftS = 60;
+
+// Under the block interval rule (B1) an honest leader dates a block at most this far past its wall clock
+// to meet the interval. Below kMaxTransitionTimestampDriftS: the rest is room for slower voter clocks.
+inline constexpr std::uint64_t kMaxProposalTimestampLeadS = 30;
 
 struct CanonicalDerivationConfig {
   NetworkConfig network{};
@@ -113,8 +118,8 @@ struct CanonicalDerivedState {
   FrontierVector finalized_frontier_vector{};
   FrontierLaneRoots finalized_lane_roots{};
   FinalizedIdentity finalized_identity{};
-  // Timestamp (unix seconds) of the finalized tip transition; genesis time at height 0. Each
-  // transition's timestamp must exceed it (frontier-timestamp-not-increasing).
+  // Timestamp (unix seconds) of the finalized tip transition; genesis time at height 0. The next
+  // transition's must pass child_timestamp_valid (frontier-timestamp-not-increasing).
   std::uint64_t finalized_timestamp{0};
   Hash32 last_finality_certificate_hash{};
   UtxoSetV2 utxos;
@@ -443,5 +448,12 @@ void advance_upgrade_records_at_epoch_end(const CanonicalDerivationConfig& cfg, 
 void cancel_unsupported_upgrade_activations(const ValidatorRegistry& validators, std::uint64_t next_epoch_start,
                                             UpgradeRecords* records);
 bool canonical_upgrade_active(const CanonicalDerivedState& state, const Hash32& id, std::uint64_t height);
+// Whether the block interval rule (B1) governs the child of `parent`. Chain data only, never a clock.
+// Never with an interval of one second, where it equals the older rule.
+bool block_interval_rule_active(const NetworkConfig& network, const CanonicalDerivedState& parent);
+// Seconds by which the child of `parent` must be dated after it: block_interval_seconds under the rule, else 1.
+std::uint64_t min_child_timestamp_gap(const NetworkConfig& network, const CanonicalDerivedState& parent);
+// Whether `timestamp` is at least that gap after `parent`'s. With a gap of 1, exactly the older rule.
+bool child_timestamp_valid(const NetworkConfig& network, const CanonicalDerivedState& parent, std::uint64_t timestamp);
 
 }  // namespace finalis::consensus

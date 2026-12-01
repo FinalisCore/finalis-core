@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <filesystem>
+#include <random>
 #include <set>
 #include <stdexcept>
 
@@ -2206,6 +2207,215 @@ TEST(test_frontier_apply_requires_the_block_interval) {
   ASSERT_TRUE(consensus::apply_frontier_record(cfg, parent, record, &out, &err));
   record.transition.timestamp = parent.finalized_timestamp + interval_s - 1;
   ASSERT_TRUE(!consensus::apply_frontier_record(cfg, parent, record, &out, &err));
+}
+
+// A parent at t=1000 and a record on it: with a payment (lane-record validation path) or empty (the
+// path without lane records).
+struct IntervalFixture {
+  consensus::CanonicalDerivationConfig cfg;
+  consensus::CanonicalDerivedState parent;
+  std::vector<Bytes> payment;
+};
+
+IntervalFixture interval_fixture(const consensus::CanonicalDerivationConfig& cfg) {
+  const auto from = key_from_byte(0xA5);
+  const auto to = key_from_byte(0xA6);
+  OutPoint op{};
+  op.txid.fill(0xB5);
+  op.index = 0;
+  const auto prev = p2pkh_out_for_pub(from.public_key, 10'000);
+  IntervalFixture fx{cfg, build_parent_state_with_utxo(cfg, 0, op, prev), {}};
+  fx.parent.finalized_timestamp = 1'000;
+  fx.payment = {raw_signed_spend(op, prev, from, to.public_key, 9'900)};
+  return fx;
+}
+
+// Both validation paths must accept parent + gap, reject anything earlier, and agree with the builder.
+void check_min_gap(const consensus::CanonicalDerivationConfig& cfg, const consensus::CanonicalDerivedState& parent,
+                   const std::vector<Bytes>& payment, std::uint64_t gap) {
+  const std::uint64_t parent_ts = parent.finalized_timestamp;
+  for (const auto& records : {std::vector<Bytes>{}, payment}) {
+    const auto built = make_frontier_record(parent, records, cfg);
+    ASSERT_EQ(built.transition.timestamp, parent_ts + gap);
+    consensus::CanonicalDerivedState out;
+    std::string err;
+    for (const std::uint64_t ts : {parent_ts + gap, parent_ts + gap + 1}) {
+      auto record = built;
+      record.transition.timestamp = ts;
+      if (!consensus::apply_frontier_record(cfg, parent, record, &out, &err)) throw std::runtime_error(err);
+      ASSERT_EQ(out.finalized_timestamp, ts);
+    }
+    for (const std::uint64_t ts : {parent_ts + gap - 1, parent_ts, parent_ts - 1, std::uint64_t{0}}) {
+      auto record = built;
+      record.transition.timestamp = ts;
+      err.clear();
+      ASSERT_TRUE(!consensus::apply_frontier_record(cfg, parent, record, &out, &err));
+      ASSERT_EQ(err, "frontier-timestamp-not-increasing");
+    }
+  }
+}
+
+TEST(test_block_interval_rule_applies_in_both_validation_paths) {
+  auto cfg = test_cfg();
+  cfg.network.block_interval_activation_height = 0;
+  const auto fx = interval_fixture(cfg);
+  check_min_gap(fx.cfg, fx.parent, fx.payment, 180);
+}
+
+// Until it is turned on, the public networks keep the old rule (D10).
+TEST(test_block_interval_rule_is_off_on_public_networks) {
+  for (const auto& net : {mainnet_network(), testnet_network()}) {
+    ASSERT_EQ(net.block_interval_activation_height, std::numeric_limits<std::uint64_t>::max());
+    consensus::CanonicalDerivedState tip;
+    tip.finalized_height = 1'000'000;
+    ASSERT_TRUE(!consensus::block_interval_rule_active(net, tip));
+    ASSERT_EQ(consensus::min_child_timestamp_gap(net, tip), 1u);
+    for (const auto& def : consensus::known_upgrades(net)) ASSERT_TRUE(def.id != consensus::block_interval_upgrade_id(net));
+  }
+  const auto fx = interval_fixture(test_cfg());
+  check_min_gap(fx.cfg, fx.parent, fx.payment, 1);
+}
+
+TEST(test_block_interval_rule_rounds_down_and_keeps_the_old_rule_at_one_second) {
+  for (const auto& [ms, gap] : std::vector<std::pair<std::uint32_t, std::uint64_t>>{
+           {0, 1}, {100, 1}, {1'000, 1}, {1'999, 1}, {2'000, 2}, {5'500, 5}, {180'000, 180}}) {
+    auto cfg = test_cfg();
+    cfg.network.min_block_interval_ms = ms;
+    cfg.network.block_interval_activation_height = 0;
+    ASSERT_EQ(block_interval_seconds(cfg.network), gap);
+    const auto fx = interval_fixture(cfg);
+    check_min_gap(fx.cfg, fx.parent, fx.payment, gap);
+  }
+}
+
+// Last block under the old rule, then the first under the new one, with the parent dated 60 s ahead.
+TEST(test_block_interval_rule_starts_at_its_configured_height) {
+  auto cfg = test_cfg();
+  cfg.network.block_interval_activation_height = 2;
+  const auto fx = interval_fixture(cfg);
+  check_min_gap(fx.cfg, fx.parent, fx.payment, 1);
+  auto last_old = make_frontier_record(fx.parent, {}, cfg);
+  last_old.transition.timestamp = fx.parent.finalized_timestamp + 60;
+  consensus::CanonicalDerivedState next;
+  std::string err;
+  ASSERT_TRUE(consensus::apply_frontier_record(cfg, fx.parent, last_old, &next, &err));
+  ASSERT_EQ(next.finalized_timestamp, 1'060u);
+  check_min_gap(cfg, next, fx.payment, 180);
+}
+
+// Signaled activation: only a locked-in record for this interval's id counts, from its activation height.
+TEST(test_block_interval_rule_starts_by_signaled_activation) {
+  const auto cfg = test_cfg();  // no configured height
+  auto fx = interval_fixture(cfg);
+  consensus::UpgradeRecord rec;
+  rec.first_signal_height = 1;
+  for (const auto& [pub, info] : fx.parent.validators.all()) {
+    rec.signalers.insert(consensus::canonical_operator_id(pub, info));
+  }
+  const auto gap_with = [&](const Hash32& id, consensus::UpgradeState state, std::uint64_t activation) {
+    auto parent = fx.parent;
+    rec.state = state;
+    rec.activation_height = activation;
+    parent.upgrade_records = {{id, rec}};
+    parent.state_commitment = consensus::consensus_state_commitment(cfg, parent);
+    const auto gap = consensus::min_child_timestamp_gap(cfg.network, parent);
+    check_min_gap(cfg, parent, fx.payment, gap);
+    return gap;
+  };
+  using consensus::UpgradeState;
+  const auto id = consensus::block_interval_upgrade_id(cfg.network);
+  ASSERT_EQ(gap_with(id, UpgradeState::Signaling, 0), 1u);  // too little support
+  ASSERT_EQ(gap_with(id, UpgradeState::LockedIn, 2), 1u);   // last old block
+  ASSERT_EQ(gap_with(id, UpgradeState::LockedIn, 1), 180u);  // first new block
+  ASSERT_EQ(gap_with(id, UpgradeState::Active, 1), 180u);
+  auto other = cfg.network;
+  other.min_block_interval_ms = 5'000;
+  ASSERT_TRUE(consensus::block_interval_upgrade_id(other) != id);
+  ASSERT_EQ(gap_with(consensus::block_interval_upgrade_id(other), UpgradeState::Active, 1), 1u);
+}
+
+// Block clock model (BLOCK_INTERVAL_PLAN §2), in seconds. An honest leader waits 180 s from the last
+// finalization, then for its clock check, and its block takes 8 s to finalize. A dishonest one proposes as
+// soon as a voter would accept its block, dated as early as the rule allows, as late as voters accept, or
+// either at random. Clocks of honest leaders and voters are off by up to clock_error. The rule is the
+// real child_timestamp_valid; the model leaves out network delay and failed rounds.
+enum class ModelDating { Early, Late, Mixed };
+
+struct IntervalModelRun {
+  std::vector<std::int64_t> real;  // finalization time per height
+  std::vector<std::int64_t> ts;
+};
+
+IntervalModelRun run_interval_model(bool rule, ModelDating dating, std::int64_t clock_error, bool pauses, unsigned seed,
+                                    std::size_t blocks) {
+  auto net = mainnet_network();
+  if (rule) net.block_interval_activation_height = 0;
+  std::mt19937 rng(seed);
+  consensus::CanonicalDerivedState parent;
+  const std::int64_t start = 1'000'000;
+  parent.finalized_timestamp = static_cast<std::uint64_t>(start);
+  IntervalModelRun out{{start}, {start}};
+  std::int64_t now = start;
+  for (std::size_t h = 1; h <= blocks; ++h) {
+    if (pauses && h % 1'000 == 0) now += 5'760;
+    const auto parent_ts = static_cast<std::int64_t>(parent.finalized_timestamp);
+    const auto earliest = parent_ts + static_cast<std::int64_t>(consensus::min_child_timestamp_gap(net, parent));
+    const std::int64_t voter_ahead = consensus::kMaxTransitionTimestampDriftS + clock_error;
+    std::int64_t ts = earliest;
+    if (rng() % 3 == 0) {
+      now = std::max(now + 1, earliest - voter_ahead);
+      if (dating == ModelDating::Late || (dating == ModelDating::Mixed && rng() % 2 == 0)) {
+        ts = std::max(earliest, now + voter_ahead);
+      }
+    } else {
+      const auto off = static_cast<std::int64_t>(rng() % static_cast<unsigned>(2 * clock_error + 1)) - clock_error;
+      now += 180;
+      if (rule) now = std::max(now, earliest - static_cast<std::int64_t>(consensus::kMaxProposalTimestampLeadS) - off);
+      ts = std::max(earliest, now + off);
+      now += 8;
+    }
+    if (!consensus::child_timestamp_valid(net, parent, static_cast<std::uint64_t>(ts))) {
+      throw std::runtime_error("model built an invalid block");
+    }
+    parent.finalized_height = h;
+    parent.finalized_timestamp = static_cast<std::uint64_t>(ts);
+    out.real.push_back(now);
+    out.ts.push_back(ts);
+  }
+  return out;
+}
+
+// With 1/3 of the leader turns dishonest: the tip never gets more than 60 s plus clock error ahead of real
+// time, and any N blocks take at least N x 180 s less that and less the starting block's own lag. The
+// control (no rule) must show the defect, or the model proves nothing.
+TEST(test_block_interval_model_bounds_how_fast_blocks_can_come) {
+  constexpr std::size_t kBlocks = 20'000;
+  for (const unsigned seed : {1u, 2u, 3u, 4u, 5u}) {
+    const auto old_rule = run_interval_model(false, ModelDating::Early, 0, false, seed, kBlocks);
+    const auto old_avg = (old_rule.real.back() - old_rule.real.front()) / static_cast<std::int64_t>(kBlocks);
+    ASSERT_TRUE(old_avg < 135);
+
+    for (const auto dating : {ModelDating::Early, ModelDating::Late, ModelDating::Mixed}) {
+      for (const std::int64_t clock_error : {std::int64_t{0}, std::int64_t{10}, std::int64_t{25}}) {
+        for (const bool pauses : {false, true}) {
+          const auto run = run_interval_model(true, dating, clock_error, pauses, seed, kBlocks);
+          const std::int64_t ahead = consensus::kMaxTransitionTimestampDriftS + clock_error;
+          for (std::size_t i = 0; i < run.real.size(); ++i) {
+            ASSERT_TRUE(run.ts[i] <= run.real[i] + ahead);
+            const auto n = static_cast<std::int64_t>(i);
+            ASSERT_TRUE(run.real[i] - run.real[0] >= n * 180 - ahead);  // since genesis
+            for (const std::size_t window : {std::size_t{1}, std::size_t{10}, std::size_t{100}, std::size_t{3'360}}) {
+              if (i + window >= run.real.size()) continue;
+              ASSERT_TRUE(run.real[i + window] - run.real[i] >=
+                          static_cast<std::int64_t>(window) * 180 - ahead - (run.real[i] - run.ts[i]));
+            }
+          }
+          // It also keeps going: late dating costs time, but a bounded amount per block.
+          ASSERT_TRUE((run.real.back() - run.real.front()) / static_cast<std::int64_t>(kBlocks) < 260);
+        }
+      }
+    }
+  }
 }
 
 TEST(test_checkpoint_derivation_ignores_below_difficulty_ticket_hashes) {

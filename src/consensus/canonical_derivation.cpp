@@ -1177,8 +1177,9 @@ bool populate_frontier_transition_metadata(const CanonicalDerivationConfig& cfg,
   // height-0 block-artifact genesis can seed the first frontier transition.
   transition->prev_finalized_hash = prev.finalized_identity.id;
   transition->prev_finality_link_hash = prev.last_finality_certificate_hash;
-  // Timestamps strictly increase; a proposer sets its wall clock before this and keeps it if later.
-  transition->timestamp = std::max(transition->timestamp, prev.finalized_timestamp + 1);
+  // The earliest valid timestamp; a proposer sets its wall clock before this and keeps it if later.
+  transition->timestamp =
+      std::max(transition->timestamp, prev.finalized_timestamp + min_child_timestamp_gap(cfg.network, prev));
   transition->height = height;
   transition->round = round;
   transition->leader_pubkey = leader_pubkey;
@@ -1595,7 +1596,7 @@ bool verify_frontier_record_against_state(const CanonicalDerivationConfig& cfg, 
       if (error) *error = "frontier-prev-finality-link-mismatch";
       return false;
     }
-    if (record.transition.timestamp <= prev.finalized_timestamp) {
+    if (!child_timestamp_valid(cfg.network, prev, record.transition.timestamp)) {
       if (error) *error = "frontier-timestamp-not-increasing";
       return false;
     }
@@ -1759,7 +1760,7 @@ bool verify_frontier_record_against_state(const CanonicalDerivationConfig& cfg, 
     if (error) *error = "frontier-prev-finality-link-mismatch";
     return false;
   }
-  if (record.transition.timestamp <= prev.finalized_timestamp) {
+  if (!child_timestamp_valid(cfg.network, prev, record.transition.timestamp)) {
     if (error) *error = "frontier-timestamp-not-increasing";
     return false;
   }
@@ -3124,6 +3125,22 @@ void cancel_unsupported_upgrade_activations(const ValidatorRegistry& validators,
 bool canonical_upgrade_active(const CanonicalDerivedState& state, const Hash32& id, std::uint64_t height) {
   const auto it = state.upgrade_records.find(id);
   return it != state.upgrade_records.end() && upgrade_active(it->second, height);
+}
+
+bool block_interval_rule_active(const NetworkConfig& network, const CanonicalDerivedState& parent) {
+  if (block_interval_seconds(network) <= 1) return false;  // same as the older rule
+  const auto height = parent.finalized_height + 1;
+  return height >= network.block_interval_activation_height ||
+         canonical_upgrade_active(parent, block_interval_upgrade_id(network), height);
+}
+
+std::uint64_t min_child_timestamp_gap(const NetworkConfig& network, const CanonicalDerivedState& parent) {
+  return block_interval_rule_active(network, parent) ? block_interval_seconds(network) : 1;
+}
+
+bool child_timestamp_valid(const NetworkConfig& network, const CanonicalDerivedState& parent, std::uint64_t timestamp) {
+  return timestamp > parent.finalized_timestamp &&
+         timestamp - parent.finalized_timestamp >= min_child_timestamp_gap(network, parent);
 }
 
 }  // namespace finalis::consensus

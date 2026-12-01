@@ -52,6 +52,10 @@ struct SubmissionState {
 std::string submission_refusal(const SubmissionState& state);
 // Oldest tip a node may have and still take submissions: ten minutes or three block intervals.
 std::uint64_t max_submission_tip_age_s(const NetworkConfig& network);
+// Whether a leader whose wall clock reads `now_unix` may propose the child of `parent`, in any round
+// (a timeout certificate lets it skip the block interval timer, never this).
+bool proposal_clock_ready(const NetworkConfig& network, const consensus::CanonicalDerivedState& parent,
+                          std::uint64_t now_unix);
 // Records a locked-in upgrade this binary does not implement; from its activation height on it is the
 // halt reason, whatever else the quorum shows (SIGNALED_ACTIVATION §3.6).
 void apply_upgrade_required(std::uint64_t next_height, const Hash32& id, std::uint64_t activation_height,

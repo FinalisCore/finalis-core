@@ -367,6 +367,10 @@ class Node {
   bool proposals_paused_for_test() const { return pause_proposals_.load(); }
   // Drops every TIME_SIGNATURE this node would send (its own and relays) while set.
   void drop_time_signature_broadcasts_for_test(bool drop) { drop_time_signature_broadcasts_.store(drop); }
+  // This node's wall clock runs `seconds` ahead (or behind, if negative).
+  void set_clock_offset_for_test(std::int64_t seconds) { clock_offset_s_for_test_.store(seconds); }
+  // A modified leader: proposes without waiting for the ticket window, the block interval or its clock.
+  void ignore_proposal_waits_for_test(bool ignore) { ignore_proposal_waits_for_test_.store(ignore); }
   bool advance_round_for_test(std::uint64_t expected_height, std::uint32_t target_round);
   bool mempool_contains_for_test(const Hash32& txid) const;
   std::optional<TxOut> find_utxo_by_pubkey_hash_for_test(const std::array<std::uint8_t, 20>& pkh,
@@ -1314,6 +1318,8 @@ class Node {
   std::optional<storage::NodeRuntimeStatusSnapshot> last_persisted_runtime_status_;
   std::uint64_t last_runtime_status_write_ms_{0};
   bool pause_background_writes_{false};  // tests only, guarded by mu_
+  std::atomic<std::int64_t> clock_offset_s_for_test_{0};
+  std::atomic<bool> ignore_proposal_waits_for_test_{false};
   std::uint64_t last_validators_addrman_persist_height_{0};
   std::optional<p2p::NetAddress> stun_external_endpoint_;
   std::optional<p2p::NetAddress> stun_candidate_endpoint_;

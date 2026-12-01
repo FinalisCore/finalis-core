@@ -93,6 +93,10 @@ void advance_upgrade_at_epoch_end(UpgradeRecord* rec, std::uint64_t epoch_end_he
 // True from activation_height on, once locked in.
 bool upgrade_active(const UpgradeRecord& rec, std::uint64_t height);
 
+// Id of the block interval rule (B1). It covers the interval, so networks with different intervals have
+// different upgrades. Not in known_upgrades yet: no node signals for it.
+Hash32 block_interval_upgrade_id(const NetworkConfig& network);
+
 // Committee eligibility for the epoch starting at epoch_start_height: an operator must have signaled
 // every upgrade active at that height.
 bool operator_eligible_under_upgrades(const std::vector<UpgradeRecord>& records, const PubKey32& operator_id,

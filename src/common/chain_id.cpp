@@ -107,6 +107,13 @@ std::string consensus_rules_fingerprint(const NetworkConfig& cfg, const ChainId&
     w.u64le(cfg.upgrade_signal_activation_height);
     w.u64le(cfg.upgrade_signal_window_blocks);
   }
+  // B1 by configured height. Started by its upgrade instead, the id below covers the interval.
+  if (next_height >= cfg.block_interval_activation_height) {
+    const std::string tag = "block-interval";
+    w.varbytes(Bytes(tag.begin(), tag.end()));
+    w.u64le(cfg.block_interval_activation_height);
+    w.u64le(block_interval_seconds(cfg));
+  }
   if (!active_upgrades.empty()) {
     std::sort(active_upgrades.begin(), active_upgrades.end());
     active_upgrades.erase(std::unique(active_upgrades.begin(), active_upgrades.end()), active_upgrades.end());
@@ -131,7 +138,10 @@ std::vector<std::string> reachable_consensus_rules_fingerprints(const NetworkCon
   }
   if (pending.size() > 8) pending.resize(8);
   std::vector<std::uint64_t> heights{next_height};
-  if (cfg.upgrade_signal_activation_height > next_height) heights.push_back(cfg.upgrade_signal_activation_height);
+  // Between two activation heights only the lower one's rules are on: list each separately.
+  for (const auto h : {cfg.upgrade_signal_activation_height, cfg.block_interval_activation_height}) {
+    if (h > next_height) heights.push_back(h);
+  }
   std::vector<std::string> out;
   for (const auto h : heights) {
     for (std::size_t mask = 0; mask < (std::size_t{1} << pending.size()); ++mask) {

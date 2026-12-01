@@ -546,3 +546,35 @@ TEST(test_inbound_reachability_state_rules) {
   ASSERT_EQ(inbound_reachability_state(true, 5000, 4900, 0, 9000, grace), std::string("not_seen"));
   ASSERT_EQ(inbound_reachability_state(true, 5000, 4900, 0, 5100, grace), std::string("waiting"));
 }
+
+// B1 leader timing. Rule on: at every height, a leader waits until parent + interval is at most
+// kMaxProposalTimestampLeadS past its clock. Rule off, or an interval of one second: only height 1 waits,
+// up to the prevote drift bound.
+TEST(test_proposal_clock_ready_follows_the_block_interval_rule) {
+  using node::detail::proposal_clock_ready;
+  consensus::CanonicalDerivedState parent;
+  parent.finalized_timestamp = 10'000;
+  auto on = mainnet_network();
+  on.block_interval_activation_height = 0;
+  for (const std::uint64_t h : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{500}}) {
+    parent.finalized_height = h;
+    ASSERT_TRUE(!proposal_clock_ready(on, parent, 10'149));  // 10'180 is 31 s ahead
+    ASSERT_TRUE(proposal_clock_ready(on, parent, 10'150));
+  }
+  auto one_second = on;
+  one_second.min_block_interval_ms = 1'999;
+  for (const auto& net : {mainnet_network(), testnet_network(), one_second}) {
+    parent.finalized_height = 0;
+    ASSERT_TRUE(!proposal_clock_ready(net, parent, 9'940));
+    ASSERT_TRUE(proposal_clock_ready(net, parent, 9'941));
+    parent.finalized_height = 1;
+    ASSERT_TRUE(proposal_clock_ready(net, parent, 0));
+  }
+  // The last old block's child is still ungated; the first new one's is gated.
+  auto later = mainnet_network();
+  later.block_interval_activation_height = 10;
+  parent.finalized_height = 8;
+  ASSERT_TRUE(proposal_clock_ready(later, parent, 0));
+  parent.finalized_height = 9;
+  ASSERT_TRUE(!proposal_clock_ready(later, parent, 10'149));
+}

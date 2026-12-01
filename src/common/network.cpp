@@ -186,6 +186,10 @@ std::uint64_t ingress_certifier_term_blocks_at(const NetworkConfig& network, std
                                                                        : network.committee_epoch_blocks;
 }
 
+std::uint64_t block_interval_seconds(const NetworkConfig& network) {
+  return std::max<std::uint64_t>(1, network.min_block_interval_ms / 1'000);
+}
+
 bool onboarding_admission_pow_enabled(const NetworkConfig& network) {
   return network.onboarding_admission_pow_difficulty_bits != 0;
 }
