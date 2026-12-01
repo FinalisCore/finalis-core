@@ -3,8 +3,10 @@
 #include "support/test_paths.hpp"
 #include "test_framework.hpp"
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 
 #include "consensus/frontier_execution.hpp"
 #include "wallet/pending_sends.hpp"
@@ -316,6 +318,21 @@ TEST(test_pending_sends_path_is_shared_by_every_way_to_name_the_key_file) {
   std::filesystem::create_symlink(dir / "key.json", dir / "link.json");
   ASSERT_EQ(pending_sends_path((dir / "link.json").string()), direct);
 }
+
+#ifndef _WIN32
+TEST(test_pending_sends_path_expands_home_like_the_key_loaders) {
+  // The RPC join and the CLI load a "~/..." key from the home folder; its record must be beside it.
+  const auto dir = std::filesystem::canonical(std::filesystem::path(fresh_path("home")).parent_path());
+  std::ofstream(dir / "key.json").close();
+  const char* home = std::getenv("HOME");
+  const std::optional<std::string> old_home = home ? std::optional<std::string>(home) : std::nullopt;
+  ::setenv("HOME", dir.c_str(), 1);
+  const auto from_home = pending_sends_path("~/key.json");
+  if (old_home) ::setenv("HOME", old_home->c_str(), 1);
+  else ::unsetenv("HOME");
+  ASSERT_EQ(from_home, (dir / "key.json.sends").string());
+}
+#endif
 
 namespace {
 

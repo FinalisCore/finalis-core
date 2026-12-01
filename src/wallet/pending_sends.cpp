@@ -18,6 +18,7 @@
 #endif
 
 #include "codec/bytes.hpp"
+#include "common/paths.hpp"
 #include "consensus/frontier_execution.hpp"
 #include "crypto/hash.hpp"
 
@@ -317,8 +318,9 @@ std::optional<PendingSends> PendingSends::parse(const Bytes& data) {
 
 std::string pending_sends_path(const std::string& key_file) {
   std::error_code ec;
-  const auto path = std::filesystem::weakly_canonical(key_file, ec);
-  return (ec ? std::filesystem::path(key_file) : path).string() + ".sends";
+  const std::string expanded = expand_user_home(key_file);
+  const auto path = std::filesystem::weakly_canonical(expanded, ec);
+  return (ec ? std::filesystem::path(expanded) : path).string() + ".sends";
 }
 
 std::unique_ptr<PendingSendsFile> PendingSendsFile::open(const std::string& path, std::string* error) {
