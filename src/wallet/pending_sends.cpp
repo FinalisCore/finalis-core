@@ -306,7 +306,8 @@ std::optional<PendingSends> PendingSends::parse(const Bytes& data) {
   }
   const auto spent = r.u64le();
   if (!spent || *spent > kMaxEntries) return std::nullopt;
-  for (std::uint64_t i = 0; i < *spent; ++i) {
+  const std::uint64_t spent_count = *spent;
+  for (std::uint64_t i = 0; i < spent_count; ++i) {
     const auto txid = r.bytes_fixed<32>();
     const auto index = r.u32le();
     if (!txid || !index) return std::nullopt;

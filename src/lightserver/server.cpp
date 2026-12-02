@@ -3320,6 +3320,7 @@ std::string Server::handle_rpc_body(const std::string& body, RpcSurface surface)
       record->txid_hex = hex_encode32(txid);
       return make_result(id, onboarding_record_json_for_rpc(cfg_.network, db_, *record));
     }
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
     auto join_send = onboarding::join_pending_send(*tx, prevs, key->pubkey, sends_tip ? sends_tip->height : 0);
     return finish_start(wallet::record_and_send(sends.get(), std::move(join_send), replaces, relay_broadcast), txid);
   }
