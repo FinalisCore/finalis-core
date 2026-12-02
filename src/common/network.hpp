@@ -48,6 +48,10 @@ struct NetworkConfig {
   // (from genesis); testnet-3 never until its flag day height is set. Below it an SCUPGSIG output is
   // rejected, as releases without signaled activation reject it. Consensus-critical.
   std::uint64_t upgrade_signal_activation_height{0};
+  // First height whose timestamp must be at least block_interval_seconds after its parent's (B1). Off
+  // (max) on every network; block_interval_upgrade_id turns the rule on by signaled activation.
+  // Consensus-critical.
+  std::uint64_t block_interval_activation_height{std::numeric_limits<std::uint64_t>::max()};
   // An upgrade not locked in this many blocks after its first signal fails (its record is removed).
   // ~30 days at the 180 s minimum block interval; testnet ~3 days. Consensus-critical.
   std::uint64_t upgrade_signal_window_blocks{14'400};
@@ -106,6 +110,9 @@ bool empty_active_set_epoch_escape_active_at_height(const NetworkConfig& network
 // The ingress certifier term length in force at `height`: ingress_certifier_term_blocks from
 // ingress_certifier_terms_activation_height on, the whole epoch before it.
 std::uint64_t ingress_certifier_term_blocks_at(const NetworkConfig& network, std::uint64_t height);
+// The block interval the timestamp rule enforces: min_block_interval_ms in whole seconds, rounded down,
+// at least 1 (then it is the older rule: later than the parent).
+std::uint64_t block_interval_seconds(const NetworkConfig& network);
 bool onboarding_admission_pow_enabled(const NetworkConfig& network);
 bool validator_join_admission_pow_enabled(const NetworkConfig& network);
 

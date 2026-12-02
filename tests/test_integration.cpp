@@ -10671,10 +10671,11 @@ struct TwoPhaseFixture {
   node::Node& target() { return *cluster.nodes[ti]; }
 };
 
-std::unique_ptr<TwoPhaseFixture> make_two_phase_fixture(const std::string& base, std::uint8_t tx_tag) {
+std::unique_ptr<TwoPhaseFixture> make_two_phase_fixture(const std::string& base, std::uint8_t tx_tag,
+                                                        const std::function<void(node::NodeConfig&)>& configure = {}) {
   auto f = std::make_unique<TwoPhaseFixture>();
   f->keys = node::Node::deterministic_test_keypairs();
-  f->cluster = make_cluster(unique_test_base(base), 4, 4, 4);
+  f->cluster = make_cluster(unique_test_base(base), 4, 4, 4, configure);
   Tx tx = make_fixture_ingress_tx(1, tx_tag);
   if (!restart_cluster_with_seeded_certified_ingress(&f->cluster, {tx.serialize()}, true, true, true)) {
     throw std::runtime_error("cluster seed failed");
@@ -17736,4 +17737,387 @@ TEST(test_cli_second_payment_needs_a_flag_and_a_damaged_record_stops_sends) {
       throw std::runtime_error(command + " did not stop on a damaged record: " + r.out);
     }
   }
+}
+
+// --- B1: the block interval rule on live nodes (docs/reports/BLOCK_INTERVAL_PLAN.md) ---
+
+namespace {
+
+std::uint64_t wall_unix() { return static_cast<std::uint64_t>(std::time(nullptr)); }
+
+void use_interval_rule(node::NodeConfig& cfg, std::uint32_t interval_ms, std::uint32_t round_timeout_ms,
+                       std::uint64_t activation_height = 0) {
+  cfg.network.min_block_interval_ms = interval_ms;
+  cfg.network.round_timeout_ms = round_timeout_ms;
+  cfg.network.max_round_timeout_ms = 5'000;
+  cfg.network.block_interval_activation_height = activation_height;
+}
+
+FrontierTransition finalized_transition_on(const node::Node& n, std::uint64_t height) {
+  const auto msg = n.finalized_transition_msg_for_test(height);
+  if (!msg.has_value()) throw std::runtime_error("no transition at height " + std::to_string(height));
+  const auto proposal = FrontierProposal::parse(msg->frontier_proposal_bytes);
+  if (!proposal.has_value()) throw std::runtime_error("unparsable transition at height " + std::to_string(height));
+  return proposal->transition;
+}
+
+node::NodeConfig lone_validator_config(const std::string& base) {
+  node::NodeConfig cfg;
+  cfg.allow_unencrypted_keystore = true;  // test fixture: no passphrase
+  cfg.disable_p2p = true;
+  cfg.node_id = 0;
+  cfg.max_committee = 1;
+  cfg.p2p_port = 0;
+  cfg.db_path = base + "/node0";
+  cfg.genesis_path = base + "/genesis.json";
+  cfg.allow_unsafe_genesis_override = true;
+  cfg.validator_key_file = cfg.db_path + "/keystore/validator.json";
+  cfg.validator_passphrase = "test-pass";
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  if (!write_mainnet_genesis_file(cfg.genesis_path, 1)) throw std::runtime_error("genesis");
+  keystore::ValidatorKey key;
+  std::string kerr;
+  if (!keystore::create_validator_keystore(cfg.validator_key_file, cfg.validator_passphrase, "mainnet", "sc",
+                                           deterministic_seed_for_node_id(0), &key, &kerr)) {
+    throw std::runtime_error("keystore: " + kerr);
+  }
+  return cfg;
+}
+
+}  // namespace
+
+// A lone validator whose clock is set back holds at round 0 after any height, not only before height 1,
+// and goes on once its clock is right. A restart while it waits skips nothing.
+TEST(test_block_interval_lone_validator_waits_for_its_clock_at_every_height) {
+  auto cfg = lone_validator_config(unique_test_base("/tmp/finalis_it_b1_lone"));
+  use_interval_rule(cfg, 2'000, 200);
+  std::unique_ptr<node::Node> n;
+  ASSERT_TRUE(restart_single_node_with_seeded_certified_ingress(cfg, {}, &n));
+  ASSERT_TRUE(wait_for_tip(*n, 1, std::chrono::seconds(15)));
+  n->set_clock_offset_for_test(-600);
+  const auto held_at = n->status().height;
+  std::this_thread::sleep_for(std::chrono::seconds(6));
+  ASSERT_EQ(n->status().height, held_at);
+  ASSERT_EQ(n->status().round, 0u);
+  n->stop();
+  n = std::make_unique<node::Node>(cfg);
+  n->set_clock_offset_for_test(-600);
+  ASSERT_TRUE(n->init());
+  n->start();
+  std::this_thread::sleep_for(std::chrono::seconds(6));
+  ASSERT_EQ(n->status().height, held_at);
+  ASSERT_EQ(n->status().round, 0u);
+  n->set_clock_offset_for_test(0);
+  ASSERT_TRUE(wait_for_tip(*n, held_at + 2, std::chrono::seconds(20)));
+  for (std::uint64_t h = 2; h <= held_at + 2; ++h) {
+    ASSERT_TRUE(finalized_transition_on(*n, h).timestamp >= finalized_transition_on(*n, h - 1).timestamp + 2);
+  }
+  n->stop();
+}
+
+// The quorum-1 self-vote finalizes without a prevote, so under the rule it checks the drift bound itself.
+// Without the rule nothing changes.
+TEST(test_block_interval_quorum1_self_vote_refuses_a_future_timestamp) {
+  struct Case { bool rule; std::int64_t built_ahead_s; bool finalizes; };
+  for (const auto& c : {Case{true, 3'600, false}, Case{true, 0, true}, Case{false, 3'600, true}}) {
+    auto cfg = lone_validator_config(unique_test_base("/tmp/finalis_it_b1_q1"));
+    use_interval_rule(cfg, 2'000, 200, c.rule ? 0 : std::numeric_limits<std::uint64_t>::max());
+    std::unique_ptr<node::Node> n;
+    Tx tx = make_fixture_ingress_tx(1, 0xE7);
+    // Not started (no event loop): the test drives the node.
+    ASSERT_TRUE(restart_single_node_with_seeded_certified_ingress(cfg, {tx.serialize()}, &n, nullptr, false));
+    ASSERT_EQ(n->committee_for_height_round_for_test(1, 0).size(), 1u);
+    n->set_clock_offset_for_test(c.built_ahead_s);
+    const auto proposal = build_test_frontier_proposal(*n, 1, 0);
+    n->set_clock_offset_for_test(0);
+    ASSERT_TRUE(proposal.has_value());
+    const auto id = frontier_proposal_id(*proposal);
+    (void)n->inject_propose_msg_for_test(make_test_frontier_propose_msg(n->consensus_domain_for_test(), *proposal));
+    (void)n->finalize_if_quorum_for_test(id, 1, 0);
+    ASSERT_EQ(n->status().height, c.finalizes ? 1u : 0u);
+    if (!c.finalizes) {
+      ASSERT_TRUE(!n->vote_recorded_by_for_test(1, 0, id, n->local_validator_pubkey_for_test()));
+      // Once the clock reaches the bound, the same block finalizes.
+      n->set_clock_offset_for_test(c.built_ahead_s);
+      (void)n->finalize_if_quorum_for_test(id, 1, 0);
+      ASSERT_EQ(n->status().height, 1u);
+    }
+    n->stop();
+  }
+}
+
+// A timeout certificate lets a leader skip its local timer, never the clock check. Every clock is set
+// back 45 s, then round 0 is timed out. Voters would accept parent + 4 s at once (within 60 s of their
+// clocks), so only the leaders' 30 s margin holds the chain: until parent + 4 + 45 - 30.
+TEST(test_block_interval_timeout_rounds_wait_for_the_clock) {
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_b1_tc"), 4, 4, 4,
+                              [](node::NodeConfig& cfg) { use_interval_rule(cfg, 4'000, 1'000); });
+  auto& nodes = cluster.nodes;
+  ASSERT_TRUE(wait_for_same_tip(nodes, std::chrono::seconds(30)));
+  ASSERT_TRUE(wait_for([&]() { return nodes[0]->status().height >= 2; }, ci_timeout_seconds(90)));
+  for (auto& n : nodes) n->set_clock_offset_for_test(-45);
+  ASSERT_TRUE(wait_for_stable_same_tip(nodes, std::chrono::seconds(10)));
+  const auto tip = nodes[0]->status().height;
+  const auto parent_ts = finalized_transition_on(*nodes[0], tip).timestamp;
+  const auto gate_opens = parent_ts + 4 + 45 - consensus::kMaxProposalTimestampLeadS;
+  const auto keys = node::Node::deterministic_test_keypairs();
+  const auto domain = nodes[0]->consensus_domain_for_test();
+  const auto committee = nodes[0]->committee_for_height_round_for_test(tip + 1, 0);
+  for (auto& n : nodes) {
+    for (const auto& pub : committee) {
+      (void)n->inject_timeout_vote_for_test(make_test_timeout_vote(domain, keys, tip + 1, 0, pub));
+    }
+  }
+  ASSERT_TRUE(wait_for(
+      [&]() {
+        return std::all_of(nodes.begin(), nodes.end(), [&](const auto& n) {
+          return n->highest_tc_for_height_for_test(tip + 1).has_value() && n->status().round >= 1;
+        });
+      },
+      std::chrono::seconds(10)));
+  ASSERT_TRUE(wall_unix() + 5 < gate_opens);  // enough time left to see an early proposal
+  while (wall_unix() + 1 < gate_opens) {
+    for (auto& n : nodes) ASSERT_EQ(n->status().height, tip);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  // It goes on by itself once the gate opens, with the clocks still behind.
+  ASSERT_TRUE(wait_for([&]() { return nodes[0]->status().height >= tip + 1; }, ci_timeout_seconds(120)));
+  const auto next = finalized_transition_on(*nodes[0], tip + 1);
+  ASSERT_TRUE(next.round >= 1);
+  ASSERT_TRUE(next.timestamp >= parent_ts + 4);
+}
+
+// A validator whose clock is 10 min behind never leads a block, and the other three keep the chain going.
+TEST(test_block_interval_leader_with_a_slow_clock_does_not_propose) {
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_b1_slow"), 4, 4, 4,
+                              [](node::NodeConfig& cfg) { use_interval_rule(cfg, 2'000, 1'000); });
+  auto& nodes = cluster.nodes;
+  const auto slow = nodes[3]->local_validator_pubkey_for_test();
+  ASSERT_TRUE(wait_for([&]() { return nodes[0]->status().height >= 1; }, ci_timeout_seconds(60)));
+  nodes[3]->set_clock_offset_for_test(-600);
+  const auto from = nodes[0]->status().height + 2;  // a proposal may already be under way
+  std::size_t skipped = 0;
+  std::uint64_t checked = from - 1;
+  const bool ok = wait_for(
+      [&]() {
+        for (; checked < nodes[0]->status().height; ++checked) {
+          const auto t = finalized_transition_on(*nodes[0], checked + 1);
+          if (t.leader_pubkey == slow) throw std::runtime_error("slow-clock leader at " + std::to_string(checked + 1));
+          if (nodes[0]->proposer_for_height_round_for_test(t.height, 0) == slow) ++skipped;
+        }
+        return checked >= from + 5 && skipped >= 2;
+      },
+      ci_timeout_seconds(240));
+  if (!ok) throw std::runtime_error("checked=" + std::to_string(checked) + " skipped=" + std::to_string(skipped));
+}
+
+// A block locked in round 0 is proposed again after a pause of nearly two hours. Its old timestamp cannot
+// change and must stay valid, or the height could never finalize.
+TEST(test_block_interval_locked_block_keeps_its_timestamp_after_a_long_pause) {
+  auto f = make_two_phase_fixture("/tmp/finalis_it_b1_locked", 0x9D,
+                                  [](node::NodeConfig& cfg) { use_interval_rule(cfg, 2'000, 200); });
+  auto& target = f->target();
+  const auto domain = target.consensus_domain_for_test();
+  const auto a_id = frontier_proposal_id(*f->a0);
+  ASSERT_TRUE(advance_test_frontier_round(target, f->height, 0));
+  ASSERT_EQ(target.inject_network_propose_result_for_test(make_test_frontier_propose_msg(domain, *f->a0)),
+            std::string("accepted"));
+  inject_test_prevotes(target, f->keys, f->committee, f->height, 0, a_id, f->quorum - 1);
+  const auto lock = target.local_vote_lock_for_test(f->height);
+  ASSERT_TRUE(lock.has_value() && lock->first == a_id && lock->second == 0u);
+
+  target.set_clock_offset_for_test(7'000);
+  const auto tc0 = make_test_timeout_certificate(domain, f->keys, f->committee, f->height, 0, f->quorum);
+  ASSERT_TRUE(advance_test_frontier_round(target, f->height, 1));
+  const auto leader1 = target.proposer_for_height_round_for_test(f->height, 1);
+  ASSERT_TRUE(leader1.has_value());
+  const auto polka0 = make_test_polka(domain, f->keys, f->committee, f->height, 0, a_id, f->quorum);
+  ASSERT_EQ(target.inject_network_propose_result_for_test(
+                make_test_frontier_propose_msg(domain, *f->a0, polka0, tc0, 1, *leader1)),
+            std::string("accepted"));
+  ASSERT_TRUE(target.local_prevote_recorded_for_test(f->height, 1, a_id));
+  inject_test_prevotes(target, f->keys, f->committee, f->height, 1, a_id, f->quorum - 1);
+  ASSERT_TRUE(wait_for_local_precommit(target, f->height, 1, a_id));
+  std::size_t injected = 0;
+  for (const auto& pub : f->committee) {
+    if (injected + 1 == f->quorum) break;
+    if (pub == target.local_validator_pubkey_for_test()) continue;
+    (void)target.inject_vote_for_test(make_test_vote(domain, f->keys, f->height, 1, a_id, pub));
+    ++injected;
+  }
+  ASSERT_TRUE(wait_for([&]() { return target.status().height == f->height; }, std::chrono::seconds(5)));
+  ASSERT_EQ(finalized_transition_on(target, f->height).timestamp, f->a0->transition.timestamp);
+}
+
+// One leader ignores every wait. Without the rule its blocks come less than an interval after their
+// parents (control). With the rule every gap is at least the interval, and the tip is never dated more
+// than 60 s past real time, however long it goes on.
+TEST(test_block_interval_fast_leader_cannot_run_the_chain_ahead) {
+  for (const bool rule : {false, true}) {
+    const std::uint64_t interval = rule ? 12 : 4;
+    auto cluster = make_cluster(
+        unique_test_base("/tmp/finalis_it_b1_fast"), 4, 4, 4, [&](node::NodeConfig& cfg) {
+          use_interval_rule(cfg, static_cast<std::uint32_t>(interval * 1'000), 2'000,
+                            rule ? 0 : std::numeric_limits<std::uint64_t>::max());
+        });
+    auto& nodes = cluster.nodes;
+    nodes[1]->ignore_proposal_waits_for_test(true);
+    const auto fast = nodes[1]->local_validator_pubkey_for_test();
+    const auto started = std::chrono::steady_clock::now();
+    std::uint64_t checked = 1;
+    std::size_t early = 0;
+    std::size_t led_by_fast = 0;
+    std::int64_t max_lead = std::numeric_limits<std::int64_t>::min();
+    const auto scan = [&]() {
+      for (; checked < nodes[0]->status().height; ++checked) {
+        const auto t = finalized_transition_on(*nodes[0], checked + 1);
+        max_lead = std::max(max_lead, static_cast<std::int64_t>(t.timestamp) - static_cast<std::int64_t>(wall_unix()));
+        if (t.timestamp < finalized_transition_on(*nodes[0], checked).timestamp + interval) ++early;
+        if (t.leader_pubkey == fast) ++led_by_fast;
+      }
+      return rule ? std::chrono::steady_clock::now() - started >= std::chrono::seconds(150) && led_by_fast >= 2
+                  : early > 0;
+    };
+    const bool ok = wait_for(scan, ci_timeout_seconds(300));
+    const auto detail = " rule=" + std::to_string(rule) + " height=" + std::to_string(checked) + " early=" +
+                        std::to_string(early) + " led_by_fast=" + std::to_string(led_by_fast) + " max_lead_s=" +
+                        std::to_string(max_lead);
+    std::cout << "block-interval fast-leader" << detail << "\n";
+    if (!ok) throw std::runtime_error("not reached:" + detail);
+    if (rule) {
+      ASSERT_EQ(early, 0u);
+      ASSERT_TRUE(max_lead <= static_cast<std::int64_t>(consensus::kMaxTransitionTimestampDriftS));
+    }
+  }
+}
+
+// The chain keeps finalizing with clocks that differ, while a quorum (3 of 4) can still agree. 58 is a
+// leader that always dates its blocks almost as far ahead as voters accept.
+TEST(test_block_interval_chain_keeps_running_with_different_clocks) {
+  const std::vector<std::array<std::int64_t, 4>> cases = {
+      {-10, 10, -10, 10}, {30, -30, 0, 0}, {50, -50, 0, 0}, {58, 0, 0, 0}, {0, 0, 0, 90}};
+  for (const auto& offsets : cases) {
+    auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_b1_clocks"), 4, 4, 4,
+                                [](node::NodeConfig& cfg) { use_interval_rule(cfg, 3'000, 2'000); });
+    auto& nodes = cluster.nodes;
+    for (std::size_t i = 0; i < nodes.size(); ++i) nodes[i]->set_clock_offset_for_test(offsets[i]);
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(wait_for([&]() { return nodes[2]->status().height >= 1; }, ci_timeout_seconds(60)));
+    const auto first = nodes[2]->status().height + 1;
+    // Until every node with a wrong clock has had a round-0 turn: a case where it never leads shows nothing.
+    std::array<std::size_t, 4> turns{};
+    std::uint64_t counted = first - 1;
+    const bool ok = wait_for(
+        [&]() {
+          for (; counted < nodes[2]->status().height; ++counted) {
+            const auto leader = nodes[2]->proposer_for_height_round_for_test(counted + 1, 0);
+            for (std::size_t i = 0; i < nodes.size(); ++i) {
+              if (leader == nodes[i]->local_validator_pubkey_for_test()) {
+                ++turns[i];
+                // Voters refuse a block dated more than 60 s ahead, so another round must replace it.
+                if (offsets[i] > 60) ASSERT_TRUE(finalized_transition_on(*nodes[2], counted + 1).round > 0);
+              }
+            }
+          }
+          if (counted < first + 5) return false;
+          for (std::size_t i = 0; i < nodes.size(); ++i) {
+            if (offsets[i] != 0 && turns[i] == 0) return false;
+          }
+          return true;
+        },
+        ci_timeout_seconds(400));
+    const auto secs =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
+    std::uint32_t max_round = 0;
+    const auto tip = nodes[2]->status().height;
+    for (std::uint64_t h = 2; h <= tip; ++h) {
+      const auto t = finalized_transition_on(*nodes[2], h);
+      max_round = std::max(max_round, t.round);
+      ASSERT_TRUE(t.timestamp >= finalized_transition_on(*nodes[2], h - 1).timestamp + 3);
+    }
+    std::string label;
+    for (const auto o : offsets) label += " " + std::to_string(o);
+    std::cout << "block-interval clocks" << label << ": height=" << tip << " seconds=" << secs
+              << " max_round=" << max_round << " round0_turns=" << turns[0] << "," << turns[1] << "," << turns[2]
+              << "," << turns[3] << "\n";
+    if (!ok) throw std::runtime_error("stalled or no turn with clocks" + label + " at height " + std::to_string(tip));
+  }
+}
+
+// Every validator restarts while it waits for the next block: nothing finalizes early, and it goes on.
+TEST(test_block_interval_whole_cluster_restart_during_the_wait) {
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_b1_restart"), 4, 4, 4,
+                              [](node::NodeConfig& cfg) { use_interval_rule(cfg, 5'000, 1'000); });
+  auto& nodes = cluster.nodes;
+  ASSERT_TRUE(wait_for([&]() { return nodes[0]->status().height >= 2; }, ci_timeout_seconds(90)));
+  for (int cycle = 0; cycle < 2; ++cycle) {
+    std::uint64_t before = 0;
+    for (auto& n : nodes) before = std::max(before, n->status().height);
+    for (auto& n : nodes) n->stop();
+    nodes.clear();
+    for (const auto& cfg : cluster.configs) {
+      nodes.push_back(std::make_unique<node::Node>(cfg));
+      ASSERT_TRUE(nodes.back()->init());
+    }
+    for (auto& n : nodes) n->start();
+    ASSERT_TRUE(wait_for([&]() { return nodes[0]->status().height >= before + 2; }, ci_timeout_seconds(120)));
+  }
+  for (std::uint64_t h = 2; h <= nodes[0]->status().height; ++h) {
+    ASSERT_TRUE(finalized_transition_on(*nodes[0], h).timestamp >=
+                finalized_transition_on(*nodes[0], h - 1).timestamp + 5);
+  }
+}
+
+// The whole path on testnet's settings: no configured height, signals, lock-in, activation. A leader that
+// ignores its waits gets early blocks finalized before activation and none from it on, and a fresh node
+// syncs both parts of that history (D10).
+TEST(test_block_interval_rule_activates_by_signals_on_a_live_cluster) {
+  const std::uint64_t interval = 3;
+  const auto configure = [&](node::NodeConfig& cfg) {
+    use_interval_rule(cfg, static_cast<std::uint32_t>(interval * 1'000), 1'000,
+                      std::numeric_limits<std::uint64_t>::max());
+    cfg.network.committee_epoch_blocks = 8;
+  };
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_b1_activation"), 4, 4, 4, configure);
+  auto& nodes = cluster.nodes;
+  const consensus::UpgradeDef def{consensus::block_interval_upgrade_id(cluster.configs[0].network), "block-interval", 0};
+  for (auto& n : nodes) n->set_known_upgrades_for_test({def});
+  nodes[1]->ignore_proposal_waits_for_test(true);
+  std::uint64_t activation = 0;
+  const bool active = wait_for(
+      [&]() {
+        const auto rec = upgrade_record_on(*nodes[0], def.id);
+        if (rec.has_value() && rec->state == consensus::UpgradeState::Active) activation = rec->activation_height;
+        return activation != 0 && nodes[0]->status().height >= activation + 8;
+      },
+      ci_timeout_seconds(400));
+  if (!active) throw std::runtime_error("no activation:" + activation_cluster_state(nodes, def.id));
+  const auto target = nodes[0]->status().height;
+  std::size_t early_before = 0;
+  for (std::uint64_t h = 2; h <= target; ++h) {
+    const bool early = finalized_transition_on(*nodes[0], h).timestamp <
+                       finalized_transition_on(*nodes[0], h - 1).timestamp + interval;
+    if (h < activation) early_before += early;
+    else if (early) throw std::runtime_error("early block " + std::to_string(h) + " from " + std::to_string(activation));
+  }
+  std::cout << "block-interval activation=" << activation << " early_before=" << early_before << " tip=" << target << "\n";
+  ASSERT_TRUE(early_before > 0);
+
+  auto cfg = cluster.configs[0];  // a fresh follower with the release
+  cfg.node_id = 9;
+  cfg.listen = false;
+  cfg.p2p_port = reserve_test_ports(1)[0];
+  cfg.db_path = cluster.base + "/joiner";
+  cfg.validator_key_file.clear();
+  cfg.peers.clear();
+  for (const auto p : cluster.ports) cfg.peers.push_back("127.0.0.1:" + std::to_string(p));
+  node::Node joiner(cfg);
+  ASSERT_TRUE(joiner.init());
+  joiner.set_known_upgrades_for_test({def});
+  joiner.start();
+  const bool synced = wait_for([&]() { return joiner.status().height >= target; }, ci_timeout_seconds(120));
+  const auto joiner_height = joiner.status().height;
+  joiner.stop();
+  if (!synced) throw std::runtime_error("joiner stuck at " + std::to_string(joiner_height));
 }

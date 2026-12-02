@@ -371,7 +371,10 @@ bool Node::init() {
     const std::string name(v);
     const auto fp = crypto::sha256(Bytes(name.begin(), name.end()));
     std::lock_guard<std::mutex> lk(mu_);
-    chaos_known_upgrade_ = consensus::UpgradeDef{consensus::upgrade_id(name, fp), name, 0};
+    // "block-interval" is the real rule (B1), so a chaos run can activate it; other names change no rule.
+    const auto id = name == "block-interval" ? consensus::block_interval_upgrade_id(cfg_.network)
+                                             : consensus::upgrade_id(name, fp);
+    chaos_known_upgrade_ = consensus::UpgradeDef{id, name, 0};
     log_line("CHAOS-UPGRADE known name=" + name + " id=" + hex_encode32(chaos_known_upgrade_->id));
   }
 #endif
@@ -1375,15 +1378,13 @@ void Node::event_loop() {
       const std::uint64_t ticket_window_floor_ms = std::min<std::uint64_t>(1000, min_block_interval_ms);
       const std::uint64_t ticket_window_ms =
           std::max<std::uint64_t>(ticket_window_floor_ms, min_block_interval_ms / 2);
-      const bool ticket_window_elapsed = now_ms >= last_finalized_progress_ms_ + ticket_window_ms;
+      const bool ignore_waits = ignore_proposal_waits_for_test_.load();
+      const bool ticket_window_elapsed = ignore_waits || now_ms >= last_finalized_progress_ms_ + ticket_window_ms;
       const bool block_interval_elapsed =
-          now_ms >= last_finalized_progress_ms_ + min_block_interval_ms;
-      // No proposal before genesis time: height 1 would carry genesis + 1, and the quorum-1 self-vote
-      // finalizes without the prevote timestamp bound, so a lone validator would start the chain early.
-      // (Later heights stay unbounded here: test chains run blocks faster than one per second.)
+          ignore_waits || now_ms >= last_finalized_progress_ms_ + min_block_interval_ms;
       const bool proposal_clock_ready =
-          !canonical_state_.has_value() || canonical_state_->finalized_height != 0 ||
-          canonical_state_->finalized_timestamp + 1 <= now_unix() + consensus::kMaxTransitionTimestampDriftS;
+          ignore_waits || !canonical_state_.has_value() ||
+          detail::proposal_clock_ready(cfg_.network, *canonical_state_, now_unix());
       // Round 0 cannot use the TC bypass, so its leader may only propose once
       // both the ticket window and the block interval have elapsed. Start the
       // round-0 timer (and its timeout-vote grace) at that point, so round 0
@@ -1392,7 +1393,7 @@ void Node::event_loop() {
       if (current_round_ == 0) {
         std::uint64_t round0_start =
             last_finalized_progress_ms_ + std::max<std::uint64_t>(ticket_window_ms, min_block_interval_ms);
-        // Before genesis time the clock gate holds every proposal: keep round 0's timer from running.
+        // While the clock gate holds proposals, keep round 0's timer from running.
         if (!proposal_clock_ready) round0_start = std::max(round0_start, now_ms);
         if (round_started_ms_ < round0_start) {
           round_started_ms_ = round0_start;
@@ -2097,7 +2098,7 @@ SpecialValidationContext Node::special_validation_context_locked(std::uint64_t h
 
 std::uint64_t Node::now_unix() const {
   using namespace std::chrono;
-  return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
+  return duration_cast<seconds>(system_clock::now().time_since_epoch()).count() + clock_offset_s_for_test_.load();
 }
 
 std::uint64_t Node::now_ms() const {

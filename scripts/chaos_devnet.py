@@ -37,7 +37,8 @@ upgrade, so its node signals by itself. The run records the upgrade's states, an
 height on checks every committee (get_committee) for a laggard: a laggard seated at or after A is a
 failure (exit 6), as is a result against --expect-activation. After the chaos phase the laggards
 "install" the release (restart with the upgrade); final convergence then needs them back on the tip
-and their signals recorded.
+and their signals recorded. NAME "block-interval" is the real block interval rule (B1). Use it with
+--block-ms 5000 or more: at 1 s or less the rule is the same as the old one.
 
 Liveness: stalls (exit 2), recovery times, rounds per height, catch-up lag at the end.
 

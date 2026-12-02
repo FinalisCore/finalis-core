@@ -3170,6 +3170,14 @@ bool Node::finalize_if_quorum(const Hash32& block_id, std::uint64_t height, std:
   // abstention must be enforced here as well.
   if (sigs.empty() && expected_quorum == 1 && expected_committee.size() == 1 &&
       expected_committee.front() == local_key_.public_key && !abstaining_at_height_locked(height)) {
+    // No prevote came first, so under the block interval rule check its drift bound (D6) here.
+    const auto timestamp = finalized_proposal.transition.timestamp;
+    if (consensus::block_interval_rule_active(cfg_.network, *canonical_state_) &&
+        timestamp > now_unix() + consensus::kMaxTransitionTimestampDriftS) {
+      log_line("finalize-skip height=" + std::to_string(height) + " round=" + std::to_string(round) +
+               " transition=" + short_hash_hex(block_id) + " reason=timestamp-in-future");
+      return false;
+    }
     if (auto sig = sign_consensus_locked(vote_signing_message(consensus_domain_, height, round, block_id));
         sig.has_value()) {
       const Vote local_vote{height, round, block_id, local_key_.public_key, *sig};
@@ -3392,7 +3400,7 @@ std::optional<FrontierProposal> Node::build_frontier_transition_locked(std::uint
       return std::nullopt;
     }
     const auto prev_finality = prev_finality_record_for_next_height_locked();
-    // Wall clock; populate raises it to parent + 1 when the clock is behind the chain.
+    // Wall clock; populate raises it to the earliest valid timestamp when the clock is behind that.
     result.transition.timestamp = now_unix();
     if (!consensus::populate_frontier_transition_metadata(canonical_derivation_config_locked(), *canonical_state_, height, round,
                                                           local_key_.public_key, prev_finality.round,

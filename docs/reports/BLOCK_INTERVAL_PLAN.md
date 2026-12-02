@@ -1,6 +1,6 @@
 # Enforcing the block interval (step B)
 
-Status: **decisions approved, not implemented** (2026-11-29). Defect B1 in [KNOWN_DEFECTS.md](../../tests/KNOWN_DEFECTS.md).
+Status: **built, off on every public network** (section 6, step 2; INVARIANTS D12). Turning it on is step 4. Defect B1 in [KNOWN_DEFECTS.md](../../tests/KNOWN_DEFECTS.md).
 Step A (done) stops unmodified public-network nodes from changing the interval (INVARIANTS D11). It
 cannot stop a modified node. Step B can, because the other validators check the block.
 

@@ -1182,6 +1182,19 @@ std::uint64_t max_submission_tip_age_s(const NetworkConfig& network) {
   return std::max<std::uint64_t>(600, 3 * (network.min_block_interval_ms / 1'000));
 }
 
+bool proposal_clock_ready(const NetworkConfig& network, const consensus::CanonicalDerivedState& parent,
+                          std::uint64_t now_unix) {
+  if (consensus::block_interval_rule_active(network, parent)) {
+    return parent.finalized_timestamp + block_interval_seconds(network) <=
+           now_unix + consensus::kMaxProposalTimestampLeadS;
+  }
+  // Without the block interval rule only height 1 waits for the clock. Before genesis time it would carry
+  // genesis + 1, and the quorum-1 self-vote finalizes without the prevote timestamp bound, so a lone
+  // validator would start the chain early. (Test chains run blocks faster than one per second.)
+  return parent.finalized_height != 0 ||
+         parent.finalized_timestamp + 1 <= now_unix + consensus::kMaxTransitionTimestampDriftS;
+}
+
 std::string quorum_blocked_log_line(std::uint64_t height, const QuorumDiagnosis& d) {
   if (d.halt_reason.empty()) return {};
   std::ostringstream oss;

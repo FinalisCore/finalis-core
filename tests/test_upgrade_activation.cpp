@@ -404,6 +404,43 @@ TEST(test_rules_fingerprint_covers_signal_rules_from_their_activation_height) {
   ASSERT_TRUE(consensus_rules_fingerprint(net, chain, 7, 9000) != consensus_rules_fingerprint(other_window, chain, 7, 9000));
 }
 
+// B1: from its configured height the fingerprint covers the block interval, so nodes with different
+// intervals refuse each other. With the rule off (every public network) the interval changes nothing,
+// and a node below the configured height still accepts one above it.
+TEST(test_rules_fingerprint_covers_the_block_interval_only_where_its_rule_is_configured) {
+  ChainId chain;
+  chain.genesis_hash_hex = std::string(64, 'd');
+  for (const auto& base : {mainnet_network(), testnet_network()}) {
+    auto other = base;
+    other.min_block_interval_ms = 5'000;
+    for (const std::uint64_t h : {std::uint64_t{1}, std::uint64_t{8'064}, std::uint64_t{8'065}, std::uint64_t{1'000'000}}) {
+      ASSERT_EQ(consensus_rules_fingerprint(base, chain, 7, h), consensus_rules_fingerprint(other, chain, 7, h));
+    }
+  }
+  auto net = testnet_network();
+  net.block_interval_activation_height = 9'000;
+  auto other = net;
+  other.min_block_interval_ms = 5'000;
+  auto same_rule = net;
+  same_rule.min_block_interval_ms = 180'999;  // same whole seconds
+  ASSERT_EQ(consensus_rules_fingerprint(net, chain, 7, 8'999),
+            consensus_rules_fingerprint(testnet_network(), chain, 7, 8'999));
+  ASSERT_TRUE(consensus_rules_fingerprint(net, chain, 7, 9'000) !=
+              consensus_rules_fingerprint(testnet_network(), chain, 7, 9'000));
+  ASSERT_TRUE(consensus_rules_fingerprint(net, chain, 7, 9'000) != consensus_rules_fingerprint(other, chain, 7, 9'000));
+  ASSERT_EQ(consensus_rules_fingerprint(net, chain, 7, 9'000), consensus_rules_fingerprint(same_rule, chain, 7, 9'000));
+  // Seen from below both activation heights, between them, and above.
+  for (const std::uint64_t from : {std::uint64_t{1}, std::uint64_t{8'500}, std::uint64_t{9'500}}) {
+    const auto reachable = reachable_consensus_rules_fingerprints(net, chain, 7, from, {}, {});
+    const auto has = [&](const NetworkConfig& n, std::uint64_t h) {
+      return std::find(reachable.begin(), reachable.end(), consensus_rules_fingerprint(n, chain, 7, h)) != reachable.end();
+    };
+    ASSERT_TRUE(has(net, 10'000));
+    ASSERT_TRUE(!has(other, 10'000));
+    if (from < 9'000) ASSERT_TRUE(has(net, 8'600));
+  }
+}
+
 // §3.5 handshake: a peer is checked against the rules at its own tip. Behind: exactly (the local node
 // knows the history). Ahead: any fingerprint this binary can reach. Another binary's rules: refused.
 TEST(test_peer_rules_fingerprint_is_checked_at_the_peers_height) {
