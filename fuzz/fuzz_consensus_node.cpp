@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "common/keystore.hpp"
+#include "crypto/bls12_381.hpp"
 #include "genesis/genesis.hpp"
 #include "node/node.hpp"
 #include "p2p/messages.hpp"
@@ -144,6 +145,7 @@ class Runner {
   void run(const Bytes& in) {
     Cursor c{in};
     for (int ops = 0; ops < 64 && !c.done(); ++ops) {
+      deliver_time_signatures();
       switch (c.u8() % 10) {
         case 0: propose(c); break;
         case 1: vote(c, /*precommit=*/false); break;
@@ -341,6 +343,21 @@ class Runner {
     (void)fx_.node->inject_timeout_vote_for_test(v);
   }
 
+  // The other members' time signatures on the finalized tip, as honest peers send them once it is final.
+  // Every block carries its parent's aggregate, so without them no proposal for the next height can be
+  // built and the node never leaves height 1. Consumes no script bytes.
+  void deliver_time_signatures() {
+    const auto tip = fx_.node->status().height;
+    if (tip == 0 || tip == time_signatures_delivered_) return;
+    const auto msg = time_signature_message(fx_.domain, tip);
+    for (const auto* kp : committee_signers(1, kValidators - 1)) {
+      const auto sk = crypto::bls_key_from_validator_seed(kp->private_key);
+      const auto sig = sk ? crypto::bls_sign(*sk, msg, crypto::kBlsTimeSignatureDst) : std::nullopt;
+      if (sig) (void)fx_.node->inject_time_signature_for_test(p2p::TimeSignatureMsg{tip, kp->public_key, *sig});
+    }
+    time_signatures_delivered_ = tip;
+  }
+
   void advance_round(Cursor& c) { (void)fx_.node->advance_round_for_test(next_height(), pick_round(c)); }
 
   void timeout_quorum(Cursor& c) {
@@ -397,6 +414,7 @@ class Runner {
   std::optional<Accepted> accepted_;
   std::vector<Hash32> ids_;
   std::map<std::pair<std::uint64_t, std::uint32_t>, Hash32> prevoted_;
+  std::uint64_t time_signatures_delivered_{0};  // tip whose peer time signatures the node holds
 };
 
 Bytes random_script(std::mt19937_64& rng) {
@@ -470,6 +488,16 @@ int main(int argc, char** argv) {
               << " quorum_prevotes_accepted=" << runner.stats.prevotes_accepted
               << " quorum_precommits_accepted=" << runner.stats.precommits_accepted
               << " local_prevote_slots=" << runner.stats.local_prevote_slots << "\n";
+    // A run that never finalizes past height 1 fuzzes one height only, though it still exits cleanly.
+    // That went unnoticed once (no time signatures for the parent), so a long enough run must get further.
+    if (iters >= 500 && fx->node->status().height < 2) {
+      std::cerr << "fuzz_consensus_node: still at height " << fx->node->status().height << " after " << iters
+                << " scripts; the fuzzer cannot reach later heights\n";
+      fx->node->stop();
+      std::error_code ec;
+      std::filesystem::remove_all(fx->base, ec);
+      return 1;
+    }
   }
   fx->node->stop();
   std::error_code ec;
