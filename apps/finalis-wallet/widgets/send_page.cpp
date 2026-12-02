@@ -140,6 +140,9 @@ SendPage::SendPage(QWidget* parent) : QWidget(parent) {
   actions->addWidget(review_button_);
   actions->addWidget(send_button_);
   actions->addWidget(cancel_timed_button_);
+  pending_sends_button_ = new QPushButton("Unfinished Sends...", form_box);
+  pending_sends_button_->setToolTip("Sends that may still go through: send one again unchanged, or cancel it.");
+  actions->addWidget(pending_sends_button_);
   actions->addWidget(read_sealed_button_);
   actions->addStretch(1);
   form->addRow("", actions);

@@ -26,6 +26,7 @@
 #include "utxo/signing.hpp"
 #include "utxo/tx.hpp"
 #include "wallet/light_verifier.hpp"
+#include "wallet/send_flow.hpp"
 #include "wallet/verified_balance.hpp"
 #include "wallet_store.hpp"
 
@@ -241,7 +242,7 @@ class WalletWindow final : public QMainWindow {
     std::vector<ChainRecord> current_chain_records;
     std::vector<std::string> local_sent_txids;
     std::map<std::string, std::vector<OutPoint>> pending_wallet_spends;
-    std::vector<WalletStore::PendingSpend> pending_spend_records;
+    std::vector<PendingCoin> coins_to_prove;  // of the unfinished sends
     std::optional<std::uint64_t> finalized_history_cursor_height;
     std::optional<std::string> finalized_history_cursor_txid;
     std::map<std::string, std::pair<QString, QString>> finalized_tx_summary_cache;
@@ -286,7 +287,7 @@ class WalletWindow final : public QMainWindow {
     // Bytes of this wallet's sends that finalized, so confidential change paying our own derived
     // request keys is imported without a manual "Import Received Confidential Tx".
     std::vector<std::pair<Hash32, Bytes>> finalized_sent_txs;
-    std::vector<std::string> released_pending_txids;
+    CoinEvidenceMap pending_evidence;
     // Finalized txs touching the wallet's confidential keys, in (height, txid) order, and the cursor
     // to store once they are imported. Unset when no scan ran or it failed.
     std::vector<std::pair<Hash32, Bytes>> confidential_scan_txs;
@@ -340,8 +341,22 @@ class WalletWindow final : public QMainWindow {
   void record_lightserver_failure(const QString& endpoint, const QString& error);
   void clear_lightserver_runtime_status();
   void update_crosscheck_summary(const std::vector<EndpointObservation>& observations);
-  std::optional<lightserver::BroadcastResult> broadcast_tx_with_failover(const Bytes& tx_bytes, std::string* err,
-                                                                         QString* used_endpoint = nullptr);
+  // Sends the same bytes to one endpoint after another until one gives a verdict. Returns every answer.
+  std::vector<lightserver::BroadcastResult> broadcast_to_endpoints(const Bytes& tx_bytes, std::string* err,
+                                                                   QString* used_endpoint);
+  // Loads <wallet file>.sends, which the CLI shares, into pending_sends_. False if it cannot be used; then
+  // nothing may be sent.
+  bool reload_pending_sends(std::string* err);
+  // A record of `raw` (Tx, TxV2 or TxTimed) for record_and_broadcast.
+  PendingSend make_pending_send(const Bytes& raw, const std::vector<OutPoint>& inputs) const;
+  // The only way this wallet sends a transaction: saved first, kept while it may still be finalized.
+  SendReport record_and_broadcast(PendingSend send, const std::optional<Hash32>& replaces, QString* used_endpoint);
+  // False if the same payment is unfinished and the user does not want to pay a second time.
+  bool confirm_not_a_repeat(const std::string& recipient, std::uint64_t amount);
+  // Applies proofs from a refresh, and drops what they finish.
+  void apply_pending_evidence(const CoinEvidenceMap& evidence);
+  void manage_pending_sends();
+  void cancel_pending_send(const Hash32& txid);
   void render_history_view();
   void render_confidential_receive_views();
   void update_selected_confidential_pending_tx_status_panel();
@@ -533,7 +548,10 @@ class WalletWindow final : public QMainWindow {
   std::vector<WalletUtxo> utxos_;
   QStringList local_history_lines_;
   std::vector<std::string> local_sent_txids_;
+  // For display. pending_sends_ decides which coins may be used.
   std::map<std::string, std::vector<OutPoint>> pending_wallet_spends_;
+  PendingSends pending_sends_;
+  std::string pending_sends_error_{"no wallet is open"};  // why nothing may be sent, or empty
   std::map<OutPoint, WalletStore::PendingSpend> pending_confidential_reservations_;
   std::optional<std::uint64_t> finalized_history_cursor_height_;
   std::optional<std::string> finalized_history_cursor_txid_;

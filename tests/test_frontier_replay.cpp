@@ -3547,6 +3547,34 @@ TEST(test_timed_tx_invalid_body_forfeits_the_bond) {
   ASSERT_EQ(record2.transition.settlement.current_fees, kBond);
 }
 
+// U1: a wallet that reuses a coin it already spent (a server that is behind still lists it) can seal it
+// in a time lock. The envelope is valid, because its body cannot be read, so it is included; the body
+// then fails with "missing utxo" and the bond is lost. The first payment is unaffected.
+TEST(test_timed_tx_sealed_over_an_already_spent_coin_forfeits_the_bond) {
+  auto fx = make_timed_fixture();
+  const auto payment = raw_signed_spend(fx.body_op, fx.body_out, fx.user, fx.user.public_key, fx.body_out.value - 100);
+  const OutPoint paid{Tx::parse(payment)->txid(), 0};
+  const auto s1 = apply_frontier_or_throw(fx.cfg, fx.parent, {payment});
+  ASSERT_TRUE(!has_utxo(s1, fx.body_op) && has_utxo(s1, paid));
+
+  const auto timed = build_timed(fx, s1, 2, AnyTx{timed_body_spend(fx, fx.body_op, fx.body_out)});
+  ASSERT_TRUE(timed.has_value());
+  const auto s2 = apply_frontier_or_throw(fx.cfg, s1, {timed->serialize()});
+  ASSERT_EQ(s2.timed_escrows.size(), 1u);
+  ASSERT_TRUE(!has_utxo(s2, fx.fee_op));
+
+  const auto record3 = make_frontier_record(s2, {}, fx.cfg);
+  consensus::CanonicalDerivedState s3;
+  std::string err;
+  ASSERT_TRUE(consensus::apply_frontier_record(fx.cfg, s2, record3, &s3, &err));
+  ASSERT_EQ(s3.last_timed_settlements.size(), 1u);
+  ASSERT_TRUE(!s3.last_timed_settlements[0].body_applied);
+  ASSERT_EQ(s3.last_timed_settlements[0].body_reject_reason, std::string("missing utxo"));
+  ASSERT_TRUE(s3.timed_escrows.empty() && !has_utxo(s3, consensus::timed_refund_outpoint(timed->txid())));
+  ASSERT_EQ(record3.transition.settlement.current_fees, kBond);
+  ASSERT_TRUE(has_utxo(s3, paid));
+}
+
 // Settlement runs before the settling block's records: a record spending the body's input (here a
 // competing spend by the same owner) conflicts with the already-applied body and is rejected.
 TEST(test_timed_settlement_precedes_records_of_the_settling_block) {

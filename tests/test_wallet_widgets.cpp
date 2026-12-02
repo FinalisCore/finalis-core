@@ -4,6 +4,7 @@
 #include <QByteArray>
 #include <QComboBox>
 #include <QDir>
+#include <QFile>
 #include <QFontMetrics>
 #include <QFormLayout>
 #include <QDateTime>
@@ -29,7 +30,10 @@
 #include "apps/finalis-wallet/widgets/advanced_page.hpp"
 #include "apps/finalis-wallet/widgets/receive_page.hpp"
 #include "apps/finalis-wallet/widgets/send_page.hpp"
+#include "common/address.hpp"
 #include "consensus/monetary.hpp"
+#include "lightserver/server.hpp"
+#include "storage/db.hpp"
 #include "utxo/signing.hpp"
 
 #define private public
@@ -161,7 +165,7 @@ void test_wallet_window_confidential_detail_shows_reservation_gate() {
   const std::string title = window.activity_detail_title_label_->text().toStdString();
   const std::string detail = window.activity_detail_view_->toPlainText().toStdString();
   require(title.find("Reserved") != std::string::npos, "confidential detail title missing reserved state");
-  require(detail.find("Reservation: Pending tx pending-send-1. Reserved. Release gate: tip +1/2") != std::string::npos,
+  require(detail.find("Reservation: Pending tx pending-send-1. Reserved until validator signatures prove") != std::string::npos,
           "confidential detail missing reservation gate");
 }
 
@@ -234,7 +238,7 @@ void test_wallet_window_local_send_stops_pending_once_resolved() {
   require(pending_rows == 1, "only the still-tracked send may show as pending, got " + std::to_string(pending_rows));
   require(status_by_state["submitted, not final"] == "Pending (local)", "tracked send not pending");
   require(status_by_state["finalized on chain"] == "Finalized", "finalized send not shown as finalized");
-  require(status_by_state["released, not finalized"] == "Info", "released send not shown as released");
+  require(status_by_state["finished: check history before paying again"] == "Info", "released send not shown as released");
   require(status_by_state["no longer pending"] == "Info", "untracked send not shown as resolved");
   require(window.activity_pending_count_label_->text().toStdString() == "Pending: 1", "pending chip counts resolved sends");
 }
@@ -566,6 +570,180 @@ void test_onboarding_failed_state_wording_contract() {
 
 }  // namespace
 
+// A real lightserver over a small finalized chain state. It rejects invalid transactions itself and has no
+// transaction index, so every txid is not_found.
+struct TestLightserver {
+  std::unique_ptr<finalis::lightserver::Server> server;
+  QString url;
+
+  explicit TestLightserver(const std::string& dir, std::uint64_t tip) {
+    finalis::storage::DB db;
+    require(db.open(dir), "test lightserver database");
+    finalis::Hash32 hash{};
+    hash.fill(0x21);
+    require(db.set_tip(finalis::storage::TipState{tip, hash}) && db.flush(), "test lightserver tip");
+    db.close();
+    finalis::lightserver::Config cfg;
+    cfg.db_path = dir;
+    cfg.bind_ip = "127.0.0.1";
+    cfg.port = 0;
+    cfg.admin_socket_path.clear();
+    server = std::make_unique<finalis::lightserver::Server>(cfg);
+    require(server->init() && server->start(), "test lightserver start");
+    url = QString("http://127.0.0.1:%1/rpc").arg(server->bound_port());
+  }
+  ~TestLightserver() { server->stop(); }
+};
+
+// U1: the first server gave no answer, so it may hold the payment. The next one's rejection must not turn
+// the result into "rejected": the wallet would free the coins and could pay again from others.
+void test_wallet_failover_unknown_then_rejected_stays_unknown() {
+  TestLightserver rejecting(QDir::tempPath().toStdString() + "/finalis_widget_failover_" +
+                                std::to_string(QCoreApplication::applicationPid()), 100);
+  const std::string dir = QDir::tempPath().toStdString() + "/finalis_widget_failover_record_" +
+                          std::to_string(QCoreApplication::applicationPid());
+  require(QDir().mkpath(QString::fromStdString(dir)), "failover test directory");
+  finalis::wallet::WalletWindow window;
+  finalis::wallet::WalletWindow::LoadedWallet wallet;
+  wallet.file_path = dir + "/wallet.json";
+  wallet.network_name = "mainnet";
+  window.wallet_ = wallet;
+  const auto send = [&](std::uint8_t tag) {
+    finalis::OutPoint coin{};
+    coin.txid.fill(tag);
+    // Not a valid transaction, so a server that answers rejects it.
+    auto record = window.make_pending_send(finalis::Bytes{1, 2, tag}, {coin});
+    record.txid.fill(tag);
+    QString used;
+    return window.record_and_broadcast(std::move(record), std::nullopt, &used);
+  };
+  window.set_lightserver_endpoints({"http://127.0.0.1:1/rpc", rejecting.url});
+  const auto unknown = send(0x31);
+  require(unknown.attempted && unknown.pending && unknown.outcome == finalis::lightserver::BroadcastOutcome::Ambiguous,
+          "a rejection after an unanswered attempt dropped the send");
+  window.set_lightserver_endpoints({rejecting.url});
+  const auto rejected = send(0x32);
+  require(rejected.attempted && !rejected.pending &&
+              rejected.outcome == finalis::lightserver::BroadcastOutcome::Rejected,
+          "the only server's verdict must free the coins");
+  require(window.pending_sends_.pending().size() == 1, "only the unknown send stays recorded");
+}
+
+// U1: "not_found" says nothing about a payment another node may still hold, however old it is.
+void test_wallet_refresh_keeps_coins_of_a_payment_that_is_not_found() {
+  TestLightserver server(QDir::tempPath().toStdString() + "/finalis_widget_refresh_" +
+                             std::to_string(QCoreApplication::applicationPid()), 100);
+  std::array<std::uint8_t, 20> pkh{};
+  pkh.fill(0x61);
+  finalis::Hash32 coin_txid{};
+  coin_txid.fill(0x62);
+  const finalis::OutPoint coin{coin_txid, 0};
+  const std::string txid(64, 'a');
+
+  finalis::wallet::WalletWindow::RefreshRequest request;
+  request.wallet_address = QString::fromStdString(*finalis::address::encode_p2pkh("sc", pkh));
+  request.wallet_network_name = "mainnet";
+  request.endpoints = QStringList{server.url};
+  request.previous_tip_height = 99;
+  request.local_sent_txids = {txid};
+  request.pending_wallet_spends[txid] = {coin};
+  // The old wallet freed these coins after two blocks and two minutes. Age no longer matters: the request
+  // does not even carry it.
+
+  finalis::wallet::WalletWindow window;
+  const auto result = finalis::wallet::WalletWindow::build_refresh_result(request, window.background_threads_);
+  require(result.success, "refresh failed: " + result.error.toStdString());
+  require(result.pending_wallet_spends.count(txid) == 1, "a not_found payment's coins were released");
+  require(result.remove_pending_txids.empty() && result.remove_sent_txids.empty(), "a not_found payment was dropped");
+}
+
+// U1, through the only function that sends: an unanswered payment is on disk with its coin reserved, also
+// for a new window and for the CLI (same file). Only a proof frees it, and a damaged file stops sends.
+void test_wallet_keeps_an_unanswered_payment_until_a_proof_finishes_it() {
+  using finalis::wallet::CoinEvidence;
+  using finalis::wallet::PendingSendsFile;
+  using finalis::wallet::UtxoProofStatus;
+  const std::string dir = QDir::tempPath().toStdString() + "/finalis_widget_record_" +
+                          std::to_string(QCoreApplication::applicationPid());
+  require(QDir().mkpath(QString::fromStdString(dir)), "record test directory");
+  const std::string key_file = dir + "/wallet.json";
+  const std::string record_file = finalis::wallet::pending_sends_path(key_file);
+  finalis::Hash32 coin_txid{};
+  coin_txid.fill(0x71);
+  const finalis::OutPoint coin{coin_txid, 3};
+
+  const auto open_wallet = [&](finalis::wallet::WalletWindow& window) {
+    finalis::wallet::WalletWindow::LoadedWallet wallet;
+    wallet.file_path = key_file;
+    wallet.network_name = "mainnet";
+    window.wallet_ = wallet;
+    window.tip_height_ = 100;
+    window.balance_verified_height_ = 103;  // another server was ahead
+    window.utxos_.clear();
+    window.set_lightserver_endpoints({"http://127.0.0.1:1/rpc"});  // nothing answers
+  };
+  finalis::Tx tx;
+  tx.inputs.push_back(finalis::TxIn{coin.txid, coin.index, {}, 0xFFFFFFFF});
+  tx.outputs.push_back(finalis::TxOut{5, finalis::Bytes{1}});
+  const auto raw = tx.serialize();
+  {
+    finalis::wallet::WalletWindow window;
+    open_wallet(window);
+    auto send = window.make_pending_send(raw, {coin});
+    require(send.txid == tx.txid(), "record txid");
+    require(send.min_proof_height == 103, "a proof older than the newest known height must not count");
+    send.recipient = "alice";
+    send.amount = 5;
+    QString used;
+    const auto report = window.record_and_broadcast(std::move(send), std::nullopt, &used);
+    require(report.attempted && report.pending, "an unanswered payment was dropped");
+    require(report.outcome == finalis::lightserver::BroadcastOutcome::Ambiguous, "unanswered is unknown");
+    require(window.pending_wallet_reserved_outpoints().count(coin) == 1, "its coin was not reserved");
+    const auto again = window.record_and_broadcast(window.make_pending_send(finalis::Bytes{1, 2}, {coin}), std::nullopt, &used);
+    require(!again.attempted, "another transaction used the reserved coin");
+  }
+  {
+    std::string err;
+    auto cli = PendingSendsFile::open(record_file, &err);  // what finalis-cli opens for this key file
+    require(cli != nullptr && cli->sends.find(tx.txid()) != nullptr, "the CLI does not see the payment");
+    require(cli->sends.find(tx.txid())->raw == raw, "the exact signed bytes were not kept");
+    finalis::wallet::WalletWindow busy;
+    open_wallet(busy);
+    QString used;
+    require(!busy.reload_pending_sends(&err) && !err.empty(), "a record in use by another program was ignored");
+    require(!busy.record_and_broadcast(busy.make_pending_send(finalis::Bytes{9}, {coin}), std::nullopt, &used).attempted,
+            "sent while another program held the record");
+  }
+  {
+    finalis::wallet::WalletWindow window;
+    open_wallet(window);
+    require(window.reload_pending_sends(nullptr), "reopen the record");
+    require(window.pending_wallet_reserved_outpoints().count(coin) == 1, "a new window forgot the coin");
+    require(window.pending_sends_.same_payment("alice", 5) != nullptr, "a new window forgot the payment");
+    window.apply_pending_evidence({});
+    window.apply_pending_evidence({{coin, CoinEvidence{UtxoProofStatus::Unspent, 5'000}}});
+    window.apply_pending_evidence({{coin, CoinEvidence{UtxoProofStatus::Spent, 102}}});  // before it was made
+    require(window.pending_sends_.find(tx.txid()) != nullptr, "freed without a valid proof");
+    window.apply_pending_evidence({{coin, CoinEvidence{UtxoProofStatus::Spent, 103}}});
+    require(window.pending_sends_.pending().empty(), "a proof did not finish it");
+    require(window.pending_wallet_reserved_outpoints().count(coin) == 1, "a spent coin was offered again");
+  }
+  QFile file(QString::fromStdString(record_file));
+  require(file.resize(file.size() - 1), "damage the record");
+  finalis::wallet::WalletWindow window;
+  open_wallet(window);
+  std::string err;
+  QString used;
+  finalis::OutPoint other = coin;
+  other.index = 4;
+  require(!window.reload_pending_sends(&err) && err.find("damaged") != std::string::npos, "damage was not reported");
+  const auto report = window.record_and_broadcast(window.make_pending_send(raw, {other}), std::nullopt, &used);
+  require(!report.attempted && report.error.find("damaged") != std::string::npos, "sent with a damaged record");
+  QString prev_err;
+  require(!window.send_available_prevs(nullptr, nullptr, nullptr, &prev_err).has_value() && prev_err.contains("damaged"),
+          "coins were offered with a damaged record");
+}
+
 int main(int argc, char** argv) {
   char settings_dir_template[] = "/tmp/finalis-widget-tests-XXXXXX";
   char* settings_dir = mkdtemp(settings_dir_template);
@@ -592,6 +770,9 @@ int main(int argc, char** argv) {
     std::cout << "Starting test 4: test_wallet_window_local_filter_preserves_rendered_ordering" << std::endl;
     test_wallet_window_local_filter_preserves_rendered_ordering();
     test_wallet_window_local_send_stops_pending_once_resolved();
+    test_wallet_failover_unknown_then_rejected_stays_unknown();
+    test_wallet_refresh_keeps_coins_of_a_payment_that_is_not_found();
+    test_wallet_keeps_an_unanswered_payment_until_a_proof_finishes_it();
     test_wallet_window_recipient_label_follows_send_mode();
     test_onboarding_funds_without_a_record_use_the_wallet_balance();
     test_receive_page_text_is_not_clipped();

@@ -55,6 +55,9 @@ inline constexpr int kFreezeExitCode = 75;
 
 struct NodeConfig {
   NetworkConfig network{mainnet_network()};
+  // Oldest tip with which wallet submissions are still taken. 0: detail::max_submission_tip_age_s (tests
+  // set it; there is no flag).
+  std::uint64_t max_submission_tip_age_s{0};
   bool allow_unsafe_genesis_override{false};
   // --unsafe-discard-vote-lock-at-height: drop a quarantined (unreadable) consensus safety row at
   // exactly this height instead of abstaining there. Ignored unless such a row exists.
@@ -943,6 +946,8 @@ class Node {
   bool should_mute_peer_locked(int peer_id) const;
   std::size_t peer_count() const;
   std::size_t established_peer_count() const;
+  // Why a wallet's submission cannot reach the chain from here, or empty (detail::submission_refusal).
+  std::string submission_refusal_locked() const;
   std::size_t outbound_peer_count() const;
   std::string peer_ip_for_locked(int peer_id) const;
   bool is_bootstrap_peer_ip(const std::string& ip) const;
@@ -1413,6 +1418,7 @@ class Node {
   mutable std::uint64_t last_logged_missing_bootstrap_committee_height_{0};
   std::uint64_t startup_ms_{0};
   std::map<int, PubKey32> peer_validator_pubkeys_;
+  std::set<int> lightserver_peers_;  // by their VERSION: relays of wallet submissions, not the network
   std::map<int, p2p::FinalizedTipMsg> peer_finalized_tips_;
   std::map<int, std::uint64_t> peer_finalized_tip_seen_ms_;
   std::map<std::pair<int, std::uint64_t>, std::uint64_t> get_transition_by_height_last_req_ms_;

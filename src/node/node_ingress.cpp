@@ -210,6 +210,20 @@ void Node::on_tx(int peer_id, const Bytes& payload, const Hash32& payload_id, bo
     std::lock_guard<std::mutex> lk(mu_);
     if (accepted_tx_payloads_.contains(payload_id)) return;
   }
+  // SAFETY (U1): "accepted" tells a wallet that the transaction is on its way. Checked before the pools,
+  // so one this node already holds is not called accepted again either. Gossip is unaffected.
+  if (reply) {
+    std::string refusal;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      refusal = submission_refusal_locked();
+    }
+    if (!refusal.empty()) {
+      log_line("tx-submission-refused peer_id=" + std::to_string(peer_id) + " reason=\"" + refusal + "\"");
+      send_result(zero_hash(), false, refusal);
+      return;
+    }
+  }
   auto m = p2p::de_tx(payload);
   if (!m.has_value()) {
     {

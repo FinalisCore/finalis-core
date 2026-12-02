@@ -45,6 +45,7 @@
 #include "common/trusted_proxy.hpp"
 #include "wallet/confidential_builder.hpp"
 #include "wallet/light_verifier.hpp"
+#include "wallet/pending_sends.hpp"
 #include "wallet/verified_balance.hpp"
 #include "common/keystore.hpp"
 #include "common/merkle.hpp"
@@ -13301,6 +13302,44 @@ TEST(test_light_verifier_checks_utxos_over_rpc_and_refuses_a_lying_server) {
                                                                            wallet::UtxoProofStatus::Different}));
   ASSERT_EQ(verifier->trusted_epoch_start(), consensus::committee_epoch_start(tip, 2));
 
+  // U1: each coin is proven on its own, at its own height. What cannot be proven finishes nothing.
+  {
+    std::optional<std::pair<OutPoint, Bytes>> wrong_leaf;
+    for (const auto& [op, entry] : utxos) {
+      if (op.txid == real_op.txid && op.index == real_op.index) continue;
+      wrong_leaf = {op, wallet::transparent_utxo_leaf(entry.out.value + 1, entry.out.script_pubkey)};
+      break;
+    }
+    ASSERT_TRUE(wrong_leaf.has_value());
+    const std::vector<wallet::PendingCoin> coins = {
+        {claims[0].first, claims[0].second}, {claims[1].first, claims[1].second}, {wrong_leaf->first, wrong_leaf->second}};
+    const auto evidence = wallet::prove_coins(&*verifier, url, coins, &err);
+    ASSERT_EQ(evidence.size(), 2u);  // a coin with other contents is no evidence
+    ASSERT_TRUE(evidence.at(real_op).status == wallet::UtxoProofStatus::Unspent);
+    ASSERT_TRUE(evidence.at(unknown_op).status == wallet::UtxoProofStatus::Spent);
+    ASSERT_EQ(evidence.at(real_op).height, tip);
+    ASSERT_EQ(evidence.at(unknown_op).height, tip);
+    ASSERT_TRUE(wallet::prove_coins(&*verifier, "http://127.0.0.1:1/rpc", coins, &err).empty());
+    ASSERT_TRUE(wallet::prove_coins(nullptr, url, coins, &err).empty());
+    auto wrong_chain = genesis_hash;
+    wrong_chain[0] ^= 1;
+    auto foreign = wallet::LightVerifier::from_genesis(cfg.network, *doc, wrong_chain);
+    ASSERT_TRUE(wallet::prove_coins(&*foreign, url, coins, &err).empty());
+
+    wallet::PendingSends sends;
+    wallet::PendingSend send;
+    send.txid.fill(0x11);
+    send.raw = Bytes{1};
+    send.inputs = {coins[1]};
+    send.min_proof_height = tip + 1;  // made after the proof: absent may mean "not created yet"
+    ASSERT_TRUE(sends.begin(send, std::nullopt, nullptr));
+    ASSERT_TRUE(sends.apply(evidence).empty());
+    wallet::PendingSends current;
+    send.min_proof_height = tip;
+    ASSERT_TRUE(current.begin(send, std::nullopt, nullptr));
+    ASSERT_EQ(current.apply(evidence).size(), 1u);
+  }
+
   // Saved progress resumes on a fresh verifier; another chain's or garbage state is refused.
   auto resumed = wallet::LightVerifier::from_genesis(cfg.network, *doc, genesis_hash);
   ASSERT_TRUE(resumed->load(verifier->save()));
@@ -16830,4 +16869,871 @@ TEST(test_dialback_rejects_an_address_nobody_listens_on) {
     return "[::1]:" + std::to_string(dead);
   });
   ASSERT_TRUE(!r.in_addrman);
+}
+
+// A node that missed an upgrade follows the chain over the connections it already has. Once those drop
+// (here: it restarts, still on the old release) every peer refuses its handshake
+// (consensus-rules-fingerprint-mismatch), so nothing it takes in can reach the chain. It still answers
+// broadcast_tx with accepted (U1, tests/KNOWN_DEFECTS.md).
+namespace {
+
+enum class UpgradeKind { Signaled, FixedHeight };
+
+struct OutdatedNodeFixture {
+  UpgradeKind kind{UpgradeKind::Signaled};
+  Cluster cluster;
+  consensus::UpgradeDef def{};
+  std::uint64_t activation{0};
+  Hash32 domain{};
+  std::size_t sender_key{0};
+  std::vector<std::pair<OutPoint, TxOut>> coins;  // the sender's, largest first, unspent on every node
+
+  node::Node& updated() { return *cluster.nodes[0]; }
+  node::Node& outdated() { return *cluster.nodes[3]; }
+  const crypto::KeyPair& sender() const {
+    static const auto keys = node::Node::deterministic_test_keypairs();
+    return keys[sender_key];
+  }
+  Bytes sender_priv() const { return Bytes(sender().private_key.begin(), sender().private_key.end()); }
+  std::array<std::uint8_t, 20> sender_pkh() const {
+    return crypto::h160(Bytes(sender().public_key.begin(), sender().public_key.end()));
+  }
+
+  void pause_updated(bool pause) {
+    for (std::size_t i = 0; i < 3; ++i) cluster.nodes[i]->pause_proposals_for_test(pause);
+  }
+
+  // Lets the three updated nodes finalize `blocks` more heights.
+  bool advance_chain(std::uint64_t blocks) {
+    const auto target = updated().status().height + blocks;
+    pause_updated(false);
+    return wait_for([&]() {
+      for (std::size_t i = 0; i < 3; ++i) {
+        if (cluster.nodes[i]->status().height < target) return false;
+      }
+      return true;
+    }, ci_timeout_seconds(120));
+  }
+
+  // Restarts node 3 on its database. `release` installs the upgrade, otherwise it stays on the old code.
+  void restart_node3(bool release) {
+    cluster.nodes[3]->stop();
+    cluster.nodes[3].reset();
+    auto cfg = cluster.configs[3];
+    if (release && kind == UpgradeKind::FixedHeight) {
+      cfg.network.upgrade_signal_activation_height = activation;
+      cluster.configs[3] = cfg;
+    }
+    auto n = std::make_unique<node::Node>(cfg);
+    if (!n->init()) throw std::runtime_error("node 3 init failed after restart");
+    if (kind == UpgradeKind::Signaled) {
+      n->set_known_upgrades_for_test(release ? std::vector<consensus::UpgradeDef>{def}
+                                             : std::vector<consensus::UpgradeDef>{});
+    }
+    cluster.nodes[3] = std::move(n);
+    cluster.nodes[3]->start();
+  }
+
+  // What a wallet does: broadcast_tx on the lightserver beside node `i`, relayed to that node over P2P.
+  // Not for an updated node after a signaled test upgrade: set_known_upgrades_for_test reaches only the
+  // node, so its lightserver keeps the old fingerprint and is refused. Use fixed height or the node intake.
+  std::string broadcast(std::size_t i, const Bytes& raw) {
+    lightserver::Config lcfg;
+    lcfg.network = cluster.configs[i].network;
+    lcfg.db_path = cluster.configs[i].db_path;
+    lcfg.tx_relay_port = cluster.configs[i].p2p_port;
+    lcfg.admin_socket_path.clear();
+    lightserver::Server ls(lcfg);
+    if (!ls.init()) throw std::runtime_error("lightserver init failed");
+    return ls.handle_rpc_for_test(std::string(R"({"jsonrpc":"2.0","id":1,"method":"broadcast_tx","params":{"tx_hex":")") +
+                                  hex_encode(raw) + R"("}})");
+  }
+
+  // Finalized on the updated chain. Throws rather than report a failed read as "not finalized".
+  bool on_chain(const Hash32& txid) {
+    std::optional<bool> found;
+    const bool read = wait_for([&]() {
+      storage::DB db;
+      if (!db.open_readonly(cluster.configs[0].db_path)) return false;
+      found = db.get_tx_index(txid).has_value();
+      return true;
+    }, ci_timeout_seconds(30));
+    if (!read) throw std::runtime_error("cannot read node 0's database");
+    return *found;
+  }
+
+  bool unspent(const OutPoint& op) {
+    for (const auto& [have, out] : updated().find_utxos_by_pubkey_hash_for_test(sender_pkh())) {
+      if (have.txid == op.txid && have.index == op.index) return true;
+    }
+    return false;
+  }
+
+  std::uint64_t received(const std::array<std::uint8_t, 20>& pkh) {
+    std::uint64_t total = 0;
+    for (const auto& [op, out] : updated().find_utxos_by_pubkey_hash_for_test(pkh)) total += out.value;
+    return total;
+  }
+
+  Tx payment(std::size_t coin, std::uint64_t amount, const std::array<std::uint8_t, 20>& to) {
+    constexpr std::uint64_t kFee = 10'000;
+    std::string err;
+    const auto tx = build_signed_p2pkh_tx_single_input(
+        domain, coins[coin].first, coins[coin].second, sender_priv(),
+        {TxOut{amount, address::p2pkh_script_pubkey(to)},
+         TxOut{coins[coin].second.value - amount - kFee, address::p2pkh_script_pubkey(sender_pkh())}},
+        &err);
+    if (!tx.has_value()) throw std::runtime_error("build payment: " + err);
+    return *tx;
+  }
+
+  // A short lock: coin 0 pays the fee and the bond, coin 1 is spent by the sealed body.
+  TxTimed time_lock(std::uint64_t unlock, const std::array<std::uint8_t, 20>& to) {
+    const auto epoch = consensus::committee_epoch_start(unlock, cluster.configs[0].network.committee_epoch_blocks);
+    const auto body = build_signed_p2pkh_tx_single_input(
+        timed_body_chain_domain(domain), coins[1].first, coins[1].second, sender_priv(),
+        {TxOut{coins[1].second.value - 500, address::p2pkh_script_pubkey(to)}});
+    std::optional<storage::FinalizedCommitteeCheckpoint> checkpoint;
+    {
+      storage::DB db;
+      if (!db.open_readonly(cluster.configs[3].db_path)) throw std::runtime_error("open node 3 db");
+      checkpoint = db.get_finalized_committee_checkpoint(epoch);
+    }
+    if (!body.has_value() || !checkpoint.has_value()) throw std::runtime_error("time lock inputs");
+    const auto sender_script = address::p2pkh_script_pubkey(sender_pkh());
+    TimedTxParams params;
+    params.fee_outpoint = coins[0].first;
+    params.fee_prev_out = coins[0].second;
+    params.prepaid_fee = consensus::timed_min_prepaid_fee(timed_envelope_bytes_bound(MAX_COMMITTEE, 1024));
+    params.forfeit_bond = consensus::kTxTimedMinForfeitBond;
+    params.bond_refund_script = sender_script;
+    params.fee_change = TxOut{coins[0].second.value - params.forfeit_bond - params.prepaid_fee, sender_script};
+    params.unlock_height = unlock;
+    params.committee_epoch = epoch;
+    params.committee_root = consensus::committee_bls_key_root(checkpoint->ordered_bls_keys);
+    params.committee_keys = checkpoint->ordered_bls_keys;
+    params.threshold =
+        static_cast<std::uint32_t>(consensus::time_signature_threshold(checkpoint->ordered_bls_keys.size()));
+    Hash32 seed{};
+    seed.fill(0x7d);
+    const auto timed = build_signed_timed_tx(domain, params, AnyTx{*body}, sender_priv(), seed);
+    if (!timed.has_value()) throw std::runtime_error("build time lock");
+    return *timed;
+  }
+};
+
+bool broadcast_accepted(const std::string& response) { return response.find("\"accepted\":true") != std::string::npos; }
+
+std::array<std::uint8_t, 20> outdated_test_recipient(std::uint8_t fill) {
+  std::array<std::uint8_t, 20> pkh{};
+  pkh.fill(fill);
+  return pkh;
+}
+
+// Four validators; nodes 0-2 have the upgrade and node 3 does not. Past the activation all four stop at
+// one tip, early in an epoch, then node 3 restarts on the old release. On return it is cut off and nodes
+// 0-2 are paused at that tip.
+std::unique_ptr<OutdatedNodeFixture> make_outdated_node_fixture(UpgradeKind kind, const std::string& base) {
+  auto f = std::make_unique<OutdatedNodeFixture>();
+  f->kind = kind;
+  constexpr std::uint64_t kFixedHeight = 40;
+  f->cluster = make_cluster(base, 4, 4, MAX_COMMITTEE, [&](node::NodeConfig& cfg) {
+    if (kind != UpgradeKind::FixedHeight) return;
+    cfg.network.upgrade_signal_activation_height =
+        cfg.node_id == 3 ? std::numeric_limits<std::uint64_t>::max() : kFixedHeight;
+  });
+  auto& nodes = f->cluster.nodes;
+  if (kind == UpgradeKind::FixedHeight) {
+    f->activation = kFixedHeight;
+  } else {
+    Hash32 fp{};
+    fp.fill(0x4F);
+    f->def = consensus::UpgradeDef{consensus::upgrade_id("outdated-node-it", fp), "outdated-node-it", 0};
+    for (std::size_t i = 0; i < 3; ++i) nodes[i]->set_known_upgrades_for_test({f->def});
+    nodes[3]->set_known_upgrades_for_test({});
+    if (!wait_for([&]() {
+          const auto rec = upgrade_record_on(*nodes[0], f->def.id);
+          if (!rec.has_value() || rec->state != consensus::UpgradeState::Active) return false;
+          f->activation = rec->activation_height;
+          return true;
+        }, ci_timeout_seconds(240))) {
+      throw std::runtime_error("no activation:" + activation_cluster_state(nodes, f->def.id));
+    }
+  }
+
+  // Past the activation, early in an epoch (room for a lock), with two large coins.
+  const auto keys = node::Node::deterministic_test_keypairs();
+  const auto epoch_blocks = f->cluster.configs[0].network.committee_epoch_blocks;
+  const std::uint64_t coin_min = consensus::kTxTimedMinForfeitBond + 10'000'000;
+  bool ready = false;
+  for (int attempt = 0; attempt < 8 && !ready; ++attempt) {
+    if (!wait_for([&]() {
+          const auto next = nodes[0]->status().height + 1;
+          const auto into = next - consensus::committee_epoch_start(next, epoch_blocks);
+          return next > f->activation + 2 && into >= 1 && into <= 8 &&
+                 find_funded_test_wallet(*nodes[0], keys, 2 * coin_min, 2).has_value();
+        }, ci_timeout_seconds(240))) {
+      throw std::runtime_error("no funded wallet early in an epoch");
+    }
+    for (auto& n : nodes) n->pause_proposals_for_test(true);
+    if (!wait_for_stable_same_tip(nodes, ci_timeout_seconds(30))) {
+      throw std::runtime_error("no common tip: node 0 h=" + std::to_string(nodes[0]->status().height) +
+                               " node 3 h=" + std::to_string(nodes[3]->status().height));
+    }
+    const auto next = nodes[0]->status().height + 1;
+    const auto into = next - consensus::committee_epoch_start(next, epoch_blocks);
+    const auto funded = find_funded_test_wallet(*nodes[3], keys, 2 * coin_min, 2);
+    if (into <= epoch_blocks - 16 && funded.has_value()) {
+      f->sender_key = funded->key_index;
+      f->coins = funded->utxos;
+      std::sort(f->coins.begin(), f->coins.end(),
+                [](const auto& a, const auto& b) { return a.second.value > b.second.value; });
+      ready = f->coins[0].second.value >= coin_min && f->coins[1].second.value >= coin_min;
+    }
+    if (!ready) {
+      for (auto& n : nodes) n->pause_proposals_for_test(false);
+    }
+  }
+  if (!ready) throw std::runtime_error("cluster never reached the start state");
+  f->domain = node_chain_domain(nodes[0]);
+
+  const auto rejected = [&]() {
+    std::uint64_t total = 0;
+    for (std::size_t i = 0; i < 3; ++i) total += nodes[i]->status().rejected_consensus_rules;
+    return total;
+  };
+  const auto before = rejected();
+  f->restart_node3(false);
+  // Cut off: the restarted node's handshakes are refused and it has no peer.
+  if (!wait_for([&]() { return rejected() + nodes[3]->status().rejected_consensus_rules > before &&
+                               nodes[3]->status().peers == 0; }, ci_timeout_seconds(60))) {
+    throw std::runtime_error("node 3 is not cut off: peers=" + std::to_string(nodes[3]->status().peers));
+  }
+  if (nodes[3]->status().height != nodes[0]->status().height) throw std::runtime_error("node 3 is not at the common tip");
+  std::cout << "outdated-node kind=" << (kind == UpgradeKind::Signaled ? "signaled" : "fixed-height")
+            << " activation=" << f->activation << " tip=" << nodes[3]->status().height
+            << " halt_reason=" << nodes[3]->quorum_diagnosis_for_test().halt_reason
+            << " upgrade_required_height=" << nodes[3]->quorum_diagnosis_for_test().upgrade_required_height
+            << " abstaining=" << nodes[3]->abstaining_at_height_for_test(nodes[3]->status().height + 1) << "\n";
+  return f;
+}
+
+// U1. The answer a wallet gets from a cut-off outdated node must not be "accepted".
+void run_outdated_node_must_not_accept(UpgradeKind kind, bool time_lock, const std::string& base) {
+  auto f = make_outdated_node_fixture(kind, base);
+  const auto to = outdated_test_recipient(0xA1);
+  const auto tip = f->outdated().status().height;
+  Hash32 txid{};
+  Bytes raw;
+  if (time_lock) {
+    const auto timed = f->time_lock(tip + 8, to);
+    txid = timed.txid();
+    raw = timed.serialize();
+  } else {
+    const auto tx = f->payment(0, 1'000'000, to);
+    txid = tx.txid();
+    raw = tx.serialize();
+  }
+  const auto response = f->broadcast(3, raw);
+  // Evidence first: whatever it answered, the transaction does not reach the chain.
+  ASSERT_TRUE(f->advance_chain(12));
+  // Refused redials and the lightserver's own connection count as peers for a moment.
+  ASSERT_TRUE(wait_for([&]() { return f->outdated().status().peers == 0; }, ci_timeout_seconds(30)));
+  ASSERT_EQ(f->outdated().status().height, tip);
+  ASSERT_TRUE(!f->on_chain(txid));
+  ASSERT_EQ(f->received(to), 0u);
+  std::cout << "outdated-node " << (time_lock ? "lock" : "payment") << " on_chain=0 response=" << response << "\n";
+  ASSERT_TRUE(!broadcast_accepted(response));
+}
+
+}  // namespace
+
+TEST(test_outdated_node_must_not_accept_payment_after_signaled_upgrade) {
+  run_outdated_node_must_not_accept(UpgradeKind::Signaled, false, unique_test_base("/tmp/finalis_it_u1_pay_signaled"));
+}
+
+TEST(test_outdated_node_must_not_accept_time_lock_after_signaled_upgrade) {
+  run_outdated_node_must_not_accept(UpgradeKind::Signaled, true, unique_test_base("/tmp/finalis_it_u1_lock_signaled"));
+}
+
+TEST(test_outdated_node_must_not_accept_payment_after_fixed_height_upgrade) {
+  run_outdated_node_must_not_accept(UpgradeKind::FixedHeight, false, unique_test_base("/tmp/finalis_it_u1_pay_fixed"));
+}
+
+TEST(test_outdated_node_must_not_accept_time_lock_after_fixed_height_upgrade) {
+  run_outdated_node_must_not_accept(UpgradeKind::FixedHeight, true, unique_test_base("/tmp/finalis_it_u1_lock_fixed"));
+}
+
+// A cut-off node that took the transaction earlier must not call it accepted when the wallet sends it
+// again, and must not say that it has nothing either.
+TEST(test_outdated_node_gives_no_verdict_on_a_payment_it_already_holds) {
+  for (const auto kind : {UpgradeKind::Signaled, UpgradeKind::FixedHeight}) {
+    auto f = make_outdated_node_fixture(kind, unique_test_base("/tmp/finalis_it_u1_held"));
+    const auto tx = f->payment(0, 1'000'000, outdated_test_recipient(0xA8));
+    ASSERT_TRUE(f->outdated().inject_tx_for_test(tx, true));
+    ASSERT_TRUE(f->outdated().mempool_contains_for_test(tx.txid()));
+    const auto response = f->broadcast(3, tx.serialize());
+    if (broadcast_accepted(response)) throw std::runtime_error("accepted again: " + response);
+    ASSERT_TRUE(lightserver::parse_broadcast_response(response, nullptr).outcome ==
+                lightserver::BroadcastOutcome::Ambiguous);
+    ASSERT_TRUE(response.find("accepted nothing") == std::string::npos);
+  }
+}
+
+// Two outdated nodes connected only to each other, and the updated majority out of reach. Each has an
+// established peer with the same rules, so only the age of the tip shows that they are cut off.
+TEST(test_outdated_nodes_connected_only_to_each_other_do_not_accept) {
+  constexpr std::uint64_t kHeight = 40;
+  constexpr std::uint64_t kMaxTipAgeS = 90;  // above the 60 s a block may be dated ahead
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_u1_island"), 7, 7, MAX_COMMITTEE,
+                              [&](node::NodeConfig& cfg) {
+                                const bool old = cfg.node_id >= 5;
+                                cfg.network.upgrade_signal_activation_height =
+                                    old ? std::numeric_limits<std::uint64_t>::max() : kHeight;
+                                cfg.max_submission_tip_age_s = kMaxTipAgeS;
+                              });
+  auto& nodes = cluster.nodes;
+  const auto keys = node::Node::deterministic_test_keypairs();
+  std::optional<FundedTestWallet> funded;
+  ASSERT_TRUE(wait_for([&]() {
+    for (const auto& n : nodes) {
+      if (n->status().height < kHeight + 2) return false;
+    }
+    funded = find_funded_test_wallet(*nodes[6], keys, 2'000'000, 1);
+    return funded.has_value();
+  }, ci_timeout_seconds(240)));
+  for (std::size_t i : {std::size_t{5}, std::size_t{6}}) {
+    nodes[i]->stop();
+    nodes[i].reset();
+  }
+  for (std::size_t i : {std::size_t{5}, std::size_t{6}}) {
+    nodes[i] = std::make_unique<node::Node>(cluster.configs[i]);
+    ASSERT_TRUE(nodes[i]->init());
+    nodes[i]->start();
+  }
+  ASSERT_TRUE(wait_for([&]() { return nodes[5]->status().established_peers == 1 && nodes[6]->status().established_peers == 1; },
+                       ci_timeout_seconds(90)));
+  const auto stuck = nodes[6]->status().height;
+  ASSERT_TRUE(wait_for([&]() { return nodes[0]->status().height > stuck + 10; }, ci_timeout_seconds(120)));
+
+  const auto& sender = keys[funded->key_index];
+  const auto& coin = funded->utxos.front();
+  std::string err;
+  const auto tx = build_signed_p2pkh_tx_single_input(
+      node_chain_domain(nodes[6]), coin.first, coin.second, Bytes(sender.private_key.begin(), sender.private_key.end()),
+      {TxOut{coin.second.value - 10'000, address::p2pkh_script_pubkey(outdated_test_recipient(0xA9))}}, &err);
+  ASSERT_TRUE(tx.has_value());
+  lightserver::Config lcfg;
+  lcfg.network = cluster.configs[6].network;
+  lcfg.db_path = cluster.configs[6].db_path;
+  lcfg.tx_relay_port = cluster.configs[6].p2p_port;
+  lcfg.admin_socket_path.clear();
+  lightserver::Server ls(lcfg);
+  ASSERT_TRUE(ls.init());
+  // Not a race with the clock: the tip cannot move, and at most 60 s of it can lie ahead.
+  std::this_thread::sleep_for(std::chrono::seconds(kMaxTipAgeS + 65));
+  ASSERT_EQ(nodes[6]->status().height, stuck);
+  ASSERT_EQ(nodes[6]->status().established_peers, 1u);
+  const auto response = ls.handle_rpc_for_test(
+      std::string(R"({"jsonrpc":"2.0","id":1,"method":"broadcast_tx","params":{"tx_hex":")") +
+      hex_encode(tx->serialize()) + R"("}})");
+  std::cout << "outdated-node island response=" << response << "\n";
+  ASSERT_TRUE(!broadcast_accepted(response));
+  ASSERT_TRUE(response.find("not following the chain") != std::string::npos);
+  ASSERT_TRUE(!nodes[6]->mempool_contains_for_test(tx->txid()));
+}
+
+// The payment is unconfirmed and its coin unspent. The same signed bytes sent through an updated node
+// confirm, and sending them again pays nothing more.
+TEST(test_outdated_node_payment_leaves_coins_unspent_and_same_bytes_pay_once) {
+  auto f = make_outdated_node_fixture(UpgradeKind::FixedHeight, unique_test_base("/tmp/finalis_it_u1_same_bytes"));
+  const auto to = outdated_test_recipient(0xA2);
+  const auto tx = f->payment(0, 1'000'000, to);
+  ASSERT_TRUE(f->outdated().inject_tx_for_test(tx, true));
+  ASSERT_TRUE(f->advance_chain(12));
+  ASSERT_TRUE(!f->on_chain(tx.txid()));
+  ASSERT_TRUE(f->unspent(f->coins[0].first));
+  ASSERT_TRUE(broadcast_accepted(f->broadcast(0, tx.serialize())));
+  ASSERT_TRUE(wait_for([&]() { return f->on_chain(tx.txid()); }, ci_timeout_seconds(60)));
+  const auto again = f->broadcast(0, tx.serialize());
+  ASSERT_TRUE(!broadcast_accepted(again));
+  ASSERT_TRUE(again.find("tx_duplicate") != std::string::npos);
+  ASSERT_TRUE(f->advance_chain(8));
+  ASSERT_EQ(f->received(to), 1'000'000u);
+}
+
+// A new payment that spends the same coin replaces the stuck one for good.
+TEST(test_outdated_node_new_payment_from_the_same_coin_pays_once) {
+  auto f = make_outdated_node_fixture(UpgradeKind::FixedHeight, unique_test_base("/tmp/finalis_it_u1_same_coin"));
+  const auto to = outdated_test_recipient(0xA3);
+  const auto stuck = f->payment(0, 1'000'000, to);
+  const auto retry = f->payment(0, 1'000'001, to);
+  ASSERT_TRUE(f->outdated().inject_tx_for_test(stuck, true));
+  ASSERT_TRUE(broadcast_accepted(f->broadcast(0, retry.serialize())));
+  f->pause_updated(false);
+  ASSERT_TRUE(wait_for([&]() { return f->on_chain(retry.txid()); }, ci_timeout_seconds(60)));
+  ASSERT_TRUE(!broadcast_accepted(f->broadcast(0, stuck.serialize())));
+  f->restart_node3(true);
+  ASSERT_TRUE(wait_for([&]() { return f->outdated().status().height + 2 >= f->updated().status().height; },
+                       ci_timeout_seconds(120)));
+  ASSERT_TRUE(f->advance_chain(40));
+  ASSERT_TRUE(!f->on_chain(stuck.txid()));
+  ASSERT_EQ(f->received(to), 1'000'001u);
+}
+
+// The danger: a node that gets its connections back without a restart sends its held payment on. If the
+// user already paid again from a different coin, both confirm. (set_known_upgrades_for_test stands in for
+// the reconnection: installing a release needs a restart, which is the next test.)
+TEST(test_outdated_node_late_payment_and_retry_from_another_coin_pay_twice) {
+  auto f = make_outdated_node_fixture(UpgradeKind::Signaled, unique_test_base("/tmp/finalis_it_u1_other_coin"));
+  const auto to = outdated_test_recipient(0xA4);
+  const auto stuck = f->payment(0, 1'000'000, to);
+  const auto retry = f->payment(1, 1'000'001, to);
+  ASSERT_TRUE(f->outdated().inject_tx_for_test(stuck, true));
+  ASSERT_TRUE(f->updated().inject_tx_for_test(retry, true));
+  f->pause_updated(false);
+  ASSERT_TRUE(wait_for([&]() { return f->on_chain(retry.txid()); }, ci_timeout_seconds(60)));
+  ASSERT_TRUE(!f->on_chain(stuck.txid()));
+  ASSERT_TRUE(f->outdated().mempool_contains_for_test(stuck.txid()));
+  f->outdated().set_known_upgrades_for_test({f->def});
+  ASSERT_TRUE(wait_for([&]() { return f->on_chain(stuck.txid()); }, ci_timeout_seconds(180)));
+  ASSERT_TRUE(wait_for([&]() { return f->received(to) == 2'000'001u; }, ci_timeout_seconds(30)));
+}
+
+namespace {
+
+// Installing the release restarts the node. Does a payment it took while cut off confirm afterwards?
+// `certifier`: whether node 3 is, at its tip, the designated certifier of the payment's lane. If so it
+// certifies the payment alone and writes that record to its database. Reports what happened.
+struct RestartOutcome {
+  bool found_lane{false};
+  bool record_before{false};
+  bool record_after{false};
+  bool in_mempool_after{false};
+  bool confirmed{false};
+  bool caught_up{false};
+  bool coin_unspent{false};
+};
+
+// `blocks_before_restart`: how far the chain moves on before node 3 installs the release (0 = same certifier term).
+RestartOutcome run_outdated_node_release_restart_once(UpgradeKind kind, bool certifier,
+                                                      std::uint64_t blocks_before_restart, const std::string& base) {
+  auto f = make_outdated_node_fixture(kind, base);
+  RestartOutcome out;
+  const auto to = outdated_test_recipient(0xA5);
+  const auto next = f->outdated().status().height + 1;
+  const auto self = f->outdated().local_validator_pubkey_for_test();
+  std::optional<Tx> tx;
+  std::size_t coin = 0;
+  for (std::size_t i = 0; i < f->coins.size() && !tx.has_value(); ++i) {
+    if (f->coins[i].second.value < 2'000'000) continue;
+    const auto candidate = f->payment(i, 1'000'000, to);  // the lane follows the coin
+    coin = i;
+    const auto designated =
+        f->outdated().designated_ingress_certifier_for_test(consensus::assign_ingress_lane(AnyTx{candidate}), next);
+    if ((designated.has_value() && *designated == self) == certifier) tx = candidate;
+  }
+  out.found_lane = tx.has_value();
+  if (!tx.has_value()) return out;
+  ASSERT_TRUE(f->outdated().inject_tx_for_test(*tx, true));
+  const auto stored = [&]() {
+    storage::DB db;
+    if (!wait_for([&]() { return db.open_readonly(f->cluster.configs[3].db_path); }, ci_timeout_seconds(30))) {
+      throw std::runtime_error("cannot read node 3's database");
+    }
+    return db.get_ingress_bytes(tx->txid()).has_value();
+  };
+  out.record_before = stored();
+  if (blocks_before_restart != 0) {
+    ASSERT_TRUE(f->advance_chain(blocks_before_restart));
+    ASSERT_TRUE(!f->on_chain(tx->txid()));
+  }
+  f->restart_node3(true);
+  out.in_mempool_after = f->outdated().mempool_contains_for_test(tx->txid());
+  f->pause_updated(false);
+  out.caught_up = wait_for([&]() { return f->outdated().status().height + 2 >= f->updated().status().height; },
+                           ci_timeout_seconds(120));
+  ASSERT_TRUE(f->advance_chain(80));  // more than two epochs
+  out.record_after = stored();
+  out.confirmed = f->on_chain(tx->txid());
+  out.coin_unspent = f->unspent(f->coins[coin].first);
+  std::cout << "outdated-node release-restart kind=" << (kind == UpgradeKind::Signaled ? "signaled" : "fixed-height")
+            << " certifier=" << certifier << " blocks_before_restart=" << blocks_before_restart
+            << " record_before=" << out.record_before
+            << " in_mempool_after=" << out.in_mempool_after << " caught_up=" << out.caught_up
+            << " record_after=" << out.record_after << " confirmed=" << out.confirmed
+            << " coin_unspent=" << out.coin_unspent << "\n";
+  return out;
+}
+
+// A run whose coins all have the wrong certifier proves nothing: start again.
+RestartOutcome run_outdated_node_release_restart(UpgradeKind kind, bool certifier, std::uint64_t blocks_before_restart,
+                                                 const std::string& base) {
+  RestartOutcome out;
+  for (int attempt = 0; attempt < 8 && !out.found_lane; ++attempt) {
+    out = run_outdated_node_release_restart_once(kind, certifier, blocks_before_restart,
+                                                 base + "_" + std::to_string(attempt));
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST(test_outdated_node_forgets_held_payment_when_the_release_is_installed) {
+  for (const auto kind : {UpgradeKind::Signaled, UpgradeKind::FixedHeight}) {
+    const auto r = run_outdated_node_release_restart(kind, false, 12, unique_test_base("/tmp/finalis_it_u1_release"));
+    ASSERT_TRUE(r.found_lane);
+    ASSERT_TRUE(!r.record_before);
+    ASSERT_TRUE(!r.in_mempool_after);
+    ASSERT_TRUE(r.caught_up);
+    ASSERT_TRUE(!r.confirmed);
+    ASSERT_TRUE(r.coin_unspent);
+  }
+}
+
+// Only after a fixed-height upgrade: a signaled one takes the outdated node's committee seat away.
+TEST(test_outdated_certifier_recovers_after_the_release_is_installed) {
+  const auto r = run_outdated_node_release_restart(UpgradeKind::FixedHeight, true, 12,
+                                                   unique_test_base("/tmp/finalis_it_u1_certifier"));
+  ASSERT_TRUE(r.found_lane);
+  ASSERT_TRUE(r.record_before);
+  ASSERT_TRUE(r.caught_up);
+  ASSERT_TRUE(!r.record_after);  // its term has ended: dropped
+  ASSERT_TRUE(!r.confirmed);
+  ASSERT_TRUE(r.coin_unspent);
+}
+
+// The same, installing the release within the certifier term. The saved record is still valid, so the
+// payment may confirm although node 3 restarted; either way the coin is spent only if it does.
+TEST(test_outdated_certifier_restart_in_the_same_term_spends_the_coin_only_if_confirmed) {
+  const auto r = run_outdated_node_release_restart(UpgradeKind::FixedHeight, true, 0,
+                                                   unique_test_base("/tmp/finalis_it_u1_certifier_term"));
+  ASSERT_TRUE(r.found_lane);
+  ASSERT_TRUE(r.record_before);
+  ASSERT_TRUE(r.caught_up);
+  ASSERT_TRUE(r.confirmed != r.coin_unspent);
+}
+
+// A stuck time lock takes no fee, bond or coin. Before its unlock height the same bytes still work through
+// an updated node; after it the envelope is refused for good.
+TEST(test_outdated_node_time_lock_takes_no_coins_and_expires) {
+  auto f = make_outdated_node_fixture(UpgradeKind::FixedHeight, unique_test_base("/tmp/finalis_it_u1_lock_expires"));
+  const auto to = outdated_test_recipient(0xA6);
+  const auto tip = f->outdated().status().height;
+  const auto timed = f->time_lock(tip + 8, to);
+  std::string reason;
+  ASSERT_TRUE(f->outdated().inject_record_for_test(timed.serialize(), &reason));
+  ASSERT_TRUE(f->advance_chain(12));
+  ASSERT_TRUE(!f->on_chain(timed.txid()));
+  ASSERT_TRUE(f->unspent(f->coins[0].first));
+  ASSERT_TRUE(f->unspent(f->coins[1].first));
+  const auto late = f->broadcast(0, timed.serialize());
+  std::cout << "outdated-node late lock response=" << late << "\n";
+  ASSERT_TRUE(!broadcast_accepted(late));
+  ASSERT_TRUE(late.find("relay_unavailable") == std::string::npos);
+  reason.clear();
+  ASSERT_TRUE(!f->updated().inject_record_for_test(timed.serialize(), &reason));
+  std::cout << "outdated-node late lock node_reason=" << reason << "\n";
+  ASSERT_TRUE(f->advance_chain(8));
+  ASSERT_TRUE(f->unspent(f->coins[0].first));
+  ASSERT_TRUE(f->unspent(f->coins[1].first));
+  ASSERT_EQ(f->received(to), 0u);
+}
+
+TEST(test_outdated_node_time_lock_same_bytes_work_before_the_unlock_height) {
+  auto f = make_outdated_node_fixture(UpgradeKind::FixedHeight, unique_test_base("/tmp/finalis_it_u1_lock_resend"));
+  const auto to = outdated_test_recipient(0xA7);
+  // The last height of this epoch: room for a certifier change if node 3 was the lane's certifier.
+  const auto epoch_blocks = f->cluster.configs[0].network.committee_epoch_blocks;
+  const auto timed = f->time_lock(
+      consensus::committee_epoch_start(f->outdated().status().height + 1, epoch_blocks) + epoch_blocks - 1, to);
+  std::string reason;
+  ASSERT_TRUE(f->outdated().inject_record_for_test(timed.serialize(), &reason));
+  ASSERT_TRUE(broadcast_accepted(f->broadcast(0, timed.serialize())));
+  f->pause_updated(false);
+  ASSERT_TRUE(wait_for([&]() { return f->received(to) == f->coins[1].second.value - 500; }, ci_timeout_seconds(120)));
+  ASSERT_TRUE(f->on_chain(timed.txid()));
+  ASSERT_TRUE(!broadcast_accepted(f->broadcast(0, timed.serialize())));
+  ASSERT_TRUE(f->advance_chain(8));
+  ASSERT_EQ(f->received(to), f->coins[1].second.value - 500);
+}
+
+// U1, the real finalis-cli binary against a live node and its lightservers.
+namespace {
+
+struct CliRun {
+  int exit_code{-1};
+  std::string out;  // stdout and stderr
+
+  // Every value of `key=` at the start of a line.
+  std::vector<std::string> values(const std::string& key) const {
+    std::vector<std::string> found;
+    std::istringstream in(out);
+    for (std::string line; std::getline(in, line);) {
+      if (line.rfind(key + "=", 0) == 0) found.push_back(line.substr(key.size() + 1));
+    }
+    return found;
+  }
+  std::string value(const std::string& key) const {
+    const auto all = values(key);
+    if (all.empty()) throw std::runtime_error("no " + key + "= in: " + out);
+    return all.front();
+  }
+};
+
+struct CliFixture {
+  node::NodeConfig cfg;
+  std::unique_ptr<node::Node> node;
+  keystore::ValidatorKey key;
+  std::vector<std::unique_ptr<lightserver::Server>> servers;
+
+  ~CliFixture() {
+    for (auto& s : servers) s->stop();
+    if (node) node->stop();
+  }
+
+  CliRun run(const std::string& args) const {
+    const auto cli = std::filesystem::read_symlink("/proc/self/exe").parent_path() / "finalis-cli";
+    if (!std::filesystem::exists(cli)) throw std::runtime_error("finalis-cli is missing next to finalis-tests");
+    const std::string cmd = "HOME='" + cfg.db_path + "-home' '" + cli.string() + "' " + args + " --file '" +
+                            cfg.validator_key_file + "' --pass test-pass 2>&1";
+    CliRun r;
+    FILE* p = ::popen(cmd.c_str(), "r");
+    if (p == nullptr) throw std::runtime_error("popen");
+    char buf[512];
+    while (::fgets(buf, sizeof(buf), p) != nullptr) r.out += buf;
+    const int rc = ::pclose(p);
+    r.exit_code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+    return r;
+  }
+
+  // A lightserver over `db_path` that relays to `relay_port`; returns its URL.
+  std::string serve(const std::string& db_path, std::uint16_t relay_port) {
+    lightserver::Config lcfg;
+    lcfg.network = cfg.network;
+    lcfg.db_path = db_path;
+    lcfg.bind_ip = "127.0.0.1";
+    lcfg.port = 0;
+    lcfg.tx_relay_port = relay_port;
+    lcfg.admin_socket_path.clear();
+    servers.push_back(std::make_unique<lightserver::Server>(lcfg));
+    if (!servers.back()->init() || !servers.back()->start()) throw std::runtime_error("lightserver start failed");
+    return "http://127.0.0.1:" + std::to_string(servers.back()->bound_port()) + "/rpc";
+  }
+
+  bool final(const std::string& txid_hex) const {
+    const auto raw = hex_decode(txid_hex);
+    if (!raw || raw->size() != 32) throw std::runtime_error("bad txid " + txid_hex);
+    Hash32 txid{};
+    std::copy(raw->begin(), raw->end(), txid.begin());
+    bool found = false;
+    const bool read = wait_for([&]() {
+      storage::DB db;
+      if (!db.open_readonly(cfg.db_path)) return false;
+      found = db.get_tx_index(txid).has_value();
+      return true;
+    }, ci_timeout_seconds(30));
+    if (!read) throw std::runtime_error("cannot read the node's database");
+    return found;
+  }
+
+  std::uint64_t received(const std::array<std::uint8_t, 20>& pkh) const {
+    std::uint64_t total = 0;
+    for (const auto& [op, out] : node->find_utxos_by_pubkey_hash_for_test(pkh)) total += out.value;
+    return total;
+  }
+};
+
+// One validator whose wallet holds at least three coins.
+std::unique_ptr<CliFixture> make_cli_fixture(const std::string& base) {
+  auto f = std::make_unique<CliFixture>();
+  auto& cfg = f->cfg;
+  cfg.allow_unencrypted_keystore = true;  // test fixture: no passphrase
+  cfg.node_id = 0;
+  cfg.max_committee = 1;
+  cfg.dns_seeds = false;
+  cfg.network.default_seeds.clear();
+  cfg.outbound_target = 0;
+  cfg.network.min_block_interval_ms = 100;
+  cfg.network.round_timeout_ms = 200;
+  cfg.p2p_port = reserve_test_port();
+  cfg.db_path = base + "/node0";
+  cfg.genesis_path = base + "/genesis.json";
+  cfg.allow_unsafe_genesis_override = true;
+  cfg.validator_key_file = cfg.db_path + "/keystore/validator.json";
+  cfg.validator_passphrase = "test-pass";
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  if (cfg.p2p_port == 0 || !write_mainnet_genesis_file(cfg.genesis_path, 1)) throw std::runtime_error("cli fixture setup");
+  std::string err;
+  if (!keystore::create_validator_keystore(cfg.validator_key_file, cfg.validator_passphrase, "mainnet", "sc",
+                                           deterministic_seed_for_node_id(0), &f->key, &err)) {
+    throw std::runtime_error(err);
+  }
+  if (!restart_single_node_with_seeded_certified_ingress(cfg, {}, &f->node)) throw std::runtime_error("node start");
+  const auto pkh = crypto::h160(Bytes(f->key.pubkey.begin(), f->key.pubkey.end()));
+  if (!wait_for([&]() { return f->node->find_utxos_by_pubkey_hash_for_test(pkh).size() >= 3; }, ci_timeout_seconds(240))) {
+    throw std::runtime_error("wallet never had three coins");
+  }
+  return f;
+}
+
+std::string cli_test_address(std::uint8_t fill) {
+  std::array<std::uint8_t, 20> pkh{};
+  pkh.fill(fill);
+  const auto address = address::encode_p2pkh("sc", pkh);
+  if (!address.has_value()) throw std::runtime_error("address");
+  return *address;
+}
+
+}  // namespace
+
+// A server that is behind still lists a coin this wallet has already spent in a final payment. The
+// command must plan with the wallet's other coins. A time lock sealed over the spent one is included,
+// cannot open ("missing utxo") and loses its bond.
+static void run_cli_lagging_server(const std::string& command, const std::string& base) {
+  auto f = make_cli_fixture(base);
+  ASSERT_TRUE(f->node->pause_proposals_for_test(true));
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  const std::string frozen = f->cfg.db_path + "-frozen";
+  std::filesystem::copy(f->cfg.db_path, frozen, std::filesystem::copy_options::recursive);
+  ASSERT_TRUE(f->node->pause_proposals_for_test(false));
+  const auto live = f->serve(f->cfg.db_path, f->cfg.p2p_port);
+  const auto lagging = f->serve(frozen, f->cfg.p2p_port);
+
+  const auto sent = f->run("send --to " + cli_test_address(0xB1) + " --amount-units 1000000 --rpc " + live);
+  if (sent.exit_code != 0) throw std::runtime_error("send: " + sent.out);
+  const auto txid = sent.value("txid");
+  ASSERT_TRUE(wait_for([&]() { return f->final(txid); }, ci_timeout_seconds(60)));
+  // The payment is finished, so nothing but the memory of the spent coin protects it now.
+  const auto listing = f->run("pending_sends --rpc " + live);
+  const auto used = sent.values("input");
+  ASSERT_EQ(used.size(), 1u);
+
+  const auto next = f->run(command + " --to " + cli_test_address(0xB2) + " --rpc " + lagging);
+  std::cout << "cli lagging exit=" << next.exit_code << " " << command << "\n" << next.out;
+  std::size_t coins = 0;
+  for (const char* field : {"input", "fee_input", "body_input"}) {
+    for (const auto& coin : next.values(field)) {
+      ++coins;
+      if (coin == used.front()) throw std::runtime_error("reuses the spent coin as " + std::string(field) + "=" + coin);
+    }
+  }
+  ASSERT_TRUE(coins > 0);  // it planned with the other coins
+  if (listing.value("pending") != "0") throw std::runtime_error("the final payment is still pending: " + listing.out);
+}
+
+TEST(test_cli_send_does_not_reuse_a_spent_coin_a_lagging_server_lists) {
+  run_cli_lagging_server("send --amount-units 1000001", unique_test_base("/tmp/finalis_it_cli_lagging_send"));
+}
+
+TEST(test_cli_timed_send_does_not_reuse_a_spent_coin_a_lagging_server_lists) {
+  run_cli_lagging_server("timed_send --amount-units 1000002 --delay 3",
+                         unique_test_base("/tmp/finalis_it_cli_lagging_timed"));
+}
+
+// No answer to a payment (its server cannot reach the node). Sending it again must not build a second one,
+// another payment must not use its coins, and a resend must send the same bytes: it is paid once.
+TEST(test_cli_unknown_result_is_kept_and_the_same_payment_is_not_made_twice) {
+  auto f = make_cli_fixture(unique_test_base("/tmp/finalis_it_cli_unknown"));
+  const auto live = f->serve(f->cfg.db_path, f->cfg.p2p_port);
+  const auto cut_off = f->serve(f->cfg.db_path, 1);  // nothing listens on port 1
+  std::array<std::uint8_t, 20> to{};
+  to.fill(0xB3);
+  const std::string pay = "send --to " + cli_test_address(0xB3) + " --amount-units 1000000 --rpc ";
+
+  const auto first = f->run(pay + cut_off);
+  ASSERT_EQ(first.value("accepted"), std::string("unknown"));
+  const auto txid = first.value("txid");
+  const auto coin = first.value("input");
+
+  const auto again = f->run(pay + live);
+  if (again.exit_code == 0 || !again.values("txid").empty()) throw std::runtime_error("paid again: " + again.out);
+  ASSERT_TRUE(again.out.find(txid) != std::string::npos);         // says which payment is unfinished
+  ASSERT_TRUE(again.out.find("resend_pending") != std::string::npos);  // and what to do
+
+  const auto other = f->run("send --to " + cli_test_address(0xB4) + " --amount-units 2000000 --rpc " + live);
+  if (other.exit_code != 0) throw std::runtime_error("other payment: " + other.out);
+  for (const auto& input : other.values("input")) ASSERT_TRUE(input != coin);
+  const auto other_txid = other.value("txid");
+  ASSERT_TRUE(wait_for([&]() { return f->final(other_txid); }, ci_timeout_seconds(60)));
+  ASSERT_TRUE(!f->final(txid));
+
+  const auto resent = f->run("resend_pending --txid " + txid + " --rpc " + live);
+  ASSERT_EQ(resent.value("txid"), txid);
+  ASSERT_EQ(resent.value("accepted"), std::string("yes"));
+  ASSERT_TRUE(wait_for([&]() { return f->final(txid); }, ci_timeout_seconds(60)));
+  const auto tip = f->node->status().height;
+  ASSERT_TRUE(wait_for([&]() { return f->node->status().height >= tip + 10; }, ci_timeout_seconds(60)));
+  ASSERT_EQ(f->received(to), 1'000'000u);
+
+  // Once it is finished, the same payment is an ordinary new one.
+  const auto later = f->run(pay + live);
+  if (later.exit_code != 0) throw std::runtime_error("later payment: " + later.out);
+}
+
+// Cancelling spends the same coin, so the cancelled payment can never be finalized, even if its bytes turn
+// up later. Both stay recorded until one is final.
+TEST(test_cli_cancel_pending_spends_the_same_coin_and_the_payment_never_goes_through) {
+  auto f = make_cli_fixture(unique_test_base("/tmp/finalis_it_cli_cancel"));
+  const auto live = f->serve(f->cfg.db_path, f->cfg.p2p_port);
+  const auto cut_off = f->serve(f->cfg.db_path, 1);
+  std::array<std::uint8_t, 20> to{};
+  to.fill(0xB5);
+  const std::string pay = "send --to " + cli_test_address(0xB5) + " --amount-units 1000000 --rpc ";
+  const auto first = f->run(pay + cut_off);
+  ASSERT_EQ(first.value("accepted"), std::string("unknown"));
+  const auto txid = first.value("txid");
+
+  const auto cancel = f->run("cancel_pending --txid " + txid + " --rpc " + live);
+  if (cancel.exit_code != 0) throw std::runtime_error("cancel: " + cancel.out);
+  ASSERT_EQ(cancel.value("cancels"), txid);
+  const auto cancel_txid = cancel.value("txid");
+  ASSERT_TRUE(cancel_txid != txid);
+  ASSERT_TRUE(wait_for([&]() { return f->final(cancel_txid); }, ci_timeout_seconds(60)));
+
+  const auto late = f->run("resend_pending --txid " + txid + " --rpc " + live);
+  ASSERT_TRUE(late.exit_code != 0);
+  ASSERT_EQ(f->run("pending_sends --rpc " + live).value("pending"), std::string("0"));
+  const auto tip = f->node->status().height;
+  ASSERT_TRUE(wait_for([&]() { return f->node->status().height >= tip + 10; }, ci_timeout_seconds(60)));
+  ASSERT_TRUE(!f->final(txid));
+  ASSERT_EQ(f->received(to), 0u);
+  ASSERT_TRUE(f->run("cancel_pending --txid " + txid + " --rpc " + live).exit_code != 0);  // finished
+}
+
+// A second payment needs an explicit flag, a repeated --max is a second payment whatever its amount, and a
+// damaged record stops every send instead of forgetting what may have been sent.
+TEST(test_cli_second_payment_needs_a_flag_and_a_damaged_record_stops_sends) {
+  auto f = make_cli_fixture(unique_test_base("/tmp/finalis_it_cli_flags"));
+  const auto live = f->serve(f->cfg.db_path, f->cfg.p2p_port);
+  const auto cut_off = f->serve(f->cfg.db_path, 1);
+  const std::string to = " --to " + cli_test_address(0xB6);
+  const auto first = f->run("send" + to + " --amount-units 1000000 --rpc " + cut_off);
+  ASSERT_EQ(first.value("accepted"), std::string("unknown"));
+
+  for (const std::string& command : std::vector<std::string>{
+           "send" + to + " --amount-units 1000000", "send" + to + " --max",
+           "lock_send" + to + " --amount-units 1000000 --lock-blocks 50",
+           "timed_send" + to + " --amount-units 1000000 --delay 3"}) {
+    const auto r = f->run(command + " --rpc " + live);
+    if (r.exit_code == 0 || r.out.find("pending_txid=" + first.value("txid")) == std::string::npos) {
+      throw std::runtime_error(command + " was not stopped: " + r.out);
+    }
+  }
+  const auto second = f->run("send" + to + " --amount-units 1000000 --new-payment --rpc " + live);
+  if (second.exit_code != 0) throw std::runtime_error("--new-payment: " + second.out);
+  for (const auto& input : second.values("input")) ASSERT_TRUE(input != first.value("input"));
+
+  const std::string record = std::filesystem::weakly_canonical(f->cfg.validator_key_file).string() + ".sends";
+  ASSERT_TRUE(std::filesystem::exists(record));
+  std::filesystem::resize_file(record, std::filesystem::file_size(record) - 1);
+  const std::string resend = "resend_pending --txid " + first.value("txid");
+  for (const std::string& command :
+       std::vector<std::string>{"send" + to + " --amount-units 7 --new-payment", resend, "cancel_pending --txid " + first.value("txid")}) {
+    const auto r = f->run(command + " --rpc " + live);
+    if (r.exit_code == 0 || r.out.find("damaged") == std::string::npos || !r.values("accepted").empty()) {
+      throw std::runtime_error(command + " did not stop on a damaged record: " + r.out);
+    }
+  }
 }

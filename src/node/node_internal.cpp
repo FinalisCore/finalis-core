@@ -1165,6 +1165,23 @@ bool quorum_wait_is_overdue(std::uint64_t now_ms, std::uint64_t last_finalized_p
   return now_ms - last_finalized_progress_ms > min_block_interval_ms + round_timeout_ms;
 }
 
+std::string submission_refusal(const SubmissionState& s) {
+  const std::string prefix = kSubmissionRefusedPrefix;
+  if (s.upgrade_required) return prefix + "upgrade required; install the new release";
+  if (s.needs_peers && s.network_peers == 0) return prefix + "no network connection to other nodes";
+  // Peers alone prove nothing: they may be as outdated as this node. No coin exists at height 0.
+  if (s.finalized_height != 0 && s.now_unix > s.finalized_timestamp &&
+      s.now_unix - s.finalized_timestamp > s.max_tip_age_s) {
+    return prefix + "not following the chain (last block is " + std::to_string(s.now_unix - s.finalized_timestamp) +
+           " s old); it is syncing, outdated or cut off, or the chain has stopped";
+  }
+  return {};
+}
+
+std::uint64_t max_submission_tip_age_s(const NetworkConfig& network) {
+  return std::max<std::uint64_t>(600, 3 * (network.min_block_interval_ms / 1'000));
+}
+
 std::string quorum_blocked_log_line(std::uint64_t height, const QuorumDiagnosis& d) {
   if (d.halt_reason.empty()) return {};
   std::ostringstream oss;

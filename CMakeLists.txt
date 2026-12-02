@@ -291,6 +291,8 @@ add_library(finalis_core
   src/wallet/light_verifier.cpp
   src/wallet/verified_balance.cpp
   src/wallet/amount.cpp
+  src/wallet/pending_sends.cpp
+  src/wallet/send_flow.cpp
   src/utxo/tx.cpp
   src/utxo/confidential_tx.cpp
   src/utxo/validate.cpp
@@ -618,6 +620,7 @@ add_executable(finalis-tests
   tests/test_paths.cpp
   tests/test_keystore.cpp
   tests/test_wallet_send_policy.cpp
+  tests/test_pending_sends.cpp
   tests/test_validator_onboarding.cpp
   tests/test_wallet_store.cpp
   tests/test_wallet_confidential_memo.cpp
@@ -636,6 +639,7 @@ add_executable(finalis-tests
   tests/test_explorer.cpp
   tests/test_nodetest.cpp
 )
+add_dependencies(finalis-tests finalis-cli)  # tests run the real CLI, so it is never missing or old
 target_link_libraries(finalis-tests PRIVATE finalis_core)
 target_include_directories(finalis-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # Tests that check files shipped in the repo (e.g. testnet/NODETEST_SCHEDULE.json) find them here.

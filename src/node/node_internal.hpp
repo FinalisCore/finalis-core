@@ -35,6 +35,23 @@ std::string quorum_blocked_log_line(std::uint64_t height, const QuorumDiagnosis&
 // finalization.
 bool quorum_wait_is_overdue(std::uint64_t now_ms, std::uint64_t last_finalized_progress_ms,
                             std::uint64_t min_block_interval_ms, std::uint64_t round_timeout_ms);
+// Starts every submission refusal. It is no verdict on the transaction, which the node may already hold.
+inline constexpr const char* kSubmissionRefusedPrefix = p2p::kSubmissionRefusedPrefix;
+// What a node knows about itself when a wallet submits a transaction (SUBMIT_TX).
+struct SubmissionState {
+  bool upgrade_required{false};    // a required upgrade has stopped this node from signing the next height
+  bool needs_peers{false};         // the next height's committee has another member
+  std::size_t network_peers{0};    // established peers that are not lightservers
+  std::uint64_t finalized_height{0};
+  std::uint64_t finalized_timestamp{0};
+  std::uint64_t now_unix{0};
+  std::uint64_t max_tip_age_s{0};
+};
+// Why this node cannot put a submitted transaction on the chain, or empty. It uses only the node's own
+// state: a peer's claim to run other rules is unproven, so it could switch off honest nodes.
+std::string submission_refusal(const SubmissionState& state);
+// Oldest tip a node may have and still take submissions: ten minutes or three block intervals.
+std::uint64_t max_submission_tip_age_s(const NetworkConfig& network);
 // Records a locked-in upgrade this binary does not implement; from its activation height on it is the
 // halt reason, whatever else the quorum shows (SIGNALED_ACTIVATION §3.6).
 void apply_upgrade_required(std::uint64_t next_height, const Hash32& id, std::uint64_t activation_height,

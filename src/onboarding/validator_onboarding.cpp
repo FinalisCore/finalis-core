@@ -18,6 +18,8 @@
 #include "crypto/hash.hpp"
 #include "common/keystore.hpp"
 #include "lightserver/client.hpp"
+#include "onboarding/join_sends.hpp"
+#include "wallet/send_flow.hpp"
 #include "utxo/confidential_tx.hpp"
 #include "utxo/signing.hpp"
 #include "utxo/validate.hpp"
@@ -28,6 +30,7 @@ namespace {
 using consensus::ValidatorStatus;
 
 constexpr std::uint64_t kOnboardingFinalizationTimeoutMs = 20 * 60 * 1000;
+constexpr std::uint64_t kOnboardingResendMs = 30 * 1000;  // after an answer without a verdict
 
 std::mutex g_onboarding_lock_index_mu;
 std::map<std::string, std::shared_ptr<std::mutex>> g_onboarding_locks;
@@ -317,6 +320,25 @@ std::uint64_t eligibility_bond_amount_for_onboarding(const NetworkConfig& networ
 // valid when built, so its epoch has left {current, previous}: the tx can never be included, and the
 // node mempool drops it (Mempool::prune_expired_admission_pow), freeing its inputs for a rebuild.
 // Lightserver reports only "tx_invalid" on rejection, so expiry is detected locally.
+
+// Sends the record back to BUILDING_JOIN_TX with its reserved inputs so a fresh PoW is mined at the tip.
+void reset_join_tx_for_pow_rebuild(ValidatorOnboardingRecord* record) {
+  record->tx_bytes.clear();
+  record->txid_hex.clear();
+  record->broadcast_attempted_at_unix_ms = 0;
+  record->broadcast_outcome = ValidatorOnboardingBroadcastOutcome::NONE;
+  record->broadcast_result = "admission pow epoch expired; rebuilding join transaction";
+  record->last_error_code.clear();
+  record->last_error_message.clear();
+  record->state = ValidatorOnboardingState::BUILDING_JOIN_TX;
+}
+
+std::set<OutPoint> reserved_outpoints_except(const storage::DB& db, const PubKey32& owner_pubkey) {
+  return ValidatorOnboardingService::reserved_outpoints(db, owner_pubkey);
+}
+
+}  // namespace
+
 bool join_tx_admission_pow_expired(const NetworkConfig& network, storage::DB& db, const Bytes& tx_bytes) {
   if (!validator_join_admission_pow_enabled(network) || tx_bytes.empty()) return false;
   const auto parsed = parse_any_tx(tx_bytes);
@@ -347,23 +369,45 @@ bool join_tx_admission_pow_expired(const NetworkConfig& network, storage::DB& db
   return false;
 }
 
-// Sends the record back to BUILDING_JOIN_TX with its reserved inputs so a fresh PoW is mined at the tip.
-void reset_join_tx_for_pow_rebuild(ValidatorOnboardingRecord* record) {
-  record->tx_bytes.clear();
-  record->txid_hex.clear();
-  record->broadcast_attempted_at_unix_ms = 0;
-  record->broadcast_outcome = ValidatorOnboardingBroadcastOutcome::NONE;
-  record->broadcast_result = "admission pow epoch expired; rebuilding join transaction";
-  record->last_error_code.clear();
-  record->last_error_message.clear();
-  record->state = ValidatorOnboardingState::BUILDING_JOIN_TX;
+std::string join_send_recipient(const PubKey32& validator_pubkey) {
+  return "validator-join:" + hex_encode(Bytes(validator_pubkey.begin(), validator_pubkey.end()));
 }
 
-std::set<OutPoint> reserved_outpoints_except(const storage::DB& db, const PubKey32& owner_pubkey) {
-  return ValidatorOnboardingService::reserved_outpoints(db, owner_pubkey);
+const wallet::PendingSend* pending_join(const wallet::PendingSends& sends, const PubKey32& validator_pubkey) {
+  const auto recipient = join_send_recipient(validator_pubkey);
+  const wallet::PendingSend* newest = nullptr;
+  for (const auto& p : sends.pending()) {
+    if (p.recipient == recipient) newest = &p;
+  }
+  return newest;
 }
 
-}  // namespace
+wallet::CoinEvidenceMap node_coin_evidence(const storage::DB& db, const std::vector<wallet::PendingCoin>& coins) {
+  wallet::CoinEvidenceMap out;
+  const auto tip = db.get_tip();  // before the coins, so the evidence never claims a newer height
+  if (!tip.has_value()) return out;
+  for (const auto& c : coins) {
+    const bool unspent = db.get(storage::key_utxo(c.outpoint)).has_value();
+    if (!unspent && c.leaf.empty()) continue;  // a confidential coin is stored elsewhere
+    out[c.outpoint] = wallet::CoinEvidence{unspent ? wallet::UtxoProofStatus::Unspent : wallet::UtxoProofStatus::Spent,
+                                           tip->height};
+  }
+  return out;
+}
+
+wallet::PendingSend join_pending_send(const Tx& tx, const std::vector<std::pair<OutPoint, TxOut>>& prevs,
+                                      const PubKey32& validator_pubkey, std::uint64_t tip_height) {
+  wallet::PendingSend send;
+  send.txid = tx.txid();
+  send.raw = tx.serialize();
+  for (const auto& [op, out] : prevs) {
+    send.inputs.push_back({op, wallet::transparent_utxo_leaf(out.value, out.script_pubkey)});
+  }
+  send.min_proof_height = tip_height;
+  send.created_unix_ms = now_unix_ms();
+  send.recipient = join_send_recipient(validator_pubkey);
+  return send;
+}
 
 std::string validator_onboarding_state_name(ValidatorOnboardingState state) {
   switch (state) {
@@ -848,7 +892,38 @@ std::optional<ValidatorOnboardingRecord> ValidatorOnboardingService::advance(con
         continue;
 
       case ValidatorOnboardingState::SELECTING_UTXOS: {
-        const auto reserved = reserved_outpoints_except(db, key->pubkey);
+        auto reserved = reserved_outpoints_except(db, key->pubkey);
+        {
+          std::string sends_err;
+          auto sends = wallet::PendingSendsFile::open(wallet::pending_sends_path(options.key_file), &sends_err);
+          if (sends != nullptr) {
+            (void)sends->sends.apply(node_coin_evidence(db, sends->sends.coins_to_prove()));
+            if (!sends->save(&sends_err)) sends.reset();
+          }
+          if (sends == nullptr) {
+            // Not a failed attempt: nothing was built, and the next call tries again.
+            set_error(&record, "sends_record_unavailable", sends_err);
+            (void)persist_record(db, record, err);
+            return record;
+          }
+          if (const auto* join = pending_join(sends->sends, key->pubkey); join != nullptr) {
+            // SAFETY: a join is already out (sent by the lightserver, or before a crash). Take that one over;
+            // never build another that does not conflict with it.
+            record.selected_inputs.clear();
+            for (const auto& c : join->inputs) {
+              const auto raw = db.get_utxo(c.outpoint);
+              record.selected_inputs.push_back(ReservedInput{c.outpoint, raw.has_value() ? raw->value : 0});
+            }
+            record.selected_inputs_reserved = true;
+            record.tx_bytes = join->raw;
+            record.txid_hex = hex_encode32(join->txid);
+            record.broadcast_attempted_at_unix_ms = 0;
+            record.broadcast_outcome = ValidatorOnboardingBroadcastOutcome::NONE;
+            record.state = ValidatorOnboardingState::BROADCASTING_JOIN_TX;
+            continue;
+          }
+          reserved.merge(sends->sends.unavailable());
+        }
         const auto spendable = wallet::spendable_p2pkh_utxos_for_pubkey_hash(db, own_pkh, &reserved);
         auto selection = wallet::select_deterministic_utxos(spendable, record.required_amount, &build_err);
         if (!selection.has_value()) {
@@ -935,21 +1010,56 @@ std::optional<ValidatorOnboardingRecord> ValidatorOnboardingService::advance(con
             reset_join_tx_for_pow_rebuild(&record);
             continue;
           }
-          std::string rpc_err;
-          auto result = lightserver::rpc_broadcast_tx(options.rpc_url, record.tx_bytes, &rpc_err);
+          const auto join_tx = parse_any_tx(record.tx_bytes);
+          std::string sends_err;
+          auto sends = wallet::PendingSendsFile::open(wallet::pending_sends_path(options.key_file), &sends_err);
+          if (sends == nullptr || !join_tx.has_value() || !std::holds_alternative<Tx>(*join_tx)) {
+            set_error(&record, "sends_record_unavailable", sends == nullptr ? sends_err : "invalid join transaction");
+            (void)persist_record(db, record, err);
+            return record;  // nothing was sent; the next call tries again
+          }
+          const auto broadcast = [&](const Bytes& raw) {
+            std::string rpc_err;
+            return std::vector{lightserver::rpc_broadcast_tx(options.rpc_url, raw, &rpc_err)};
+          };
+          const Hash32 join_txid = txid_any(*join_tx);
+          wallet::SendReport report;
+          if (sends->sends.find(join_txid) != nullptr) {
+            report = wallet::resend_pending(sends.get(), join_txid, broadcast);
+          } else {
+            std::vector<std::pair<OutPoint, TxOut>> prevs;
+            for (const auto& input : record.selected_inputs) {
+              prevs.push_back({input.outpoint, TxOut{input.amount, address::p2pkh_script_pubkey(own_pkh)}});
+            }
+            // A rebuild after its proof of work expired replaces the older join, with the same coins.
+            std::optional<Hash32> replaces;
+            if (const auto* older = pending_join(sends->sends, key->pubkey); older != nullptr) replaces = older->txid;
+            report = wallet::record_and_send(
+                sends.get(), join_pending_send(std::get<Tx>(*join_tx), prevs, key->pubkey, tip ? tip->height : 0), replaces,
+                broadcast);
+          }
+          if (!report.attempted) {
+            set_error(&record, "not_sent", report.error);
+            (void)persist_record(db, record, err);
+            return record;
+          }
           record.broadcast_attempted_at_unix_ms = now_unix_ms();
-          record.broadcast_outcome = onboarding_broadcast_outcome_from_lightserver(result.outcome);
-          record.broadcast_result = !result.error.empty() ? result.error : rpc_err;
+          record.broadcast_result = report.answer.error;
           record.rpc_endpoint = options.rpc_url;
-          if (!result.txid_hex.empty()) record.txid_hex = result.txid_hex;
-          if (result.outcome == lightserver::BroadcastOutcome::Rejected &&
+          record.txid_hex = hex_encode32(join_txid);
+          // Still recorded: an earlier attempt may have arrived, whatever this answer was.
+          record.broadcast_outcome =
+              report.pending && report.outcome == lightserver::BroadcastOutcome::Rejected
+                  ? ValidatorOnboardingBroadcastOutcome::AMBIGUOUS
+                  : onboarding_broadcast_outcome_from_lightserver(report.outcome);
+          if (report.outcome == lightserver::BroadcastOutcome::Rejected &&
               join_tx_admission_pow_expired(options.network, db, record.tx_bytes)) {
             reset_join_tx_for_pow_rebuild(&record);
             continue;
           }
-          if (result.outcome == lightserver::BroadcastOutcome::Rejected) {
+          if (!report.pending) {
             record.state = ValidatorOnboardingState::FAILED;
-            set_error(&record, "tx_rejected", result.error.empty() ? "broadcast rejected" : result.error);
+            set_error(&record, "tx_rejected", report.answer.error.empty() ? "broadcast rejected" : report.answer.error);
             (void)persist_record(db, record, err);
             return record;
           }
@@ -971,9 +1081,20 @@ std::optional<ValidatorOnboardingRecord> ValidatorOnboardingService::advance(con
           reset_join_tx_for_pow_rebuild(&record);
           continue;
         }
-        if (record.broadcast_attempted_at_unix_ms != 0 &&
-            record.updated_at_unix_ms > record.broadcast_attempted_at_unix_ms &&
-            (record.updated_at_unix_ms - record.broadcast_attempted_at_unix_ms) > kOnboardingFinalizationTimeoutMs) {
+        const std::uint64_t waited_ms =
+            record.broadcast_attempted_at_unix_ms != 0 && record.updated_at_unix_ms > record.broadcast_attempted_at_unix_ms
+                ? record.updated_at_unix_ms - record.broadcast_attempted_at_unix_ms
+                : 0;
+        const bool unknown = record.broadcast_outcome == ValidatorOnboardingBroadcastOutcome::AMBIGUOUS;
+        if (!record.tx_bytes.empty() &&
+            waited_ms > (unknown ? kOnboardingResendMs : kOnboardingFinalizationTimeoutMs) &&
+            !find_join_request_for_pubkey(join_requests, key->pubkey).has_value()) {
+          // It can still be finalized, so time never turns it into a failure: send the same bytes again.
+          record.broadcast_attempted_at_unix_ms = 0;
+          record.state = ValidatorOnboardingState::BROADCASTING_JOIN_TX;
+          continue;
+        }
+        if (waited_ms > kOnboardingFinalizationTimeoutMs && record.tx_bytes.empty()) {
           record.state = ValidatorOnboardingState::FAILED;
           set_error(&record, "tx_finalization_timeout",
                     "join transaction not finalized within timeout; retry_class=after_state_change; retryable=yes");
