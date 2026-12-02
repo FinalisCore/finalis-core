@@ -16874,8 +16874,8 @@ TEST(test_dialback_rejects_an_address_nobody_listens_on) {
 
 // A node that missed an upgrade follows the chain over the connections it already has. Once those drop
 // (here: it restarts, still on the old release) every peer refuses its handshake
-// (consensus-rules-fingerprint-mismatch), so nothing it takes in can reach the chain. It still answers
-// broadcast_tx with accepted (U1, tests/KNOWN_DEFECTS.md).
+// (consensus-rules-fingerprint-mismatch), so nothing it takes in can reach the chain. Before the U1 fix
+// (tests/KNOWN_DEFECTS.md) it still answered broadcast_tx with accepted; now it must refuse.
 namespace {
 
 enum class UpgradeKind { Signaled, FixedHeight };
