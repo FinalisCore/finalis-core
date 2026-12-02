@@ -358,8 +358,9 @@ class Node {
   // As received from peer `peer_id` (network rate limits apply).
   bool inject_network_record_for_test(const Bytes& raw, int peer_id, std::string* reason = nullptr);
   bool pause_proposals_for_test(bool pause);
-  // Once this returns, no periodic status write is in progress and none starts until unpaused.
-  void pause_runtime_status_writes_for_test(bool pause);
+  // Once this returns, the event loop is not writing its periodic status or its own epoch ticket, and
+  // starts neither until unpaused.
+  void pause_background_writes_for_test(bool pause);
   bool proposals_paused_for_test() const { return pause_proposals_.load(); }
   // Drops every TIME_SIGNATURE this node would send (its own and relays) while set.
   void drop_time_signature_broadcasts_for_test(bool drop) { drop_time_signature_broadcasts_.store(drop); }
@@ -1307,7 +1308,7 @@ class Node {
   // Last snapshot written to the DB, and when: unchanged snapshots are rewritten only to stay fresh.
   std::optional<storage::NodeRuntimeStatusSnapshot> last_persisted_runtime_status_;
   std::uint64_t last_runtime_status_write_ms_{0};
-  bool pause_runtime_status_writes_{false};  // tests only, guarded by mu_
+  bool pause_background_writes_{false};  // tests only, guarded by mu_
   std::uint64_t last_validators_addrman_persist_height_{0};
   std::optional<p2p::NetAddress> stun_external_endpoint_;
   std::optional<p2p::NetAddress> stun_candidate_endpoint_;

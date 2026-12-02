@@ -1350,7 +1350,7 @@ void Node::event_loop() {
       mempool_.set_validation_context(special_validation_context_locked(h));
       const std::uint64_t now_ms = this->now_ms();
       const std::uint64_t now_unix_ms = now_unix() * 1000;
-      if (!pause_runtime_status_writes_ && now_ms >= last_runtime_status_persist_ms_ + 1000) {
+      if (!pause_background_writes_ && now_ms >= last_runtime_status_persist_ms_ + 1000) {
         auto runtime = build_runtime_status_snapshot_locked(now_unix_ms);
         bool changed = !last_persisted_runtime_status_.has_value();
         if (!changed) {
@@ -1539,7 +1539,7 @@ void Node::event_loop() {
         if (!cfg_.disable_p2p) maybe_request_epoch_ticket_reconciliation_locked(now_ms);
       }
 
-      if (!repair_mode_) {
+      if (!repair_mode_ && !pause_background_writes_) {
         if (auto epoch_ticket = mine_local_epoch_ticket_locked(h); epoch_ticket.has_value()) {
         auto it = local_epoch_tickets_.find(epoch_ticket->epoch);
         const bool improved = it == local_epoch_tickets_.end() || consensus::epoch_ticket_better(*epoch_ticket, it->second);
