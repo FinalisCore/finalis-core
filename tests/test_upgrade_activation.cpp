@@ -405,16 +405,29 @@ TEST(test_rules_fingerprint_covers_signal_rules_from_their_activation_height) {
 }
 
 // B1: from its configured height the fingerprint covers the block interval, so nodes with different
-// intervals refuse each other. With the rule off (every public network) the interval changes nothing,
-// and a node below the configured height still accepts one above it.
+// intervals refuse each other. Mainnet configures height 0, so it covers the interval from genesis. With
+// the rule not configured (testnet-3, which starts it by upgrade) the interval changes nothing, and a
+// node below the configured height still accepts one above it.
 TEST(test_rules_fingerprint_covers_the_block_interval_only_where_its_rule_is_configured) {
   ChainId chain;
   chain.genesis_hash_hex = std::string(64, 'd');
-  for (const auto& base : {mainnet_network(), testnet_network()}) {
+  {
+    const auto& base = testnet_network();
     auto other = base;
     other.min_block_interval_ms = 5'000;
     for (const std::uint64_t h : {std::uint64_t{1}, std::uint64_t{8'064}, std::uint64_t{8'065}, std::uint64_t{1'000'000}}) {
       ASSERT_EQ(consensus_rules_fingerprint(base, chain, 7, h), consensus_rules_fingerprint(other, chain, 7, h));
+    }
+  }
+  {
+    const auto& base = mainnet_network();
+    auto other = base;
+    other.min_block_interval_ms = 5'000;
+    auto same_rule = base;
+    same_rule.min_block_interval_ms = 180'999;  // same whole seconds
+    for (const std::uint64_t h : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{1'000'000}}) {
+      ASSERT_TRUE(consensus_rules_fingerprint(base, chain, 7, h) != consensus_rules_fingerprint(other, chain, 7, h));
+      ASSERT_EQ(consensus_rules_fingerprint(base, chain, 7, h), consensus_rules_fingerprint(same_rule, chain, 7, h));
     }
   }
   auto net = testnet_network();

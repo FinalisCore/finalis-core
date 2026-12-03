@@ -9847,6 +9847,9 @@ TEST(test_adopted_bootstrap_identity_persists_across_restart_before_first_block)
   ASSERT_TRUE(bootstrap_cfg.p2p_port != 0 && "Failed to reserve test port for bootstrap");
   bootstrap_cfg.genesis_path = gpath;
   bootstrap_cfg.allow_unsafe_genesis_override = true;
+  // The follower's interval: the rules fingerprint covers it (mainnet has the block interval rule).
+  bootstrap_cfg.network.min_block_interval_ms = 100;
+  bootstrap_cfg.network.round_timeout_ms = 200;
 
   node::Node bootstrap(bootstrap_cfg);
   ASSERT_TRUE(bootstrap.init() && "bootstrap.init() failed");
@@ -11826,6 +11829,8 @@ TEST(test_follower_sync_does_not_reject_canonical_block_due_to_local_epoch_ticke
   follower_cfg.validator_passphrase = "test-pass";
   follower_cfg.peers = {"127.0.0.1:" + std::to_string(validators[0]->p2p_port_for_test())};
   follower_cfg.outbound_target = 1;
+  // The cluster's interval: the rules fingerprint covers it (mainnet has the block interval rule).
+  follower_cfg.network.min_block_interval_ms = cluster.configs[0].network.min_block_interval_ms;
   ASSERT_TRUE(create_test_validator_keystore(follower_cfg, follower_cfg.node_id));
 
   node::Node follower(follower_cfg);
@@ -12099,6 +12104,8 @@ TEST(test_syncing_follower_accepts_canonical_block_after_checkpoint_rebuild) {
   follower_cfg.peers = {"127.0.0.1:" + std::to_string(validators[0]->p2p_port_for_test()),
                         "127.0.0.1:" + std::to_string(validators[1]->p2p_port_for_test())};
   follower_cfg.outbound_target = 1;
+  // The cluster's interval: the rules fingerprint covers it (mainnet has the block interval rule).
+  follower_cfg.network.min_block_interval_ms = cluster.configs[0].network.min_block_interval_ms;
   ASSERT_TRUE(create_test_validator_keystore(follower_cfg, 0));
 
   node::Node follower(follower_cfg);
@@ -18071,18 +18078,37 @@ TEST(test_block_interval_whole_cluster_restart_during_the_wait) {
 
 // The whole path on testnet's settings: no configured height, signals, lock-in, activation. A leader that
 // ignores its waits gets early blocks finalized before activation and none from it on, and a fresh node
-// syncs both parts of that history (D10).
-TEST(test_block_interval_rule_activates_by_signals_on_a_live_cluster) {
+// syncs both parts of that history (D10). `stock_table`: the nodes find the upgrade in the release's own
+// table (consensus::known_upgrades for a network named testnet), with no test override.
+void run_block_interval_signaled_activation(const std::string& base, bool stock_table) {
   const std::uint64_t interval = 3;
   const auto configure = [&](node::NodeConfig& cfg) {
+    if (stock_table) {
+      // testnet's identity and parameters (the cluster's genesis rewritten to match), local timing.
+      auto doc = genesis::load_from_path(cfg.genesis_path);
+      if (!doc.has_value()) throw std::runtime_error("cluster genesis unreadable");
+      const auto& testnet = testnet_network();
+      doc->network_name = testnet.name;
+      doc->network_id = testnet.network_id;
+      doc->magic = testnet.magic;
+      std::ofstream(cfg.genesis_path, std::ios::trunc) << genesis::to_json(*doc);
+      cfg.network = testnet;
+      cfg.network.default_seeds.clear();
+      cfg.network.upgrade_signal_activation_height = 0;  // testnet-3 is past its signal flag day (8065)
+    }
     use_interval_rule(cfg, static_cast<std::uint32_t>(interval * 1'000), 1'000,
                       std::numeric_limits<std::uint64_t>::max());
     cfg.network.committee_epoch_blocks = 8;
   };
-  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_b1_activation"), 4, 4, 4, configure);
+  auto cluster = make_cluster(unique_test_base(base), 4, 4, 4, configure);
   auto& nodes = cluster.nodes;
   const consensus::UpgradeDef def{consensus::block_interval_upgrade_id(cluster.configs[0].network), "block-interval", 0};
-  for (auto& n : nodes) n->set_known_upgrades_for_test({def});
+  if (stock_table) {
+    const auto known = consensus::known_upgrades(cluster.configs[0].network);
+    ASSERT_TRUE(known.size() == 1 && known[0].id == def.id);
+  } else {
+    for (auto& n : nodes) n->set_known_upgrades_for_test({def});
+  }
   nodes[1]->ignore_proposal_waits_for_test(true);
   std::uint64_t activation = 0;
   const bool active = wait_for(
@@ -18114,10 +18140,19 @@ TEST(test_block_interval_rule_activates_by_signals_on_a_live_cluster) {
   for (const auto p : cluster.ports) cfg.peers.push_back("127.0.0.1:" + std::to_string(p));
   node::Node joiner(cfg);
   ASSERT_TRUE(joiner.init());
-  joiner.set_known_upgrades_for_test({def});
+  if (!stock_table) joiner.set_known_upgrades_for_test({def});
   joiner.start();
   const bool synced = wait_for([&]() { return joiner.status().height >= target; }, ci_timeout_seconds(120));
   const auto joiner_height = joiner.status().height;
   joiner.stop();
   if (!synced) throw std::runtime_error("joiner stuck at " + std::to_string(joiner_height));
+}
+
+TEST(test_block_interval_rule_activates_by_signals_on_a_live_cluster) {
+  run_block_interval_signaled_activation("/tmp/finalis_it_b1_activation", false);
+}
+
+// The release itself: testnet nodes signal for B1 from their own upgrade table and the rule starts.
+TEST(test_block_interval_rule_activates_from_the_release_upgrade_table_on_testnet) {
+  run_block_interval_signaled_activation("/tmp/finalis_it_b1_activation_stock", true);
 }

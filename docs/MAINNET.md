@@ -18,6 +18,9 @@ It should be used together with:
 - magic: `0x499602D2` (`1234567890`)
 - default p2p port: `19440`
 - default lightserver RPC port: `19444`
+- block interval: at least 180 s between consecutive block timestamps, enforced by every node from
+  genesis, the first block included (block interval rule, `docs/CONSENSUS.md` "Transition
+  Timestamp"). Height-based rules (time locks, unbonding, emission) cannot come early.
 - validators: genesis names one bootstrap validator (the maintainer's published key); every other
   validator joins by bonding on chain (`mainnet/MAINNET_PLAN.md`, "Launch model")
 

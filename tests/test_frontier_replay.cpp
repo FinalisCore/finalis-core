@@ -114,6 +114,14 @@ consensus::CanonicalDerivationConfig test_cfg() {
   return cfg;
 }
 
+// Mainnet's parameters under the old timestamp rule (later than the parent only): testnet-3 below the
+// block interval upgrade's activation, and every recorded block there (D10).
+consensus::CanonicalDerivationConfig old_timestamp_rule_cfg() {
+  auto cfg = test_cfg();
+  cfg.network.block_interval_activation_height = std::numeric_limits<std::uint64_t>::max();
+  return cfg;
+}
+
 // Fixture transactions are signed for test_cfg()'s chain, which replay validates them under.
 Hash32 replay_chain_domain() {
   const auto cfg = test_cfg();
@@ -2157,7 +2165,7 @@ TEST(test_frontier_apply_rejects_nondeterministic_transition_metadata) {
 
 // Transition timestamps strictly increase; the applied state carries the tip's timestamp.
 TEST(test_frontier_apply_requires_increasing_timestamp) {
-  const auto cfg = test_cfg();
+  const auto cfg = old_timestamp_rule_cfg();
   const auto from = key_from_byte(0xA5);
   const auto to = key_from_byte(0xA6);
 
@@ -2168,7 +2176,7 @@ TEST(test_frontier_apply_requires_increasing_timestamp) {
   auto parent = build_parent_state_with_utxo(cfg, 0, op, prev);
   parent.finalized_timestamp = 1'000;
 
-  auto record = make_frontier_record(parent, {raw_signed_spend(op, prev, from, to.public_key, 9'900)});
+  auto record = make_frontier_record(parent, {raw_signed_spend(op, prev, from, to.public_key, 9'900)}, cfg);
   ASSERT_EQ(record.transition.timestamp, 1'001u);  // populate raises it to parent + 1
   consensus::CanonicalDerivedState out;
   std::string err;
@@ -2185,7 +2193,6 @@ TEST(test_frontier_apply_requires_increasing_timestamp) {
 
 // B1: a block's timestamp must be at least one block interval after its parent's. Checks timestamps,
 // not arrival times: the 60 s drift bound still lets a leader run up to 60 s ahead.
-TEST_TAGS(test_frontier_apply_requires_the_block_interval, "known-defect");
 TEST(test_frontier_apply_requires_the_block_interval) {
   const auto cfg = test_cfg();
   const std::uint64_t interval_s = cfg.network.min_block_interval_ms / 1'000;
@@ -2262,18 +2269,36 @@ TEST(test_block_interval_rule_applies_in_both_validation_paths) {
   check_min_gap(fx.cfg, fx.parent, fx.payment, 180);
 }
 
-// Until it is turned on, the public networks keep the old rule (D10).
-TEST(test_block_interval_rule_is_off_on_public_networks) {
-  for (const auto& net : {mainnet_network(), testnet_network()}) {
-    ASSERT_EQ(net.block_interval_activation_height, std::numeric_limits<std::uint64_t>::max());
+// Mainnet has the rule from genesis, the first block included, and signals nothing. Testnet-3 keeps the
+// old rule for its history (D10) and starts the rule only by its signaled upgrade, which this binary
+// signals for.
+TEST(test_block_interval_rule_is_on_for_mainnet_and_signaled_on_testnet) {
+  const auto& main = mainnet_network();
+  ASSERT_EQ(main.block_interval_activation_height, 0u);
+  for (const std::uint64_t h : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{1'000'000}}) {
     consensus::CanonicalDerivedState tip;
-    tip.finalized_height = 1'000'000;
-    ASSERT_TRUE(!consensus::block_interval_rule_active(net, tip));
-    ASSERT_EQ(consensus::min_child_timestamp_gap(net, tip), 1u);
-    for (const auto& def : consensus::known_upgrades(net)) ASSERT_TRUE(def.id != consensus::block_interval_upgrade_id(net));
+    tip.finalized_height = h;
+    ASSERT_TRUE(consensus::block_interval_rule_active(main, tip));
+    ASSERT_EQ(consensus::min_child_timestamp_gap(main, tip), 180u);
   }
-  const auto fx = interval_fixture(test_cfg());
-  check_min_gap(fx.cfg, fx.parent, fx.payment, 1);
+  ASSERT_TRUE(consensus::known_upgrades(main).empty());
+
+  const auto& test = testnet_network();
+  ASSERT_EQ(test.block_interval_activation_height, std::numeric_limits<std::uint64_t>::max());
+  consensus::CanonicalDerivedState tip;
+  tip.finalized_height = 1'000'000;
+  ASSERT_TRUE(!consensus::block_interval_rule_active(test, tip));
+  ASSERT_EQ(consensus::min_child_timestamp_gap(test, tip), 1u);
+  const auto known = consensus::known_upgrades(test);
+  ASSERT_EQ(known.size(), 1u);
+  ASSERT_TRUE(known[0].id == consensus::block_interval_upgrade_id(test));
+  ASSERT_EQ(known[0].name, std::string("block-interval"));
+  ASSERT_EQ(known[0].signal_start, 0u);
+
+  const auto on = interval_fixture(test_cfg());
+  check_min_gap(on.cfg, on.parent, on.payment, 180);
+  const auto old = interval_fixture(old_timestamp_rule_cfg());
+  check_min_gap(old.cfg, old.parent, old.payment, 1);
 }
 
 TEST(test_block_interval_rule_rounds_down_and_keeps_the_old_rule_at_one_second) {
@@ -2305,7 +2330,7 @@ TEST(test_block_interval_rule_starts_at_its_configured_height) {
 
 // Signaled activation: only a locked-in record for this interval's id counts, from its activation height.
 TEST(test_block_interval_rule_starts_by_signaled_activation) {
-  const auto cfg = test_cfg();  // no configured height
+  const auto cfg = old_timestamp_rule_cfg();  // no configured height, as on testnet-3
   auto fx = interval_fixture(cfg);
   consensus::UpgradeRecord rec;
   rec.first_signal_height = 1;
@@ -2349,7 +2374,7 @@ struct IntervalModelRun {
 IntervalModelRun run_interval_model(bool rule, ModelDating dating, std::int64_t clock_error, bool pauses, unsigned seed,
                                     std::size_t blocks) {
   auto net = mainnet_network();
-  if (rule) net.block_interval_activation_height = 0;
+  net.block_interval_activation_height = rule ? 0 : std::numeric_limits<std::uint64_t>::max();
   std::mt19937 rng(seed);
   consensus::CanonicalDerivedState parent;
   const std::int64_t start = 1'000'000;

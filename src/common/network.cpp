@@ -53,6 +53,8 @@ const NetworkConfig kMainnet{
     .lightserver_default_port = 19444,
     .max_committee = MAX_COMMITTEE,
     .committee_epoch_blocks = 32,
+    // B1: every block, the first one included, is dated at least min_block_interval_ms after its parent.
+    .block_interval_activation_height = 0,
     .round_timeout_ms = 30'000,
     .max_round_timeout_ms = 300'000,
     .round_timeout_backoff_num = 3,
@@ -118,6 +120,9 @@ NetworkConfig make_testnet() {
   // 2026-11-15 18:00 UTC at 184.5 s per block). Below it the rules fingerprint is v2.2.14's.
   net.upgrade_signal_activation_height = 8065;
   net.upgrade_signal_window_blocks = 1'440;
+  // testnet-3's history was made without B1 (D10): it starts by signaled activation instead
+  // (consensus::known_upgrades), never by height.
+  net.block_interval_activation_height = std::numeric_limits<std::uint64_t>::max();
   return net;
 }
 

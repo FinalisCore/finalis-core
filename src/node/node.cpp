@@ -666,7 +666,7 @@ bool Node::start_lightserver_child() {
       "--relay-port",
       std::to_string(cfg_.p2p_port),
   };
-  if (is_testnet_name(cfg_.network.name)) args.push_back("--testnet");
+  for (auto& a : detail::lightserver_network_args(cfg_.network)) args.push_back(std::move(a));
   // Pin the child's admin socket (default: the path clients' default_admin_rpc_url dials).
   // Two args: the lightserver parser does not accept --admin-socket=<path>.
   if (cfg_.lightserver_admin_socket.empty()) {

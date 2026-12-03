@@ -359,7 +359,15 @@ post-state preimage and stored as one `TE:` row each.
 
 - canonical rule (replay): strictly greater than the parent's timestamp; the genesis time is the
   parent of height 1 (`frontier-timestamp-not-increasing`)
-- the proposer sets `max(wall clock, parent + 1)`; a re-proposed valid value keeps its timestamp
+- block interval rule (B1): where it is on, a block is also dated at least `block_interval_seconds`
+  (`min_block_interval_ms` in whole seconds, 180 s) after its parent, the first block included.
+  It uses chain data only, so every node agrees. **Mainnet:** on from genesis
+  (`block_interval_activation_height = 0`). **Testnet-3:** off by height; it starts by the
+  signaled upgrade `block-interval` ([SIGNALED_ACTIVATION.md](spec/SIGNALED_ACTIVATION.md)), which
+  binaries from v2.3.11 on signal automatically. Blocks below the activation keep the old rule (D10).
+- the proposer sets `max(wall clock, parent + 1)`, or under the rule `max(wall clock, parent +
+  interval)`, and proposes only once that is at most 30 s (`kMaxProposalTimestampLeadS`) past its
+  clock; a re-proposed valid value keeps its timestamp
 - honest validators do not prevote a proposal stamped more than 60 s past their own clock
 
 It feeds finalized-chain time: mempool hashcash stamp checks and explorer block times.

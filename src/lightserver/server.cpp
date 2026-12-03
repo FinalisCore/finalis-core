@@ -4104,6 +4104,11 @@ std::optional<Config> parse_args(int argc, char** argv) {
       return std::nullopt;
     } else if (a == "--testnet") {
       // Handled before the loop.
+    } else if (a == "--min-block-interval-ms") {
+      // A local devnet's interval, passed by its node: the relay must show the node's rules fingerprint.
+      auto v = next();
+      if (!v) return std::nullopt;
+      cfg.network.min_block_interval_ms = static_cast<std::uint32_t>(std::stoul(*v));
     } else if (a == "--max-committee") {
       auto v = next();
       if (!v) return std::nullopt;

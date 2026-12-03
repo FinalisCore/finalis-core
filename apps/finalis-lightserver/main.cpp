@@ -29,6 +29,7 @@ int main(int argc, char** argv) {
            "[--relay-host 127.0.0.1] [--relay-port <node-p2p-default>] [--max-committee N]\n"
            "       [--admin-socket <path> | --no-admin-socket] [--rate-limit-loopback]\n"
            "       [--trusted-proxy <cidr>[,<cidr>...]] [--client-ip-header X-Real-IP|CF-Connecting-IP]\n"
+           "       [--min-block-interval-ms N]   (local devnets only: the node's interval)\n"
         << "note: lightserver is the upstream finalized-state RPC surface; "
            "the stable exchange/partner API contract is enforced by finalis-explorer /api/v1.\n";
     return 1;
