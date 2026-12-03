@@ -56,6 +56,9 @@ std::uint64_t max_submission_tip_age_s(const NetworkConfig& network);
 // (a timeout certificate lets it skip the block interval timer, never this).
 bool proposal_clock_ready(const NetworkConfig& network, const consensus::CanonicalDerivedState& parent,
                           std::uint64_t now_unix);
+// The lightserver child's network arguments: it must advertise this node's rules fingerprint, or the node
+// refuses its relay connection.
+std::vector<std::string> lightserver_network_args(const NetworkConfig& network);
 // Records a locked-in upgrade this binary does not implement; from its activation height on it is the
 // halt reason, whatever else the quorum shows (SIGNALED_ACTIVATION §3.6).
 void apply_upgrade_required(std::uint64_t next_height, const Hash32& id, std::uint64_t activation_height,

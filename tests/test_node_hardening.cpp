@@ -31,6 +31,7 @@
 #include "genesis/embedded.hpp"
 #include "node/node.hpp"
 #include "node/node_internal.hpp"
+#include "lightserver/server.hpp"
 
 using namespace finalis;
 
@@ -547,15 +548,42 @@ TEST(test_inbound_reachability_state_rules) {
   ASSERT_EQ(inbound_reachability_state(true, 5000, 4900, 0, 5100, grace), std::string("waiting"));
 }
 
-// B1 leader timing. Rule on: at every height, a leader waits until parent + interval is at most
-// kMaxProposalTimestampLeadS past its clock. Rule off, or an interval of one second: only height 1 waits,
-// up to the prevote drift bound.
+// The node starts its lightserver with arguments only. The lightserver must end up with the node's rules
+// fingerprint, which on mainnet covers the block interval (B1), or the node refuses its relay and no
+// payment reaches the chain (seen on a 5 s devnet, 2026-12-03: 0 of 133 accepted).
+TEST(test_lightserver_child_gets_the_nodes_rules_fingerprint) {
+  ChainId chain;
+  chain.genesis_hash_hex = std::string(64, 'e');
+  auto devnet = mainnet_network();
+  devnet.min_block_interval_ms = 5'000;
+  auto test_devnet = testnet_network();
+  test_devnet.min_block_interval_ms = 5'000;
+  for (const auto& net : {mainnet_network(), testnet_network(), devnet, test_devnet}) {
+    std::vector<std::string> args{"finalis-lightserver"};
+    for (const auto& a : node::detail::lightserver_network_args(net)) args.push_back(a);
+    std::vector<char*> argv;
+    for (auto& a : args) argv.push_back(a.data());
+    const auto cfg = lightserver::parse_args(static_cast<int>(argv.size()), argv.data());
+    ASSERT_TRUE(cfg.has_value());
+    ASSERT_EQ(cfg->network.name, net.name);
+    for (const std::uint64_t h : {std::uint64_t{1}, std::uint64_t{100'000}}) {
+      ASSERT_EQ(consensus_rules_fingerprint(cfg->network, chain, 7, h), consensus_rules_fingerprint(net, chain, 7, h));
+    }
+  }
+  // A public network's standard interval adds no argument.
+  ASSERT_TRUE(node::detail::lightserver_network_args(mainnet_network()).empty());
+  ASSERT_EQ(node::detail::lightserver_network_args(testnet_network()), std::vector<std::string>{"--testnet"});
+}
+
+// B1 leader timing. Rule on (mainnet from genesis): at every height, a leader waits until parent +
+// interval is at most kMaxProposalTimestampLeadS past its clock. Rule off (testnet-3 before its upgrade),
+// or an interval of one second: only height 1 waits, up to the prevote drift bound.
 TEST(test_proposal_clock_ready_follows_the_block_interval_rule) {
   using node::detail::proposal_clock_ready;
   consensus::CanonicalDerivedState parent;
   parent.finalized_timestamp = 10'000;
-  auto on = mainnet_network();
-  on.block_interval_activation_height = 0;
+  const auto& on = mainnet_network();
+  ASSERT_EQ(on.block_interval_activation_height, 0u);
   for (const std::uint64_t h : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{500}}) {
     parent.finalized_height = h;
     ASSERT_TRUE(!proposal_clock_ready(on, parent, 10'149));  // 10'180 is 31 s ahead
@@ -563,7 +591,7 @@ TEST(test_proposal_clock_ready_follows_the_block_interval_rule) {
   }
   auto one_second = on;
   one_second.min_block_interval_ms = 1'999;
-  for (const auto& net : {mainnet_network(), testnet_network(), one_second}) {
+  for (const auto& net : {testnet_network(), one_second}) {
     parent.finalized_height = 0;
     ASSERT_TRUE(!proposal_clock_ready(net, parent, 9'940));
     ASSERT_TRUE(proposal_clock_ready(net, parent, 9'941));

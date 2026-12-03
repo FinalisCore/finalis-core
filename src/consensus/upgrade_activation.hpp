@@ -94,7 +94,7 @@ void advance_upgrade_at_epoch_end(UpgradeRecord* rec, std::uint64_t epoch_end_he
 bool upgrade_active(const UpgradeRecord& rec, std::uint64_t height);
 
 // Id of the block interval rule (B1). It covers the interval, so networks with different intervals have
-// different upgrades. Not in known_upgrades yet: no node signals for it.
+// different upgrades. In known_upgrades for testnet-3 only (mainnet has the rule from genesis).
 Hash32 block_interval_upgrade_id(const NetworkConfig& network);
 
 // Committee eligibility for the epoch starting at epoch_start_height: an operator must have signaled
@@ -107,7 +107,7 @@ using UpgradeRecords = std::map<Hash32, UpgradeRecord>;
 bool operator_eligible_under_upgrades(const UpgradeRecords* records, const PubKey32& operator_id,
                                       std::uint64_t epoch_start_height);
 
-// Upgrades this binary knows for `network`. Empty until the first consensus change ships signaled.
+// Upgrades this binary knows for `network`: B1 ("block-interval") on testnet-3, none on mainnet.
 // Append-only: an id stays here for good once released. A binary missing a locked-in id reports
 // upgrade_required and stops signing at its activation (unimplemented_locked_in_upgrades).
 std::vector<UpgradeDef> known_upgrades(const NetworkConfig& network);

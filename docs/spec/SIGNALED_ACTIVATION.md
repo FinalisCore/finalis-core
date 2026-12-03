@@ -225,6 +225,8 @@ unknown upgrade reach `LOCKED_IN`:
 - **Testnet-3:** one last flag day to add the mechanism, or ship it with a testnet-4 reset.
 - Existing constant activation heights stay as they are (history replay depends on them; see
   INVARIANTS D10).
+- **First upgrade:** `block-interval` (B1, `docs/reports/BLOCK_INTERVAL_PLAN.md`), testnet-3 only,
+  from v2.3.11. Mainnet has that rule from genesis and an empty table.
 
 ## 7. Tests and verification
 

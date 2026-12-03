@@ -48,9 +48,9 @@ struct NetworkConfig {
   // (from genesis); testnet-3 never until its flag day height is set. Below it an SCUPGSIG output is
   // rejected, as releases without signaled activation reject it. Consensus-critical.
   std::uint64_t upgrade_signal_activation_height{0};
-  // First height whose timestamp must be at least block_interval_seconds after its parent's (B1). Off
-  // (max) on every network; block_interval_upgrade_id turns the rule on by signaled activation.
-  // Consensus-critical.
+  // First height whose timestamp must be at least block_interval_seconds after its parent's (B1). 0 on
+  // mainnet (from genesis); never (max) on testnet-3, where block_interval_upgrade_id turns the rule on by
+  // signaled activation. Consensus-critical.
   std::uint64_t block_interval_activation_height{std::numeric_limits<std::uint64_t>::max()};
   // An upgrade not locked in this many blocks after its first signal fails (its record is removed).
   // ~30 days at the 180 s minimum block interval; testnet ~3 days. Consensus-critical.

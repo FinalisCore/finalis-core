@@ -115,8 +115,15 @@ bool operator_eligible_under_upgrades(const UpgradeRecords* records, const PubKe
 }
 
 std::vector<UpgradeDef> known_upgrades(const NetworkConfig& network) {
-  (void)network;
-  return {};
+  std::vector<UpgradeDef> out;
+  // B1 on testnet-3: its history was made without the rule, so it starts by signal. Signaling starts
+  // as soon as a validator runs this binary. Mainnet has the rule from genesis and lists nothing.
+  if (is_testnet_name(network.name) &&
+      network.block_interval_activation_height == std::numeric_limits<std::uint64_t>::max() &&
+      block_interval_seconds(network) > 1) {
+    out.push_back(UpgradeDef{block_interval_upgrade_id(network), "block-interval", 0});
+  }
+  return out;
 }
 
 namespace {

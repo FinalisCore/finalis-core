@@ -1182,6 +1182,17 @@ std::uint64_t max_submission_tip_age_s(const NetworkConfig& network) {
   return std::max<std::uint64_t>(600, 3 * (network.min_block_interval_ms / 1'000));
 }
 
+std::vector<std::string> lightserver_network_args(const NetworkConfig& network) {
+  std::vector<std::string> args;
+  if (is_testnet_name(network.name)) args.push_back("--testnet");
+  // A local devnet's interval (D11): the fingerprint covers it where the block interval rule is configured.
+  if (network.min_block_interval_ms != network_by_name(network.name).min_block_interval_ms) {
+    args.push_back("--min-block-interval-ms");
+    args.push_back(std::to_string(network.min_block_interval_ms));
+  }
+  return args;
+}
+
 bool proposal_clock_ready(const NetworkConfig& network, const consensus::CanonicalDerivedState& parent,
                           std::uint64_t now_unix) {
   if (consensus::block_interval_rule_active(network, parent)) {

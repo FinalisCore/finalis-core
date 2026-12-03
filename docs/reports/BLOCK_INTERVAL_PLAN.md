@@ -1,6 +1,6 @@
 # Enforcing the block interval (step B)
 
-Status: **built, off on every public network** (section 6, step 2; INVARIANTS D12). Turning it on is step 4. Defect B1 in [KNOWN_DEFECTS.md](../../tests/KNOWN_DEFECTS.md).
+Status: **on for mainnet from genesis; signaled on testnet-3** (section 6, step 4; INVARIANTS D12). Next is step 5, the testnet-3 release. Test results for steps 3 and 4 are kept outside the repository. Defect B1 in [KNOWN_DEFECTS.md](../../tests/KNOWN_DEFECTS.md).
 Step A (done) stops unmodified public-network nodes from changing the interval (INVARIANTS D11). It
 cannot stop a modified node. Step B can, because the other validators check the block.
 
