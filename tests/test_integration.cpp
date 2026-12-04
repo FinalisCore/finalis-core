@@ -10642,6 +10642,159 @@ TEST(test_round_catch_up_with_three_validators_moves_on_one_timeout_vote) {
   ASSERT_EQ(target->status().height, h - 1);
 }
 
+// Issue #19 risk check: committee of 16, quorum 11. Variants:
+//  A) the committee is the same in every round of a height (timeouts never rotate it);
+//  B) 5 withholding members (n - quorum): finality continues;
+//  C) 6 withholding members: finality stops;
+//  D) it stays stopped: no timeout certificate either, so neither round nor committee changes;
+//  E) one withholder returns (11 live): finality resumes on one tip.
+TEST(test_committee_of_16_withholding_members_stall_variants) {
+  if (!can_open_loopback_listener_for_test()) return;
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_withhold16"), 16, 16);
+  auto& nodes = cluster.nodes;
+  const auto live_heights = [&](std::size_t live) {
+    std::vector<std::uint64_t> out;
+    for (std::size_t i = 0; i < live; ++i) out.push_back(nodes[i]->status().height);
+    return out;
+  };
+  const auto min_height = [&](std::size_t live) {
+    const auto h = live_heights(live);
+    return *std::min_element(h.begin(), h.end());
+  };
+  ASSERT_TRUE(wait_for([&]() { return min_height(16) >= 3; }, ci_timeout_seconds(300)));
+
+  // A) one committee for every round.
+  const std::uint64_t next_h = nodes[0]->status().height + 1;
+  const auto c0 = nodes[0]->committee_for_height_round_for_test(next_h, 0);
+  ASSERT_EQ(c0.size(), 16u);
+  ASSERT_EQ(consensus::quorum_threshold(c0.size()), 11u);
+  for (std::uint32_t r : {1u, 7u, 100u, 1000u}) ASSERT_EQ(nodes[0]->committee_for_height_round_for_test(next_h, r), c0);
+  std::cerr << "withhold16 A: committee=16 quorum=11, identical for rounds 0/1/7/100/1000\n";
+
+  // B) 5 withhold: still finalizes.
+  for (std::size_t i = 11; i < 16; ++i) nodes[i]->stop();
+  const auto b_start = min_height(11);
+  ASSERT_TRUE(wait_for([&]() { return min_height(11) >= b_start + 3; }, ci_timeout_seconds(120)));
+  std::cerr << "withhold16 B: 5 withholding, 11 live finalized " << b_start << " -> " << min_height(11) << "\n";
+
+  // C) the 6th withholds: finality stops.
+  nodes[10]->stop();
+  std::vector<std::uint64_t> stalled;
+  ASSERT_TRUE(wait_for([&]() {
+    const auto before = live_heights(10);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5000));  // 25 round timeouts
+    if (live_heights(10) != before) return false;
+    stalled = before;
+    return true;
+  }, ci_timeout_seconds(60)));
+  const auto stalled_tip = *std::max_element(stalled.begin(), stalled.end());
+  const auto round_at_stall = nodes[0]->status().round;
+  const auto stuck_committee = nodes[0]->committee_for_height_round_for_test(stalled_tip + 1, round_at_stall);
+  std::cerr << "withhold16 C: 6 withholding, stalled at height " << stalled_tip << " round " << round_at_stall << "\n";
+
+  // D) no self-recovery: height, round and committee (with the 6 withholders) all stay.
+  std::this_thread::sleep_for(std::chrono::milliseconds(20000));
+  ASSERT_EQ(live_heights(10), stalled);
+  // A timeout certificate also needs 11 votes, so with 10 live members the round cannot move either.
+  const auto round_later = nodes[0]->status().round;
+  ASSERT_EQ(round_later, round_at_stall);
+  ASSERT_EQ(nodes[0]->committee_for_height_round_for_test(stalled_tip + 1, round_later), stuck_committee);
+  ASSERT_EQ(stuck_committee, c0);
+  std::cerr << "withhold16 D: after 20 s more, still height " << stalled_tip << ", round " << round_at_stall << " -> "
+            << round_later << ", same committee\n";
+
+  // E) one withholder returns: 11 live, finality resumes.
+  const auto t0 = std::chrono::steady_clock::now();
+  cluster.nodes[10] = std::make_unique<node::Node>(cluster.configs[10]);
+  ASSERT_TRUE(cluster.nodes[10]->init());
+  cluster.nodes[10]->start();
+  ASSERT_TRUE(wait_for([&]() {
+    const auto s0 = nodes[0]->status();
+    if (s0.height < stalled_tip + 3) return false;
+    for (std::size_t i = 1; i < 11; ++i) {
+      const auto s = nodes[i]->status();
+      if (s.height != s0.height || s.transition_hash != s0.transition_hash) return false;
+    }
+    return true;
+  }, ci_timeout_seconds(180)));
+  const auto secs = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
+  std::cerr << "withhold16 E: 1 returned, resumed to height " << nodes[0]->status().height << " in " << secs << " s\n";
+}
+
+// Issue #19 follow-up: are committee members who stop voting removed before they can halt the
+// chain? 16 validators, short test windows (epoch 8, liveness window 24; defaults: miss >= 30%
+// suspends, >= 60% exits). Variants:
+//  A) all 16 vote for 2+ windows: nobody is penalized (counting only certificate signers must not
+//     punish honest members);
+//  B) 5 stop voting while the other 11 finalize: after a window they leave the active set and the
+//     next committee no longer holds them;
+//  C) a 6th member then stops: the smaller committee still has a quorum and keeps finalizing.
+TEST(test_committee_of_16_withholders_are_removed_by_liveness_variants) {
+  if (!can_open_loopback_listener_for_test()) return;
+  static constexpr std::uint64_t kWindow = 24;
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_withhold16_liveness"), 16, 16, MAX_COMMITTEE,
+                              [](node::NodeConfig& c) {
+                                c.network.committee_epoch_blocks = 8;
+                                c.liveness_window_blocks_override = kWindow;
+                              });
+  auto& nodes = cluster.nodes;
+  std::vector<PubKey32> pubs;
+  for (const auto& n : nodes) pubs.push_back(n->local_validator_pubkey_for_test());
+  const auto min_height = [&](std::size_t live) {
+    std::uint64_t h = std::numeric_limits<std::uint64_t>::max();
+    for (std::size_t i = 0; i < live; ++i) h = std::min(h, nodes[i]->status().height);
+    return h;
+  };
+  const auto status_of = [&](std::size_t i) {
+    const auto info = nodes[0]->validator_info_for_test(pubs[i]);
+    return info.has_value() ? static_cast<int>(info->status) : -1;
+  };
+  const auto active = static_cast<int>(consensus::ValidatorStatus::ACTIVE);
+
+  // A) everyone votes for 2+ windows: no penalties.
+  ASSERT_TRUE(wait_for([&]() { return min_height(16) >= 2 * kWindow + 4; }, ci_timeout_seconds(300)));
+  for (std::size_t i = 0; i < 16; ++i) {
+    const auto info = nodes[0]->validator_info_for_test(pubs[i]);
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(static_cast<int>(info->status), active);
+    ASSERT_EQ(info->penalty_strikes, 0u);
+  }
+  ASSERT_EQ(nodes[0]->committee_for_height_round_for_test(nodes[0]->status().height + 1, 0).size(), 16u);
+  std::cerr << "liveness16 A: height " << nodes[0]->status().height << ", all 16 ACTIVE, 0 strikes\n";
+
+  // B) 5 stop voting; 11 keep finalizing; the 5 lose their seats.
+  for (std::size_t i = 11; i < 16; ++i) nodes[i]->stop();
+  const auto b_start = nodes[0]->status().height;
+  ASSERT_TRUE(wait_for([&]() {
+    for (std::size_t i = 11; i < 16; ++i) {
+      if (status_of(i) == active) return false;
+    }
+    return true;
+  }, ci_timeout_seconds(300)));
+  const auto b_out = nodes[0]->status().height;
+  for (std::size_t i = 0; i < 11; ++i) ASSERT_EQ(status_of(i), active);
+  std::vector<PubKey32> committee;
+  ASSERT_TRUE(wait_for([&]() {
+    committee = nodes[0]->committee_for_height_round_for_test(nodes[0]->status().height + 1, 0);
+    for (std::size_t i = 11; i < 16; ++i) {
+      if (std::find(committee.begin(), committee.end(), pubs[i]) != committee.end()) return false;
+    }
+    return true;
+  }, ci_timeout_seconds(120)));
+  const auto b_committee_at = nodes[0]->status().height;
+  std::cerr << "liveness16 B: 5 stopped at height " << b_start << ", left active set by " << b_out
+            << " (status=" << status_of(11) << "), committee without them (size " << committee.size()
+            << ", quorum " << consensus::quorum_threshold(committee.size()) << ") by " << b_committee_at << "\n";
+
+  // C) a 6th stops: 10 of the smaller committee still reach quorum.
+  nodes[10]->stop();
+  const auto c_start = min_height(10);
+  ASSERT_TRUE(wait_for([&]() { return min_height(10) >= c_start + 5; }, ci_timeout_seconds(120)));
+  std::cerr << "liveness16 C: 6th stopped at " << c_start << ", 10 live finalized to " << min_height(10) << "\n";
+  std::cerr << "liveness16 note: real-network liveness window = " << NetworkConfig{}.liveness_window_blocks
+            << " blocks\n";
+}
+
 TEST(test_fork_choice_prefers_highest_finalized_view_then_weight) {
   const auto keys = node::Node::deterministic_test_keypairs();
   ASSERT_TRUE(keys.size() >= 4u);
