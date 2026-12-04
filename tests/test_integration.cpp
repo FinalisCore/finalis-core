@@ -10795,6 +10795,124 @@ TEST(test_committee_of_16_withholders_are_removed_by_liveness_variants) {
             << " blocks\n";
 }
 
+// Issue #19 follow-up: what happens to the bond of a member forced out for not voting? Slashing
+// (double-sign evidence) seizes a bond to the protocol reserve; this checks that a liveness exit
+// does not. 5 genesis validators, 4 nodes run: validator 4 holds a real bond and never votes.
+// Variants:
+//  A) the liveness window forces it out (EXITING) while the 4 others keep finalizing;
+//  B) the bond output is untouched: still in the UTXO set with its full value (nothing seized);
+//  C) its owner can unbond it like any validator;
+//  D) after the unbond delay the owner withdraws the whole bond minus the two tx fees.
+TEST(test_liveness_exit_keeps_bond_with_owner_variants) {
+  if (!can_open_loopback_listener_for_test()) return;
+  static constexpr std::uint64_t kWindow = 24;
+  static constexpr std::uint64_t kUnbondDelay = 12;
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_liveness_bond"), 5, 4, MAX_COMMITTEE,
+                              [](node::NodeConfig& c) {
+                                c.network.committee_epoch_blocks = 8;
+                                c.network.unbond_delay_blocks = kUnbondDelay;
+                                c.liveness_window_blocks_override = kWindow;
+                              });
+  auto& nodes = cluster.nodes;
+  const auto keys = node::Node::deterministic_test_keypairs();
+  const auto& absent = keys[4];
+  ASSERT_TRUE(wait_for([&]() {
+    for (const auto& n : nodes) {
+      if (n->status().height < 2) return false;
+    }
+    return true;
+  }, ci_timeout_seconds(120)));
+
+  const std::uint64_t bond_amount = live_registration_bond_amount_for_test(*nodes[0], cluster.configs[0]);
+  Hash32 bond_txid{};
+  bond_txid.fill(0xB7);
+  const OutPoint bond_op{bond_txid, 0};
+  for (auto& n : nodes) n->pause_proposals_for_test(true);
+  ASSERT_TRUE(wait_for_stable_same_tip(nodes, ci_timeout_seconds(60)));
+  for (auto& n : nodes) ASSERT_TRUE(n->seed_bonded_validator_for_test(absent.public_key, bond_op, bond_amount));
+  for (auto& n : nodes) n->pause_proposals_for_test(false);
+
+  // A) forced out by the liveness rule.
+  ASSERT_TRUE(wait_for([&]() {
+    for (const auto& n : nodes) {
+      const auto info = n->validator_info_for_test(absent.public_key);
+      if (!info.has_value() || info->status != consensus::ValidatorStatus::EXITING) return false;
+    }
+    return true;
+  }, ci_timeout_seconds(180)));
+  const auto exited = nodes[0]->validator_info_for_test(absent.public_key);
+  ASSERT_TRUE(exited.has_value());
+  ASSERT_TRUE(exited->penalty_strikes >= 1u);
+  std::cerr << "liveness-bond A: validator 4 EXITING at height " << nodes[0]->status().height
+            << " (unbond_height " << exited->unbond_height << ", strikes " << exited->penalty_strikes << ")\n";
+
+  // B) nothing seized: the bond output is still there with its full value, on every node.
+  for (const auto& n : nodes) {
+    TxOut out;
+    ASSERT_TRUE(n->has_utxo_for_test(bond_op, &out));
+    ASSERT_EQ(out.value, bond_amount);
+  }
+  ASSERT_TRUE(exited->has_bond);
+  ASSERT_EQ(exited->bonded_amount, bond_amount);
+  std::cerr << "liveness-bond B: bond output still holds " << bond_amount << " base units\n";
+
+  // C) the owner unbonds.
+  constexpr std::uint64_t kFee = 1000;
+  std::string err;
+  const auto unbond_tx =
+      build_unbond_tx(node_chain_domain(nodes[0]), bond_op, absent.public_key, bond_amount, kFee, absent.private_key, &err);
+  ASSERT_TRUE(unbond_tx.has_value());
+  append_live_certified_tx_or_throw(cluster, *unbond_tx, "append unbond tx failed");
+  const OutPoint unbond_op{unbond_tx->txid(), 0};
+  const TxOut unbond_out = unbond_tx->outputs[0];
+  ASSERT_TRUE(wait_for([&]() {
+    for (const auto& n : nodes) {
+      if (!n->has_utxo_for_test(unbond_op)) return false;
+    }
+    return true;
+  }, ci_timeout_seconds(120)));
+  ASSERT_EQ(unbond_out.value, bond_amount - kFee);
+  std::cerr << "liveness-bond C: unbonded, " << unbond_out.value << " base units waiting out the delay\n";
+
+  // D) after the delay the owner withdraws everything to a plain address.
+  const auto pkh = crypto::h160(Bytes(absent.public_key.begin(), absent.public_key.end()));
+  Tx withdraw;
+  withdraw.version = 1;
+  withdraw.lock_time = 0;
+  withdraw.inputs.push_back(TxIn{unbond_op.txid, unbond_op.index, Bytes{}, 0xFFFFFFFF});
+  withdraw.outputs.push_back(TxOut{unbond_out.value - kFee, address::p2pkh_script_pubkey(pkh)});
+  const auto msg = signing_message_for_input(node_chain_domain(nodes[0]), withdraw, 0, {unbond_out});
+  ASSERT_TRUE(msg.has_value());
+  const auto sig = crypto::ed25519_sign(*msg, absent.private_key);
+  ASSERT_TRUE(sig.has_value());
+  Bytes ss;
+  ss.push_back(0x40);
+  ss.insert(ss.end(), sig->begin(), sig->end());
+  ss.push_back(0x20);
+  ss.insert(ss.end(), absent.public_key.begin(), absent.public_key.end());
+  withdraw.inputs[0].script_sig = ss;
+  const auto latest = nodes[0]->validator_info_for_test(absent.public_key);
+  ASSERT_TRUE(latest.has_value());
+  const auto unlock_at = latest->unbond_height + kUnbondDelay;
+  ASSERT_TRUE(wait_for([&]() {
+    for (const auto& n : nodes) {
+      if (n->status().height < unlock_at + 1) return false;
+    }
+    return true;
+  }, ci_timeout_seconds(120)));
+  append_live_certified_tx_or_throw(cluster, withdraw, "append withdrawal tx failed");
+  const OutPoint paid_op{withdraw.txid(), 0};
+  ASSERT_TRUE(wait_for([&]() {
+    for (const auto& n : nodes) {
+      TxOut out;
+      if (!n->has_utxo_for_test(paid_op, &out) || out.value != bond_amount - 2 * kFee) return false;
+    }
+    return true;
+  }, ci_timeout_seconds(120)));
+  std::cerr << "liveness-bond D: owner withdrew " << (bond_amount - 2 * kFee) << " of " << bond_amount
+            << " base units (only 2 fees of " << kFee << ")\n";
+}
+
 TEST(test_fork_choice_prefers_highest_finalized_view_then_weight) {
   const auto keys = node::Node::deterministic_test_keypairs();
   ASSERT_TRUE(keys.size() >= 4u);
