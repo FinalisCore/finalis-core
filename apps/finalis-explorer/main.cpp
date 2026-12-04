@@ -35,7 +35,9 @@
 #include "common/minijson.hpp"
 #include "common/paths.hpp"
 #include "common/socket_compat.hpp"
+#include "common/network.hpp"
 #include "common/trusted_proxy.hpp"
+#include "consensus/upgrade_activation.hpp"
 #include "crypto/hash.hpp"
 #include "lightserver/client.hpp"
 #include "utxo/confidential_tx.hpp"
@@ -1451,6 +1453,10 @@ FlowClassification classify_tx_flow(const std::vector<TxInputResult>& inputs, co
   } else if (hidden_in) {
     flow.kind = "unshield";
     flow.summary = "Hidden coins moved into transparent outputs";
+  } else if (inputs.empty() && outputs.size() == 1 &&
+             outputs.front().decoded_kind == std::optional<std::string>{"upgrade_signal"}) {
+    flow.kind = "upgrade-signal";
+    flow.summary = "Validator upgrade-readiness signal (no value moved)";
   } else if (inputs.empty()) {
     flow.kind = "issuance";
     flow.summary = outputs.size() <= 1 ? "Protocol or settlement issuance" : "Protocol or settlement issuance fanout";
@@ -3740,12 +3746,20 @@ LookupResult<TxResult> fetch_tx_result(const Config& cfg, const std::string& txi
     }
     result.total_out += tx_out->value;
     const auto lock = finalis::parse_height_lock_script(tx_out->script_pubkey);
+    finalis::UpgradeSignalScriptData signal;
+    const bool is_signal = finalis::parse_upgrade_signal_script(tx_out->script_pubkey, &signal);
+    std::optional<std::string> kind;
+    if (lock.has_value()) kind = "height_lock";
+    else if (is_signal) kind = "upgrade_signal";
+    else if (finalis::is_data_output_script(tx_out->script_pubkey)) kind = "data";
     result.outputs.push_back(TxOutputResult{
         tx_out->value,
         script_to_address(tx_out->script_pubkey, hrp),
         finalis::hex_encode(tx_out->script_pubkey),
-        lock.has_value() ? std::optional<std::string>{"height_lock"} : std::nullopt,
-        std::nullopt,
+        kind,
+        is_signal ? std::optional<std::string>{finalis::hex_encode(Bytes(signal.validator_pubkey.begin(),
+                                                                         signal.validator_pubkey.end()))}
+                  : std::nullopt,
         std::nullopt,
         false,
         std::nullopt,
@@ -3803,8 +3817,8 @@ LookupResult<TxResult> fetch_tx_result(const Config& cfg, const std::string& txi
       const auto& item = decoded_outputs->array_value[i];
       if (!item.is_object() || is_confidential_output(result.outputs[i])) continue;
       if (auto kind = object_string(&item, "decoded_kind"); kind.has_value()) result.outputs[i].decoded_kind = kind;
-      result.outputs[i].validator_pubkey_hex = object_string(&item, "validator_pubkey_hex");
-      result.outputs[i].payout_pubkey_hex = object_string(&item, "payout_pubkey_hex");
+      if (auto v = object_string(&item, "validator_pubkey_hex"); v.has_value()) result.outputs[i].validator_pubkey_hex = v;
+      if (auto v = object_string(&item, "payout_pubkey_hex"); v.has_value()) result.outputs[i].payout_pubkey_hex = v;
       result.outputs[i].has_admission_pow = object_bool(&item, "has_admission_pow").value_or(false);
       result.outputs[i].admission_pow_epoch = object_u64(&item, "admission_pow_epoch");
       result.outputs[i].admission_pow_nonce = object_u64(&item, "admission_pow_nonce");
@@ -4583,6 +4597,49 @@ std::string tx_headline_amount(const TxResult& tx) {
   return format_amount(sent != 0 ? sent : tx.total_out);
 }
 
+// Name of an upgrade id this explorer's binary knows on any network, else nullopt.
+std::optional<std::string> known_upgrade_name(const Hash32& upgrade_id) {
+  for (const auto* network : {&finalis::mainnet_network(), &finalis::testnet_network()}) {
+    for (const auto& def : finalis::consensus::known_upgrades(*network)) {
+      if (def.id == upgrade_id) return def.name;
+    }
+  }
+  return std::nullopt;
+}
+
+// SCUPGSIG: which validator signals which upgrade, valid up to which height.
+std::string render_upgrade_signal_output(const std::string& script_hex) {
+  finalis::UpgradeSignalScriptData signal;
+  const auto script = finalis::hex_decode(script_hex);
+  if (!script.has_value() || !finalis::parse_upgrade_signal_script(*script, &signal)) {
+    return "<span class=\"muted\">not decoded by explorer</span>";
+  }
+  const std::string id_hex = finalis::hex_encode32(signal.upgrade_id);
+  const auto name = known_upgrade_name(signal.upgrade_id);
+  std::ostringstream out;
+  out << "<div><strong>validator</strong> <code>"
+      << html_escape(short_hex(finalis::hex_encode(Bytes(signal.validator_pubkey.begin(), signal.validator_pubkey.end()))))
+      << "</code></div><div><strong>votes for</strong> "
+      << (name.has_value() ? html_escape(*name) + " " : std::string()) << "<code>" << html_escape(short_hex(id_hex))
+      << "</code></div><div class=\"muted\">valid until block " << signal.expiry_height << "</div>";
+  return out.str();
+}
+
+// SCDATA01: the data as text when it is printable ASCII, else as hex.
+std::string render_data_output(const std::string& script_hex) {
+  Bytes data;
+  const auto script = finalis::hex_decode(script_hex);
+  if (!script.has_value() || !finalis::is_data_output_script(*script, &data)) {
+    return "<span class=\"muted\">not decoded by explorer</span>";
+  }
+  const bool printable = std::all_of(data.begin(), data.end(), [](std::uint8_t c) { return c >= 0x20 && c <= 0x7e; });
+  if (printable) {
+    return "<div><strong>memo</strong> <code>" + html_escape(std::string(data.begin(), data.end())) + "</code></div>";
+  }
+  return "<div><strong>data</strong> <code>" + html_escape(finalis::hex_encode(data)) + "</code> <span class=\"muted\">(" +
+         std::to_string(data.size()) + " bytes)</span></div>";
+}
+
 std::string render_tx(const Config& cfg, const std::string& txid_hex) {
   std::ostringstream body;
   body << "<h1>Transaction</h1>";
@@ -4715,6 +4772,10 @@ std::string render_tx(const Config& cfg, const std::string& txid_hex) {
              << html_escape(out.admission_pow_nonce.has_value() ? std::to_string(*out.admission_pow_nonce) : std::string("n/a"))
              << "</div>";
       }
+    } else if (out.decoded_kind == std::optional<std::string>{"upgrade_signal"}) {
+      body << render_upgrade_signal_output(out.script_hex);
+    } else if (out.decoded_kind == std::optional<std::string>{"data"}) {
+      body << render_data_output(out.script_hex);
     } else if (out.address.has_value()) {
       body << "<a href=\"/address/" << html_escape(*out.address) << "\"><code>" << html_escape(*out.address) << "</code></a>";
     } else {
@@ -4723,6 +4784,10 @@ std::string render_tx(const Config& cfg, const std::string& txid_hex) {
     body << "</td><td>";
     if (out.decoded_kind == std::optional<std::string>{"onboarding_registration"}) {
       body << "SCONBREG onboarding registration";
+    } else if (out.decoded_kind == std::optional<std::string>{"upgrade_signal"}) {
+      body << "SCUPGSIG upgrade signal";
+    } else if (out.decoded_kind == std::optional<std::string>{"data"}) {
+      body << "SCDATA01 data output (not spendable)";
     } else if (out.owner_address.has_value() && out.unlock_height.has_value()) {
       body << "Inheritance lock. Owner " << html_escape(*out.owner_address)
            << " can spend at any height, heir from block " << *out.unlock_height;

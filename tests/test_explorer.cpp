@@ -2282,6 +2282,93 @@ TEST(test_explorer_tx_page_and_json_surface_decoded_onboarding_registration_fiel
   ASSERT_TRUE(tx_page.find(short_hex(hex_encode(Bytes(validator.public_key.begin(), validator.public_key.end())))) != std::string::npos);
 }
 
+// Data outputs (SCDATA01) show their memo, and an upgrade signal (SCUPGSIG) shows the validator, the
+// upgrade it votes for and its expiry, labeled as a signal rather than as issuance. The lightserver's
+// decoded_outputs carry nulls for both: they must not erase what the explorer decoded itself.
+TEST(test_explorer_tx_page_decodes_data_outputs_and_upgrade_signals) {
+  Config cfg = test_config();
+  const auto validator = node::Node::deterministic_test_keypairs()[1];
+  const auto recipient = node::Node::deterministic_test_keypairs()[2];
+  FrontierTransition transition = make_test_transition(7);
+  const auto transition_hash = hex_encode32(transition.transition_id());
+
+  Tx payment;
+  TxIn in{};
+  in.prev_txid[31] = 0x72;
+  in.prev_index = 0;
+  payment.inputs.push_back(in);
+  payment.outputs.push_back(
+      TxOut{100'000'000, address::p2pkh_script_pubkey(crypto::h160(Bytes(recipient.public_key.begin(), recipient.public_key.end())))});
+  const std::string memo = "wallet test <b>";
+  payment.outputs.push_back(TxOut{0, *data_output_script_pubkey(Bytes(memo.begin(), memo.end()))});
+  payment.outputs.push_back(TxOut{0, *data_output_script_pubkey(Bytes{0x00, 0xff, 0x10})});
+
+  UpgradeSignalScriptData signal{};
+  signal.validator_pubkey = validator.public_key;
+  signal.upgrade_id = consensus::block_interval_upgrade_id(testnet_network());
+  signal.expiry_height = 17'803;
+  Tx signal_tx;
+  signal_tx.outputs.push_back(TxOut{0, encode_upgrade_signal_script(signal)});
+
+  const Tx* served = nullptr;
+  ScopedRpcHook rpc([&](const std::string& body) {
+    if (body.find("\"method\":\"get_status\"") != std::string::npos) {
+      return rpc_result(std::string("{\"network_name\":\"testnet\",\"finalized_height\":10,\"finalized_transition_hash\":\"") +
+                        transition_hash + "\",\"version\":\"fake-lightserver\"}");
+    }
+    if (body.find("\"method\":\"get_tx_status\"") != std::string::npos) {
+      return rpc_result(std::string("{\"status\":\"finalized\",\"finalized\":true,\"height\":7,\"finalized_depth\":4,") +
+                        "\"credit_safe\":true,\"transition_hash\":\"" + transition_hash + "\"}");
+    }
+    if (body.find("\"method\":\"get_tx\"") != std::string::npos) {
+      std::string decoded = "[";
+      for (std::size_t i = 0; i < served->outputs.size(); ++i) {
+        if (i) decoded += ",";
+        decoded += "{\"amount\":" + std::to_string(served->outputs[i].value) + ",\"address\":null,\"script_hex\":\"" +
+                   hex_encode(served->outputs[i].script_pubkey) +
+                   "\",\"decoded_kind\":null,\"validator_pubkey_hex\":null,\"payout_pubkey_hex\":null,"
+                   "\"has_admission_pow\":false,\"admission_pow_epoch\":null,\"admission_pow_nonce\":null}";
+      }
+      decoded += "]";
+      return rpc_result(std::string("{\"tx_hex\":\"") + hex_encode(served->serialize()) + "\",\"decoded_outputs\":" + decoded + "}");
+    }
+    if (body.find("\"method\":\"get_transition_by_height\"") != std::string::npos ||
+        body.find("\"method\":\"get_transition\"") != std::string::npos) {
+      return rpc_result(std::string("{\"height\":7,\"hash\":\"") + transition_hash + "\",\"transition_hash\":\"" + transition_hash +
+                        "\",\"transition_hex\":\"" + hex_encode(transition.serialize()) + "\"}");
+    }
+    return rpc_error(-32601, "unknown method");
+  });
+
+  clear_runtime_caches();
+  served = &payment;
+  const auto payment_page = render_tx(cfg, hex_encode32(payment.txid()));
+  ASSERT_TRUE(payment_page.find("<strong>memo</strong> <code>wallet test &lt;b&gt;</code>") != std::string::npos);
+  ASSERT_TRUE(payment_page.find("<strong>data</strong> <code>00ff10</code>") != std::string::npos);
+  ASSERT_TRUE(payment_page.find("SCDATA01 data output (not spendable)") != std::string::npos);
+  ASSERT_TRUE(payment_page.find("not decoded by explorer") == std::string::npos);
+  const auto payment_json = render_tx_json(*fetch_tx_result(cfg, hex_encode32(payment.txid())).value);
+  ASSERT_TRUE(payment_json.find("\"decoded_kind\":\"data\"") != std::string::npos);
+
+  clear_runtime_caches();
+  served = &signal_tx;
+  const auto signal_txid = hex_encode32(signal_tx.txid());
+  const auto signal_page = render_tx(cfg, signal_txid);
+  ASSERT_TRUE(signal_page.find("SCUPGSIG upgrade signal") != std::string::npos);
+  ASSERT_TRUE(signal_page.find(short_hex(hex_encode(Bytes(validator.public_key.begin(), validator.public_key.end())))) !=
+              std::string::npos);
+  ASSERT_TRUE(signal_page.find("<strong>votes for</strong> block-interval") != std::string::npos);
+  ASSERT_TRUE(signal_page.find("valid until block 17803") != std::string::npos);
+  ASSERT_TRUE(signal_page.find("Validator upgrade-readiness signal") != std::string::npos);
+  ASSERT_TRUE(signal_page.find("issuance") == std::string::npos);
+  ASSERT_TRUE(signal_page.find("not decoded by explorer") == std::string::npos);
+  const auto signal_json = render_tx_json(*fetch_tx_result(cfg, signal_txid).value);
+  ASSERT_TRUE(signal_json.find("\"decoded_kind\":\"upgrade_signal\"") != std::string::npos);
+  ASSERT_TRUE(signal_json.find("\"validator_pubkey_hex\":\"" +
+                               hex_encode(Bytes(validator.public_key.begin(), validator.public_key.end())) + "\"") !=
+              std::string::npos);
+}
+
 TEST(test_explorer_transition_navigation_and_latest_transitions) {
   ExplorerFixture fx;
   ScopedRpcHook rpc([&](const std::string& body) { return default_rpc_handler(fx, body); });
