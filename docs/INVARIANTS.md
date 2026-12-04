@@ -19,6 +19,7 @@ Spec: `docs/spec/TWO_PHASE_FINALITY.md`. Model: `formal/two_phase_finality*.tla`
 | F8 | A future-round message does not advance the round without valid justification. | round handling | `test_future_round_proposal_does_not_advance_round_without_valid_justification`, `test_future_round_vote_does_not_advance_round_prematurely` |
 | F9 | Same-round equivocation is rejected, and both prevote and precommit equivocation are slashable. | `VoteTracker`, slash evidence | `test_vote_tracker_rejects_same_round_equivocation`, `test_slash_evidence_parsing_and_validation`, `test_prevote_slash_evidence_validation` |
 | F10 | No prevote for a proposal whose next-state commitment does not match local execution. | proposal validation | `test_no_prevote_for_proposal_with_wrong_next_state_commitment` |
+| F11 | A network block is applied only with a certificate whose committee and quorum equal the canonical committee of its height and certificate round. The certificate's own member list is never trusted: the quorum recount when the block is applied counts signatures, not signers. | `handle_frontier_block_locked` (`certificate-committee-mismatch`) | `test_network_block_with_certificate_from_a_non_canonical_committee_is_rejected` |
 
 ## Signatures and chain identity
 | # | Invariant | Enforced in | Test |
