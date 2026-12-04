@@ -7753,6 +7753,99 @@ TEST(test_synced_follower_restarts_from_lane_certificates_delivered_with_blocks)
   restarted->stop();
 }
 
+// A network block is applied only with a certificate from the canonical committee of its height
+// and round. The certificate's own member list is not trusted: a certificate whose signatures are
+// valid for a committee it names itself (an outsider alone, a real subset with its own lower quorum,
+// or outsiders of the real committee size) is rejected, and the same block with the real certificate
+// is accepted.
+TEST(test_network_block_with_certificate_from_a_non_canonical_committee_is_rejected) {
+  const std::string base = unique_test_base("/tmp/finalis_it_cert_non_canonical_committee");
+  auto cluster = make_cluster(base, 4, 4, 4);
+  auto& leader = *cluster.nodes[0];
+  ASSERT_TRUE(wait_for_tip(leader, 3, ci_timeout_seconds(120)));
+  const std::uint64_t target = leader.status().height;
+  const auto keys = node::Node::deterministic_test_keypairs();
+
+  // Blocks arrive only as TRANSITION messages: no network.
+  auto follower_cfg = cluster.configs[0];
+  follower_cfg.node_id = 5;
+  follower_cfg.disable_p2p = true;
+  follower_cfg.db_path = base + "/follower";
+  follower_cfg.validator_key_file = follower_cfg.db_path + "/keystore/validator.json";
+  keystore::ValidatorKey follower_key;
+  std::string key_err;
+  ASSERT_TRUE(keystore::create_validator_keystore(follower_cfg.validator_key_file, follower_cfg.validator_passphrase,
+                                                  "mainnet", "sc", deterministic_seed_for_node_id(5), &follower_key,
+                                                  &key_err));
+  auto follower = std::make_unique<node::Node>(follower_cfg);
+  ASSERT_TRUE(follower->init());
+  follower->start();
+  for (std::uint64_t h = 1; h < target; ++h) {
+    const auto msg = leader.finalized_transition_msg_for_test(h);
+    ASSERT_TRUE(msg.has_value());
+    ASSERT_TRUE(follower->inject_transition_msg_for_test(*msg));
+  }
+  ASSERT_EQ(follower->status().height, target - 1);
+
+  const auto real = leader.finalized_transition_msg_for_test(target);
+  ASSERT_TRUE(real.has_value() && real->certificate.has_value());
+  const FinalityCertificate& real_cert = *real->certificate;
+  const auto& committee = real_cert.committee_members;
+  ASSERT_EQ(committee.size(), 4u);
+  const auto signing_msg = vote_signing_message(leader.consensus_domain_for_test(), real_cert.height, real_cert.round,
+                                                real_cert.frontier_transition_id);
+  auto sign_as = [&](const crypto::KeyPair& kp) {
+    auto sig = crypto::ed25519_sign(signing_msg, kp.private_key);
+    if (!sig.has_value()) throw std::runtime_error("failed to sign certificate vote");
+    return FinalitySig{kp.public_key, *sig};
+  };
+  auto with_certificate = [&](std::vector<PubKey32> members, std::vector<FinalitySig> sigs) {
+    p2p::TransitionMsg msg = *real;
+    FinalityCertificate cert = real_cert;
+    cert.quorum_threshold = consensus::quorum_threshold(members.size());
+    cert.committee_members = std::move(members);
+    cert.signatures = std::move(sigs);
+    msg.certificate = cert;
+    return msg;
+  };
+
+  // An outsider names itself the whole committee: quorum 1, one valid signature.
+  const auto& outsider = keys[10];
+  ASSERT_TRUE(std::find(committee.begin(), committee.end(), outsider.public_key) == committee.end());
+  ASSERT_TRUE(!follower->inject_transition_msg_for_test(
+      with_certificate({outsider.public_key}, {sign_as(outsider)})));
+  ASSERT_EQ(follower->status().height, target - 1);
+
+  // Two real members name themselves the committee: quorum 2 of 2, below the real quorum of 3.
+  std::vector<PubKey32> pair{committee[0], committee[1]};
+  std::vector<FinalitySig> pair_sigs;
+  for (const auto& pub : pair) {
+    const int id = node_for_pub(keys, pub);
+    ASSERT_TRUE(id >= 0);
+    pair_sigs.push_back(sign_as(keys[static_cast<std::size_t>(id)]));
+  }
+  ASSERT_TRUE(!follower->inject_transition_msg_for_test(with_certificate(pair, pair_sigs)));
+  ASSERT_EQ(follower->status().height, target - 1);
+
+  // Four outsiders name themselves a committee of the real size and sign with its quorum of 3. Only
+  // the canonical-committee comparison stops this one: the quorum recount when the block is applied
+  // counts signatures, not who gave them.
+  std::vector<PubKey32> outsiders;
+  std::vector<FinalitySig> outsider_sigs;
+  for (std::size_t i = 10; i < 14; ++i) {
+    ASSERT_TRUE(std::find(committee.begin(), committee.end(), keys[i].public_key) == committee.end());
+    outsiders.push_back(keys[i].public_key);
+    if (outsider_sigs.size() < consensus::quorum_threshold(committee.size())) outsider_sigs.push_back(sign_as(keys[i]));
+  }
+  ASSERT_TRUE(!follower->inject_transition_msg_for_test(with_certificate(outsiders, outsider_sigs)));
+  ASSERT_EQ(follower->status().height, target - 1);
+
+  // The same block with its real certificate is accepted.
+  ASSERT_TRUE(follower->inject_transition_msg_for_test(*real));
+  ASSERT_EQ(follower->status().height, target);
+  follower->stop();
+}
+
 TEST(test_restart_repairs_partial_settlement_state) {
   const std::string base = unique_test_base("/tmp/finalis_it_reward_restart_repair");
   {
@@ -10519,6 +10612,34 @@ TEST(test_round_catch_up_needs_f_plus_one_timeout_votes) {
   ASSERT_TRUE(target->status().round < far_round);
   (void)target->inject_timeout_vote_for_test(make_test_timeout_vote(nodes[0]->consensus_domain_for_test(), keys, h, far_round, others[1]));
   ASSERT_EQ(target->status().round, far_round);  // the second-highest: f + 1 = 2 validators reached it
+}
+
+// With 2 or 3 committee members f + 1 is 1 (f = 0): one timeout vote moves the round. Liveness there
+// needs every member anyway. The jump does not finalize anything.
+TEST(test_round_catch_up_with_three_validators_moves_on_one_timeout_vote) {
+  const auto keys = node::Node::deterministic_test_keypairs();
+  auto cluster = make_cluster(unique_test_base("/tmp/finalis_it_three_validator_round_skip"), 3, 3, 3);
+  auto& nodes = cluster.nodes;
+  ASSERT_TRUE(wait_for([&]() { return nodes[0]->status().height >= 2; }, ci_timeout_seconds(60)));
+  for (int i = 1; i < 3; ++i) nodes[i]->stop();  // no quorum left: no finality, no TC
+
+  auto& target = nodes[0];
+  const std::uint64_t h = target->status().height + 1;
+  const auto committee = target->committee_for_height_round_for_test(h, 0);
+  ASSERT_EQ(committee.size(), 3u);
+  ASSERT_EQ(consensus::quorum_threshold(committee.size()), 3u);
+  PubKey32 other{};
+  for (const auto& pub : committee) {
+    if (pub != target->local_validator_pubkey_for_test()) {
+      other = pub;
+      break;
+    }
+  }
+  const std::uint32_t far_round = target->status().round + 100;  // beyond the single-vote window (32)
+  (void)target->inject_timeout_vote_for_test(
+      make_test_timeout_vote(nodes[0]->consensus_domain_for_test(), keys, h, far_round, other));
+  ASSERT_EQ(target->status().round, far_round);
+  ASSERT_EQ(target->status().height, h - 1);
 }
 
 TEST(test_fork_choice_prefers_highest_finalized_view_then_weight) {

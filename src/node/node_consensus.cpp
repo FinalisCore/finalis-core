@@ -823,11 +823,13 @@ void Node::maybe_record_timeout_certificate_locked(std::uint64_t height, std::ui
 }
 
 // LIVENESS (Tendermint's f+1 round skip): when f+1 committee members have timed out of rounds >= R,
-// at least one honest validator is past R, so move to R. This is the only timeout-vote round jump (a
-// single vote cannot move a node: it may come from a Byzantine validator). It is unbounded: a
-// restarted node is back at round 0 and may be any number of rounds behind. Without
-// it, honest nodes split between a low and a high round never share a round with a quorum, and
-// timeout votes alone never form the TC that would align them (a crash run halted for good).
+// at least one honest validator is past R, so move to R. This is the only timeout-vote round jump.
+// With 4 or more members a single vote cannot move a node (it may come from a Byzantine validator);
+// with 2 or 3 members f = 0, so f + 1 = 1 and one vote does (liveness there needs every member
+// anyway). It is unbounded: a restarted node is back at round 0 and may be any number of rounds
+// behind. Without it, honest nodes split between a low and a high round never share a round with a
+// quorum, and timeout votes alone never form the TC that would align them (a crash run halted for
+// good).
 // Safe: the lock rule and the vote-round floor do not depend on the current round.
 void Node::maybe_catch_up_round_from_timeout_votes_locked(std::uint64_t height) {
   if (height != finalized_height_ + 1 || repair_mode_ || pause_proposals_.load()) return;
