@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <filesystem>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -2535,6 +2536,29 @@ TEST(test_adaptive_committee_target_expand_and_contract_hysteresis_match_spec) {
   p = next(p, 22);
   ASSERT_EQ(p.target_committee_size, 16u);
   ASSERT_EQ(p.min_eligible_operators, 19u);
+}
+
+// Issue #19: the voting committee does not keep growing with the operator count. It starts at 16
+// and expands once to 24 (spec §5); 40, 80, 160, 400 or 1000 qualified operators still give 24.
+// Each phase holds an operator count for 20 epochs, far beyond every expand streak.
+TEST(adapted_validators_full_test_16_to_128) {
+  struct Phase {
+    std::uint64_t operators;
+    std::uint64_t expected_target;
+  };
+  const std::vector<Phase> phases = {{16, 16}, {40, 24}, {80, 24}, {160, 24}, {400, 24}, {1000, 24}};
+  std::optional<consensus::AdaptiveCheckpointParameters> p;
+  for (const auto& ph : phases) {
+    for (int epoch = 0; epoch < 20; ++epoch) {
+      p = p.has_value() ? consensus::derive_adaptive_checkpoint_parameters(
+                              checkpoint_with_adaptive(storage::FinalizedCommitteeDerivationMode::NORMAL, *p),
+                              ph.operators)
+                        : consensus::derive_adaptive_checkpoint_parameters(std::nullopt, ph.operators);
+      ASSERT_TRUE(p->target_committee_size == 16u || p->target_committee_size == 24u);
+    }
+    ASSERT_EQ(p->target_committee_size, ph.expected_target);
+    ASSERT_EQ(consensus::quorum_threshold(p->target_committee_size), ph.expected_target == 16u ? 11u : 17u);
+  }
 }
 
 TEST(test_adaptive_committee_target_is_stateless_for_same_qualified_depth) {
