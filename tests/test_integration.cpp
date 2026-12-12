@@ -10914,11 +10914,11 @@ TEST(test_liveness_exit_keeps_bond_with_owner_variants) {
             << " base units (only 2 fees of " << kFee << ")\n";
 }
 
-// Liveness vs late votes (testnet-3, 2026-12-12: 349f6d4e and 97b2857d were SUSPENDED for 30-32%
+// Liveness vs late votes (L3; testnet-3, 2026-12-12: 349f6d4e and 97b2857d were SUSPENDED for 30-32%
 // "missed" blocks, but they were missed ~0% under some leaders and ~50% under others). A vote that
-// reaches a node after it finalized the height is recorded there ("late-finalized-vote-recorded")
-// but is a soft reject, so it is never relayed. Only that node can then list it in the next block's
-// prev_finality_signers, which is all the liveness rule counts.
+// reaches a node after it finalized the height is recorded there ("late-finalized-vote-recorded").
+// It used to be a soft reject that was never relayed, so only that node could list it in the next
+// block's prev_finality_signers, which is all the liveness rule counts.
 //
 // 4 validators (quorum 3), epoch 8, liveness window 24. Validator 3 ("X") runs no node; the test
 // signs X's vote for every height finalized by node 0 and delivers it late, after quorum, to
@@ -10930,6 +10930,7 @@ struct LateVoterOutcome {
   std::uint32_t strikes{0};
   std::uint64_t heights_signed{0};
   std::uint64_t late_recorded_at_node0{0};
+  std::string repeat_result_at_node0;  // the first late vote delivered to node 0 a second time
   std::uint64_t blocks_checked{0};
   std::uint64_t blocks_listing_x{0};
   std::map<int, std::pair<std::uint64_t, std::uint64_t>> by_leader;  // leader node -> (blocks, listing X)
@@ -10980,7 +10981,10 @@ LateVoterOutcome run_late_voter_scenario(const std::string& base, const std::vec
       ++out.heights_signed;
       for (const auto i : deliver_to) {
         const auto r = nodes[i]->inject_network_vote_diagnostic_for_test(v);
-        if (i == 0 && r.find("late-finalized-vote-recorded") != std::string::npos) ++out.late_recorded_at_node0;
+        if (i == 0 && r.find("late-finalized-vote-recorded") != std::string::npos) {
+          ++out.late_recorded_at_node0;
+          if (out.repeat_result_at_node0.empty()) out.repeat_result_at_node0 = nodes[0]->inject_network_vote_diagnostic_for_test(v);
+        }
       }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -11024,17 +11028,18 @@ TEST(test_liveness_late_vote_delivered_to_every_leader_is_not_penalized) {
   ASSERT_EQ(out.strikes, 0u);
 }
 
-TEST_TAGS(test_liveness_late_vote_reaching_one_node_does_not_penalize_a_validator_that_signed_every_height,
-          "known-defect");
-// Known defect L1: X signs every height, but its vote reaches only node 0, after quorum (a validator
-// whose only well-connected peer is one hub). Node 0 records it and does not relay it, so blocks led
-// by nodes 1 and 2 never list X and the liveness rule suspends or exits a validator that signed
-// everything. Required: a validator that signed every height is not penalized.
+// L3 (fixed): X signs every height, but its vote reaches only node 0, after quorum (a validator whose
+// only well-connected peer is one hub). Before the fix node 0 recorded it without relaying it, so
+// blocks led by nodes 1 and 2 never listed X (6/52) and the liveness rule forced out a validator that
+// signed everything. Node 0 now relays a late vote once, the first time it records it; a repeat is
+// not recorded again, so it is not relayed again.
 TEST(test_liveness_late_vote_reaching_one_node_does_not_penalize_a_validator_that_signed_every_height) {
   if (!can_open_loopback_listener_for_test()) return;
   const auto out = run_late_voter_scenario("/tmp/finalis_it_late_vote_one", {0}, 2);
   ASSERT_TRUE(out.heights_signed >= 20u);  // at least one full liveness window while X is in the committee
   ASSERT_EQ(out.late_recorded_at_node0, out.heights_signed);  // node 0 holds X's signature for every height
+  ASSERT_TRUE(out.repeat_result_at_node0.find("late-finalized-vote-recorded") == std::string::npos);
+  ASSERT_TRUE(out.blocks_listing_x * 10 >= out.blocks_checked * 9);
   ASSERT_EQ(out.status, static_cast<int>(consensus::ValidatorStatus::ACTIVE));
   ASSERT_EQ(out.strikes, 0u);
 }
