@@ -79,8 +79,11 @@ exist (prefixes exist only when lanes carry certified ingress; they expire after
   retained prefixes. On a quiet network (small `P`) this is common.
 - **Decay with zero assignments:** the score shrinks 2% per epoch toward 0. From the steady state
   of about 200 (4 credits per epoch at α = 0.98), an operator crosses below
-  `kEligibilityMinScore = 10` after about 150 consecutive zero-assignment epochs. It then moves
-  `ACTIVE → PROBATION` and loses eligibility, through no fault of its own.
+  `kEligibilityMinScore = 10` after 95 consecutive zero-assignment epochs (integer truncation
+  makes decay faster than a real-valued 0.98). It then moves `ACTIVE → PROBATION` and loses
+  eligibility, through no fault of its own. While still unassigned it then cycles: eligible for
+  1 epoch in 3 (recovery credit, then decay). A new operator that is never assigned data never
+  leaves `WARMUP`. Both are pinned by `test_availability_issue22_*` in `tests/test_availability.cpp`.
 - **Warmup stall:** leaving `WARMUP` requires `kMinWarmupAudits = 50` successful audits, which is at
   least 13 epochs *with* assignments. A new operator on a low-traffic network can remain in
   `WARMUP` far longer than `kWarmupEpochs = 4`.

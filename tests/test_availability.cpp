@@ -1427,3 +1427,98 @@ TEST(test_availability_suite_delta_and_oat_rendering_are_stable) {
   ASSERT_EQ(availability::render_availability_oat_sensitivity_report(oats.front()),
             availability::render_availability_oat_sensitivity_report(oats.front()));
 }
+
+namespace {
+
+// Issue #22: live scoring credits only assigned prefixes, so an operator with no
+// assignment loses score through decay alone, without any failed audit.
+std::map<PubKey32, std::uint64_t> issue22_bonds(std::uint8_t first, std::size_t count) {
+  std::map<PubKey32, std::uint64_t> bonds;
+  for (std::size_t i = 0; i < count; ++i) bonds[key_from_byte(static_cast<std::uint8_t>(first + i)).public_key] = BOND_AMOUNT;
+  return bonds;
+}
+
+const availability::AvailabilityOperatorState& issue22_find(const availability::AvailabilityPersistentState& state,
+                                                            const PubKey32& pub) {
+  for (const auto& op : state.operators) {
+    if (op.operator_pubkey == pub) return op;
+  }
+  throw std::runtime_error("operator missing");
+}
+
+}  // namespace
+
+TEST(test_availability_issue22_active_operator_without_assignments_loses_eligibility_without_failing_an_audit) {
+  const availability::AvailabilityConfig cfg;  // live defaults
+  const auto bonds = issue22_bonds(0x70, 4);
+  const PubKey32 pub = bonds.begin()->first;
+  Hash32 randomness{};
+  randomness.fill(0x22);
+
+  // Steady state of an operator that was assigned data every epoch: 4 credits at alpha 0.98.
+  availability::AvailabilityPersistentState state;
+  state.current_epoch = 1;
+  for (const auto& [op, bond] : bonds) {
+    state.operators.push_back(availability::AvailabilityOperatorState{
+        .operator_pubkey = op, .bond = bond, .status = availability::AvailabilityOperatorStatus::ACTIVE,
+        .service_score = 200, .successful_audits = 1000, .warmup_epochs = 250, .was_ever_active = true});
+  }
+  ASSERT_TRUE(availability::operator_is_eligible(issue22_find(state, pub), cfg));
+
+  // Quiet network: no retained prefixes, so nobody is assigned anything.
+  std::uint64_t first_ineligible_epoch = 0;
+  for (std::uint64_t epoch = 2; epoch <= 400 && first_ineligible_epoch == 0; ++epoch) {
+    availability::advance_live_availability_epoch(randomness, bonds, epoch, &state, cfg, 0);
+    if (!availability::operator_is_eligible(issue22_find(state, pub), cfg)) first_ineligible_epoch = epoch;
+  }
+  const auto& op = issue22_find(state, pub);
+  // 95 quiet epochs (integer truncation makes decay faster than the ~150 a real-valued 0.98 gives).
+  ASSERT_EQ(first_ineligible_epoch - 1, 95u);
+  ASSERT_EQ(op.status, availability::AvailabilityOperatorStatus::PROBATION);
+  ASSERT_EQ(op.missed_audits, 0u);
+  ASSERT_EQ(op.late_audits, 0u);
+  ASSERT_EQ(op.invalid_audits, 0u);
+
+  // After that it keeps cycling: count eligible epochs over the next 60 quiet epochs.
+  std::uint64_t eligible_epochs = 0;
+  for (std::uint64_t epoch = first_ineligible_epoch + 1; epoch <= first_ineligible_epoch + 60; ++epoch) {
+    availability::advance_live_availability_epoch(randomness, bonds, epoch, &state, cfg, 0);
+    if (availability::operator_is_eligible(issue22_find(state, pub), cfg)) ++eligible_epochs;
+  }
+  // Recovery credit lifts it back for 1 epoch, then decay drops it for 2: eligible 1 epoch in 3.
+  ASSERT_EQ(eligible_epochs, 20u);
+
+  // In NORMAL derivation the availability gate removes it from committee candidacy.
+  consensus::ValidatorRegistry validators;
+  validators.set_rules(consensus::ValidatorRules{.min_bond = BOND_AMOUNT, .warmup_blocks = 0, .cooldown_blocks = 0});
+  std::string err;
+  ASSERT_TRUE(validators.register_bond(pub, OutPoint{Hash32{1}, 0}, 0, BOND_AMOUNT, &err, pub));
+  validators.advance_height(1);
+  const auto info = validators.get(pub);
+  ASSERT_TRUE(info.has_value());
+  availability::AvailabilityOperatorState probation = issue22_find(state, pub);
+  probation.status = availability::AvailabilityOperatorStatus::PROBATION;
+  probation.service_score = 9;
+  const auto decision =
+      consensus::committee_eligibility_at_checkpoint(validators, pub, *info, 1, BOND_AMOUNT, &probation, cfg, true);
+  ASSERT_TRUE(decision.validator_lifecycle_eligible);
+  ASSERT_TRUE(!decision.availability_eligible);
+  ASSERT_TRUE(!decision.eligible);
+}
+
+TEST(test_availability_issue22_new_operator_without_assignments_never_leaves_warmup) {
+  const availability::AvailabilityConfig cfg;  // live defaults
+  const auto bonds = issue22_bonds(0x80, 4);
+  const PubKey32 pub = bonds.begin()->first;
+  Hash32 randomness{};
+  randomness.fill(0x23);
+
+  availability::AvailabilityPersistentState state;
+  availability::advance_live_availability_epoch(randomness, bonds, 0, &state, cfg, 0);
+  availability::advance_live_availability_epoch(randomness, bonds, 500, &state, cfg, 0);
+  const auto& op = issue22_find(state, pub);
+  ASSERT_EQ(op.status, availability::AvailabilityOperatorStatus::WARMUP);
+  ASSERT_EQ(op.successful_audits, 0u);
+  ASSERT_EQ(op.missed_audits, 0u);
+  ASSERT_TRUE(!availability::operator_is_eligible(op, cfg));
+}
