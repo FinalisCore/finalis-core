@@ -76,4 +76,3 @@ explain.
 - [whitepaper/WHITEPAPER.md](whitepaper/WHITEPAPER.md) ([PDF](whitepaper/WHITEPAPER.pdf))
 - [releases/](releases/): release notes from earlier development networks (historical)
 - [reports/](reports/): test reports (historical), and design drafts that are not implemented
-- [reports/OPEN_FINALITY_DESIGN.md](reports/OPEN_FINALITY_DESIGN.md): draft for issue #19, open voting and how locks fit with it
