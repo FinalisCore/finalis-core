@@ -10737,6 +10737,11 @@ TEST(test_committee_of_16_withholders_are_removed_by_liveness_variants) {
                               [](node::NodeConfig& c) {
                                 c.network.committee_epoch_blocks = 8;
                                 c.liveness_window_blocks_override = kWindow;
+                                // The 200 ms cluster default is too short for 16 nodes under a
+                                // sanitizer: a slow member times out of round r before round r's
+                                // proposal reaches it, so it never signs the block the others
+                                // finalize in round r, and A suspends an honest member.
+                                c.network.round_timeout_ms = 2000;
                               });
   auto& nodes = cluster.nodes;
   std::vector<PubKey32> pubs;
@@ -10756,6 +10761,19 @@ TEST(test_committee_of_16_withholders_are_removed_by_liveness_variants) {
   ASSERT_TRUE(wait_for([&]() { return min_height(16) >= 2 * kWindow + 4; }, ci_timeout_seconds(300)));
   for (std::size_t i = 0; i < 16; ++i) {
     const auto info = nodes[0]->validator_info_for_test(pubs[i]);
+    if (info.has_value() && (static_cast<int>(info->status) != active || info->penalty_strikes != 0)) {
+      std::size_t listed = 0, blocks = 0;
+      for (std::uint64_t h = 2; h <= nodes[0]->status().height; ++h) {
+        const auto msg = nodes[0]->finalized_transition_msg_for_test(h);
+        if (!msg.has_value()) continue;
+        const auto p = FrontierProposal::parse(msg->frontier_proposal_bytes);
+        if (!p.has_value()) continue;
+        ++blocks;
+        for (const auto& s : p->transition.prev_finality_signers) listed += s.validator_pubkey == pubs[i] ? 1 : 0;
+      }
+      std::cerr << "liveness16 A: node " << i << " status=" << static_cast<int>(info->status)
+                << " strikes=" << info->penalty_strikes << " listed in " << listed << "/" << blocks << " blocks\n";
+    }
     ASSERT_TRUE(info.has_value());
     ASSERT_EQ(static_cast<int>(info->status), active);
     ASSERT_EQ(info->penalty_strikes, 0u);
@@ -10787,7 +10805,18 @@ TEST(test_committee_of_16_withholders_are_removed_by_liveness_variants) {
             << " (status=" << status_of(11) << "), committee without them (size " << committee.size()
             << ", quorum " << consensus::quorum_threshold(committee.size()) << ") by " << b_committee_at << "\n";
 
-  // C) a 6th stops: 10 of the smaller committee still reach quorum.
+  // C) a 6th stops: 10 of the smaller committee still reach quorum. Wait until the finalized tip
+  // itself belongs to the smaller committee: the next proposal needs a time signature over its
+  // parent from the parent's committee (threshold 11 of the old 16, with 5 already gone), so a
+  // 6th member leaving at the last height of the old epoch halts the chain as in #19.
+  ASSERT_TRUE(wait_for([&]() {
+    const auto parent = min_height(11);
+    for (std::size_t i = 0; i < 11; ++i) {
+      const auto c = nodes[i]->committee_for_height_round_for_test(parent, 0);
+      if (c.size() != committee.size()) return false;
+    }
+    return true;
+  }, ci_timeout_seconds(120)));
   nodes[10]->stop();
   const auto c_start = min_height(10);
   ASSERT_TRUE(wait_for([&]() { return min_height(10) >= c_start + 5; }, ci_timeout_seconds(120)));
