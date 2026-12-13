@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -10736,6 +10737,11 @@ TEST(test_committee_of_16_withholders_are_removed_by_liveness_variants) {
                               [](node::NodeConfig& c) {
                                 c.network.committee_epoch_blocks = 8;
                                 c.liveness_window_blocks_override = kWindow;
+                                // The 200 ms cluster default is too short for 16 nodes under a
+                                // sanitizer: a slow member times out of round r before round r's
+                                // proposal reaches it, so it never signs the block the others
+                                // finalize in round r, and A suspends an honest member.
+                                c.network.round_timeout_ms = 2000;
                               });
   auto& nodes = cluster.nodes;
   std::vector<PubKey32> pubs;
@@ -10755,6 +10761,19 @@ TEST(test_committee_of_16_withholders_are_removed_by_liveness_variants) {
   ASSERT_TRUE(wait_for([&]() { return min_height(16) >= 2 * kWindow + 4; }, ci_timeout_seconds(300)));
   for (std::size_t i = 0; i < 16; ++i) {
     const auto info = nodes[0]->validator_info_for_test(pubs[i]);
+    if (info.has_value() && (static_cast<int>(info->status) != active || info->penalty_strikes != 0)) {
+      std::size_t listed = 0, blocks = 0;
+      for (std::uint64_t h = 2; h <= nodes[0]->status().height; ++h) {
+        const auto msg = nodes[0]->finalized_transition_msg_for_test(h);
+        if (!msg.has_value()) continue;
+        const auto p = FrontierProposal::parse(msg->frontier_proposal_bytes);
+        if (!p.has_value()) continue;
+        ++blocks;
+        for (const auto& s : p->transition.prev_finality_signers) listed += s.validator_pubkey == pubs[i] ? 1 : 0;
+      }
+      std::cerr << "liveness16 A: node " << i << " status=" << static_cast<int>(info->status)
+                << " strikes=" << info->penalty_strikes << " listed in " << listed << "/" << blocks << " blocks\n";
+    }
     ASSERT_TRUE(info.has_value());
     ASSERT_EQ(static_cast<int>(info->status), active);
     ASSERT_EQ(info->penalty_strikes, 0u);
@@ -10786,7 +10805,18 @@ TEST(test_committee_of_16_withholders_are_removed_by_liveness_variants) {
             << " (status=" << status_of(11) << "), committee without them (size " << committee.size()
             << ", quorum " << consensus::quorum_threshold(committee.size()) << ") by " << b_committee_at << "\n";
 
-  // C) a 6th stops: 10 of the smaller committee still reach quorum.
+  // C) a 6th stops: 10 of the smaller committee still reach quorum. Wait until the finalized tip
+  // itself belongs to the smaller committee: the next proposal needs a time signature over its
+  // parent from the parent's committee (threshold 11 of the old 16, with 5 already gone), so a
+  // 6th member leaving at the last height of the old epoch halts the chain as in #19.
+  ASSERT_TRUE(wait_for([&]() {
+    const auto parent = min_height(11);
+    for (std::size_t i = 0; i < 11; ++i) {
+      const auto c = nodes[i]->committee_for_height_round_for_test(parent, 0);
+      if (c.size() != committee.size()) return false;
+    }
+    return true;
+  }, ci_timeout_seconds(120)));
   nodes[10]->stop();
   const auto c_start = min_height(10);
   ASSERT_TRUE(wait_for([&]() { return min_height(10) >= c_start + 5; }, ci_timeout_seconds(120)));
@@ -10911,6 +10941,136 @@ TEST(test_liveness_exit_keeps_bond_with_owner_variants) {
   }, ci_timeout_seconds(120)));
   std::cerr << "liveness-bond D: owner withdrew " << (bond_amount - 2 * kFee) << " of " << bond_amount
             << " base units (only 2 fees of " << kFee << ")\n";
+}
+
+// Liveness vs late votes (L3; testnet-3, 2026-12-12: 349f6d4e and 97b2857d were SUSPENDED for 30-32%
+// "missed" blocks, but they were missed ~0% under some leaders and ~50% under others). A vote that
+// reaches a node after it finalized the height is recorded there ("late-finalized-vote-recorded").
+// It used to be a soft reject that was never relayed, so only that node could list it in the next
+// block's prev_finality_signers, which is all the liveness rule counts.
+//
+// 4 validators (quorum 3), epoch 8, liveness window 24. Validator 3 ("X") runs no node; the test
+// signs X's vote for every height finalized by node 0 and delivers it late, after quorum, to
+// `deliver_to`. Returns X's status/strikes after `windows` liveness windows, and how many blocks
+// listed X, per leader.
+namespace {
+struct LateVoterOutcome {
+  int status{-1};
+  std::uint32_t strikes{0};
+  std::uint64_t heights_signed{0};
+  std::uint64_t late_recorded_at_node0{0};
+  std::string repeat_result_at_node0;  // the first late vote delivered to node 0 a second time
+  std::uint64_t blocks_checked{0};
+  std::uint64_t blocks_listing_x{0};
+  std::map<int, std::pair<std::uint64_t, std::uint64_t>> by_leader;  // leader node -> (blocks, listing X)
+};
+
+LateVoterOutcome run_late_voter_scenario(const std::string& base, const std::vector<std::size_t>& deliver_to,
+                                         std::uint64_t windows) {
+  static constexpr std::uint64_t kWindow = 24;
+  auto cluster = make_cluster(unique_test_base(base), 4, 4, MAX_COMMITTEE, [](node::NodeConfig& c) {
+    c.network.committee_epoch_blocks = 8;
+    c.network.min_block_interval_ms = 600;  // room to deliver X's vote before the next block is built
+    c.liveness_window_blocks_override = kWindow;
+  });
+  auto& nodes = cluster.nodes;
+  std::vector<PubKey32> pubs;
+  for (const auto& n : nodes) pubs.push_back(n->local_validator_pubkey_for_test());
+  const auto keys = node::Node::deterministic_test_keypairs();
+  const auto x_key = std::find_if(keys.begin(), keys.end(), [&](const auto& kp) { return kp.public_key == pubs[3]; });
+  if (x_key == keys.end()) throw std::runtime_error("no key for validator 3");
+  nodes[3]->stop();  // X never votes on its own; the test delivers its votes
+
+  LateVoterOutcome out;
+  const std::uint64_t end_height = windows * kWindow + 6;
+  std::uint64_t next = 1;
+  std::map<PubKey32, int> node_of;
+  for (std::size_t i = 0; i < pubs.size(); ++i) node_of[pubs[i]] = static_cast<int>(i);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(ci_timeout_seconds(300));
+  while (next <= end_height && std::chrono::steady_clock::now() < deadline) {
+    const auto tip = nodes[0]->status().height;
+    for (; next <= tip; ++next) {
+      const auto msg = nodes[0]->finalized_transition_msg_for_test(next);
+      if (!msg.has_value() || !msg->certificate.has_value()) continue;
+      const auto& cert = *msg->certificate;
+      if (std::find(cert.committee_members.begin(), cert.committee_members.end(), pubs[3]) ==
+          cert.committee_members.end()) {
+        continue;
+      }
+      Vote v{};
+      v.height = cert.height;
+      v.round = cert.round;
+      v.frontier_transition_id = cert.frontier_transition_id;
+      v.validator_pubkey = pubs[3];
+      const auto sig = crypto::ed25519_sign(
+          vote_signing_message(nodes[0]->consensus_domain_for_test(), v.height, v.round, v.frontier_transition_id),
+          x_key->private_key);
+      if (!sig.has_value()) throw std::runtime_error("sign failed");
+      v.signature = *sig;
+      ++out.heights_signed;
+      for (const auto i : deliver_to) {
+        const auto r = nodes[i]->inject_network_vote_diagnostic_for_test(v);
+        if (i == 0 && r.find("late-finalized-vote-recorded") != std::string::npos) {
+          ++out.late_recorded_at_node0;
+          if (out.repeat_result_at_node0.empty()) out.repeat_result_at_node0 = nodes[0]->inject_network_vote_diagnostic_for_test(v);
+        }
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  // Who did the next block list? (the liveness rule counts block h+1's prev_finality_signers for h)
+  for (std::uint64_t h = 2; h + 1 <= end_height; ++h) {
+    const auto msg = nodes[0]->finalized_transition_msg_for_test(h + 1);
+    if (!msg.has_value()) continue;
+    const auto proposal = FrontierProposal::parse(msg->frontier_proposal_bytes);
+    if (!proposal.has_value()) continue;
+    const auto& t = proposal->transition;
+    bool listed = false;
+    for (const auto& s : t.prev_finality_signers) listed = listed || s.validator_pubkey == pubs[3];
+    ++out.blocks_checked;
+    if (listed) ++out.blocks_listing_x;
+    auto& l = out.by_leader[node_of.count(t.leader_pubkey) ? node_of[t.leader_pubkey] : -1];
+    ++l.first;
+    if (listed) ++l.second;
+  }
+  const auto info = nodes[0]->validator_info_for_test(pubs[3]);
+  if (info.has_value()) {
+    out.status = static_cast<int>(info->status);
+    out.strikes = info->penalty_strikes;
+  }
+  std::cerr << base << ": X signed " << out.heights_signed << " heights (late-recorded at node 0: "
+            << out.late_recorded_at_node0 << "), listed in " << out.blocks_listing_x << "/" << out.blocks_checked
+            << " blocks; by leader:";
+  for (const auto& [leader, e] : out.by_leader) std::cerr << " node" << leader << "=" << e.second << "/" << e.first;
+  std::cerr << "; status=" << out.status << " strikes=" << out.strikes << "\n";
+  return out;
+}
+}  // namespace
+
+// Control: X's late vote reaches every live node, so every leader can list it. X keeps its seat.
+TEST(test_liveness_late_vote_delivered_to_every_leader_is_not_penalized) {
+  if (!can_open_loopback_listener_for_test()) return;
+  const auto out = run_late_voter_scenario("/tmp/finalis_it_late_vote_all", {0, 1, 2}, 2);
+  ASSERT_TRUE(out.heights_signed >= 40u);
+  ASSERT_TRUE(out.blocks_listing_x * 10 >= out.blocks_checked * 9);
+  ASSERT_EQ(out.status, static_cast<int>(consensus::ValidatorStatus::ACTIVE));
+  ASSERT_EQ(out.strikes, 0u);
+}
+
+// L3 (fixed): X signs every height, but its vote reaches only node 0, after quorum (a validator whose
+// only well-connected peer is one hub). Before the fix node 0 recorded it without relaying it, so
+// blocks led by nodes 1 and 2 never listed X (6/52) and the liveness rule forced out a validator that
+// signed everything. Node 0 now relays a late vote once, the first time it records it; a repeat is
+// not recorded again, so it is not relayed again.
+TEST(test_liveness_late_vote_reaching_one_node_does_not_penalize_a_validator_that_signed_every_height) {
+  if (!can_open_loopback_listener_for_test()) return;
+  const auto out = run_late_voter_scenario("/tmp/finalis_it_late_vote_one", {0}, 2);
+  ASSERT_TRUE(out.heights_signed >= 20u);  // at least one full liveness window while X is in the committee
+  ASSERT_EQ(out.late_recorded_at_node0, out.heights_signed);  // node 0 holds X's signature for every height
+  ASSERT_TRUE(out.repeat_result_at_node0.find("late-finalized-vote-recorded") == std::string::npos);
+  ASSERT_TRUE(out.blocks_listing_x * 10 >= out.blocks_checked * 9);
+  ASSERT_EQ(out.status, static_cast<int>(consensus::ValidatorStatus::ACTIVE));
+  ASSERT_EQ(out.strikes, 0u);
 }
 
 TEST(test_fork_choice_prefers_highest_finalized_view_then_weight) {

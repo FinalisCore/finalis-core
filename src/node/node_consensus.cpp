@@ -2290,6 +2290,25 @@ Node::VoteHandlingResult Node::handle_vote_result(const Vote& vote, bool from_ne
   bool finalize_ok = false;
   bool accepted = false;
   {
+    // A vote for the finalized tip that arrived after quorum still counts as participation: the
+    // next proposer records it in prev_finality_signers, and the liveness rule counts only those.
+    // Relay it once (the first time this node records it), as an accepted vote is relayed, so it
+    // reaches every possible next proposer, not only this node's (L3, tests/KNOWN_DEFECTS.md).
+    bool late_recorded = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (vote.height == finalized_height_ && record_late_finalized_vote_locked(vote)) {
+        late_recorded = true;
+        relay_vote = from_network && !should_mute_peer_locked(from_peer_id);
+      }
+    }
+    if (late_recorded) {
+      if (relay_vote) broadcast_vote(vote);
+      if (reject_reason) *reject_reason = "late-finalized-vote-recorded";
+      return VoteHandlingResult::SoftReject;
+    }
+  }
+  {
     std::lock_guard<std::mutex> lk(mu_);
     auto log_vote_soft_reject = [&](const std::string& reason, const std::string& extra = std::string()) {
       log_trace("vote-soft-reject height=" + std::to_string(vote.height) + " round=" + std::to_string(vote.round) +
@@ -2304,12 +2323,6 @@ Node::VoteHandlingResult Node::handle_vote_result(const Vote& vote, bool from_ne
       return VoteHandlingResult::SoftReject;
     }
     if (vote.height != finalized_height_ + 1) {
-      if (vote.height == finalized_height_ && record_late_finalized_vote_locked(vote)) {
-        // A vote for the finalized tip that arrived after quorum still counts as
-        // participation; the next proposer records it in prev_finality_signers.
-        if (reject_reason) *reject_reason = "late-finalized-vote-recorded";
-        return VoteHandlingResult::SoftReject;
-      }
       if (vote.height <= finalized_height_) {
         // Late duplicate votes are expected under broadcast races once a block is finalized.
         // Ignore them without peer penalty, but keep a precise operator-visible reason.
