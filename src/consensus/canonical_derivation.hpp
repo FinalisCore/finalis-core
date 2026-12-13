@@ -315,6 +315,15 @@ void prune_consensus_history(const CanonicalDerivationConfig& cfg, CanonicalDeri
 void apply_validator_state_changes_from_txs(const CanonicalDerivationConfig& cfg, CanonicalDerivedState* state,
                                             const std::vector<AnyTx>& txs, std::size_t input_start_index,
                                             const UtxoSetV2& pre_utxos, std::uint64_t height);
+// The liveness rule, run once per finalized block: each member of `committee` (the parent height's
+// committee) that is ACTIVE or SUSPENDED counts one eligible height, and one participated height if it
+// is in `participants` (the block's prev_finality_signers). At a window rollover every validator with
+// at least 10 eligible heights in the window is SUSPENDED at a miss rate of
+// validator_miss_rate_suspend_threshold_percent, or EXITING at validator_miss_rate_exit_threshold_percent.
+void update_validator_liveness_from_observed_participants(const CanonicalDerivationConfig& cfg,
+                                                          CanonicalDerivedState* state, std::uint64_t height,
+                                                          const std::vector<PubKey32>& committee,
+                                                          const std::vector<PubKey32>& participants);
 // The ticket difficulty checkpoint derivation uses for `epoch_start_height`, from finalized state (the
 // same rule and inputs the next checkpoint will be derived with).
 std::uint8_t ticket_difficulty_bits_for_epoch_from_state(const CanonicalDerivationConfig& cfg,

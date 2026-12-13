@@ -8,6 +8,8 @@
 #include <stdexcept>
 
 #include "common/network.hpp"
+#include "consensus/canonical_derivation.hpp"
+#include "consensus/light_client.hpp"
 #include "consensus/finalized_committee.hpp"
 #include "consensus/validator_registry.hpp"
 #include "consensus/votes.hpp"
@@ -471,4 +473,72 @@ TEST(test_round_timeout_backoff_grows_and_caps) {
   ASSERT_TRUE(round_timeout_ms_for_round(n, 64) > 1u);  // tiny base still grows
   n.round_timeout_backoff_num = n.round_timeout_backoff_den;
   ASSERT_EQ(round_timeout_ms_for_round(n, 50), 1u);  // num <= den disables backoff
+}
+
+// L4 (known defect, tests/KNOWN_DEFECTS.md): the liveness rule judges a validator on as few as 10 committee
+// heights, however long the window (10,000 blocks, about 21 days at 180 s), so a short outage weighs far
+// more for a validator with few counted heights. Mainnet settings (testnet-3 uses the same), one window:
+// - V is on the committee for the whole window and misses 2,900 heights (29%, about 6 days offline).
+// - N is on the committee only for the last epoch (32 heights, e.g. it was activated late in the window) and
+//   misses 10 of them (30 min offline, e.g. a restart to upgrade).
+// - M is on the committee only for the last 10 heights and misses 3 (9 min offline).
+// - E is on the committee only for the last 10 heights and misses 6 (18 min offline).
+// Required: none of N, M, E is penalized for an outage that short while V, which missed far more, stays
+// ACTIVE. Today N and M are SUSPENDED for 1,000 blocks (about 50 h), and E is marked to exit (unbond
+// height set, one strike) and becomes EXITING at the end of the epoch.
+TEST_TAGS(test_liveness_short_outage_with_few_committee_heights_is_not_penalized, "known-defect");
+TEST(test_liveness_short_outage_with_few_committee_heights_is_not_penalized) {
+  const auto cfg = consensus::network_canonical_derivation_config(mainnet_network(), ChainId{});
+  ASSERT_EQ(cfg.validator_liveness_window_blocks, 10'000u);
+  ASSERT_EQ(cfg.validator_miss_rate_suspend_threshold_percent, 30u);
+  ASSERT_EQ(cfg.validator_miss_rate_exit_threshold_percent, 60u);
+  ASSERT_EQ(cfg.validator_suspend_duration_blocks, 1'000u);
+  ASSERT_EQ(cfg.network.committee_epoch_blocks, 32u);
+
+  consensus::CanonicalDerivedState state;
+  state.validators.set_rules(consensus::ValidatorRules{.min_bond = BOND_AMOUNT, .warmup_blocks = 0, .cooldown_blocks = 0});
+  const auto w = key_from_byte(0x71).public_key;  // always signs
+  const auto v = key_from_byte(0x72).public_key;
+  const auto n = key_from_byte(0x73).public_key;
+  const auto m = key_from_byte(0x74).public_key;
+  const auto e = key_from_byte(0x75).public_key;
+  std::uint32_t index = 0;
+  for (const auto& pub : {w, v, n, m, e}) {
+    std::string err;
+    ASSERT_TRUE(state.validators.register_bond(pub, OutPoint{zero_hash(), index++}, 0, BOND_AMOUNT, &err));
+  }
+  state.validators.advance_height(1);
+  for (const auto& pub : {w, v, n, m, e}) ASSERT_TRUE(state.validators.is_active_for_height(pub, 1));
+
+  const std::uint64_t last = cfg.validator_liveness_window_blocks - 1;  // the window rolls over after this height
+  for (std::uint64_t h = 1; h <= last; ++h) {
+    std::vector<PubKey32> committee{w, v};
+    std::vector<PubKey32> signers{w};
+    if (h > 2'900) signers.push_back(v);  // V misses heights 1..2900 of 9,999
+    if (h > last - 32) {
+      committee.push_back(n);
+      if (h > last - 32 + 10) signers.push_back(n);  // N misses the first 10 of its 32
+    }
+    if (h > last - 10) {
+      committee.push_back(m);
+      committee.push_back(e);
+      if (h > last - 10 + 3) signers.push_back(m);  // M misses the first 3 of its 10
+      if (h > last - 10 + 6) signers.push_back(e);  // E misses the first 6 of its 10
+    }
+    consensus::update_validator_liveness_from_observed_participants(cfg, &state, h, committee, signers);
+  }
+  ASSERT_EQ(state.validator_liveness_window_start_height, cfg.validator_liveness_window_blocks);  // rolled over once
+
+  const auto vi = state.validators.get(v);
+  ASSERT_TRUE(vi.has_value());
+  ASSERT_EQ(vi->status, consensus::ValidatorStatus::ACTIVE);
+  ASSERT_EQ(vi->penalty_strikes, 0u);
+  for (const auto& pub : {n, m, e}) {
+    const auto info = state.validators.get(pub);
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->status, consensus::ValidatorStatus::ACTIVE);
+    ASSERT_EQ(info->penalty_strikes, 0u);
+    ASSERT_EQ(info->unbond_height, 0u);  // no exit pending for the end of the epoch
+    ASSERT_TRUE(state.validators.is_active_for_height(pub, last + 1));
+  }
 }

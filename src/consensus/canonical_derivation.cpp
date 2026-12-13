@@ -611,6 +611,8 @@ void mark_epoch_reward_settled_for_height(const CanonicalDerivationConfig& cfg, 
   }
 }
 
+}  // namespace
+
 void update_validator_liveness_from_observed_participants(const CanonicalDerivationConfig& cfg, CanonicalDerivedState* state,
                                                           std::uint64_t height, const std::vector<PubKey32>& committee,
                                                           const std::vector<PubKey32>& participants) {
@@ -679,8 +681,6 @@ void update_validator_liveness_from_observed_participants(const CanonicalDerivat
       validator_liveness_next_window_start(height, state->validator_liveness_window_start_height,
                                            cfg.validator_liveness_window_blocks);
 }
-
-}  // namespace
 
 void apply_validator_state_changes_from_txs(const CanonicalDerivationConfig& cfg, CanonicalDerivedState* state,
                                             const std::vector<AnyTx>& txs, std::size_t input_start_index,
