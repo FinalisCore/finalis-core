@@ -28,6 +28,14 @@ Hash32 block_interval_upgrade_id(const NetworkConfig& network) {
   return upgrade_id("block-interval", crypto::sha256(w.take()));
 }
 
+Hash32 liveness_min_heights_upgrade_id(const NetworkConfig& network) {
+  codec::ByteWriter w;
+  const std::string rule = "judge liveness only with min counted heights; carry smaller counts";
+  w.varbytes(Bytes(rule.begin(), rule.end()));
+  w.u64le(network.liveness_min_counted_heights);
+  return upgrade_id("liveness-min-heights", crypto::sha256(w.take()));
+}
+
 const char* upgrade_signal_reject_name(UpgradeSignalReject r) {
   switch (r) {
     case UpgradeSignalReject::None: return "none";
@@ -122,6 +130,11 @@ std::vector<UpgradeDef> known_upgrades(const NetworkConfig& network) {
       network.block_interval_activation_height == std::numeric_limits<std::uint64_t>::max() &&
       block_interval_seconds(network) > 1) {
     out.push_back(UpgradeDef{block_interval_upgrade_id(network), "block-interval", 0});
+  }
+  // L4 on testnet-3, for the same reason: its history was judged by the old liveness rule.
+  if (is_testnet_name(network.name) &&
+      network.liveness_min_heights_activation_height == std::numeric_limits<std::uint64_t>::max()) {
+    out.push_back(UpgradeDef{liveness_min_heights_upgrade_id(network), "liveness-min-heights", 0});
   }
   return out;
 }

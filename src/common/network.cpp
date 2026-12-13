@@ -55,6 +55,7 @@ const NetworkConfig kMainnet{
     .committee_epoch_blocks = 32,
     // B1: every block, the first one included, is dated at least min_block_interval_ms after its parent.
     .block_interval_activation_height = 0,
+    .liveness_min_heights_activation_height = 0,
     .round_timeout_ms = 30'000,
     .max_round_timeout_ms = 300'000,
     .round_timeout_backoff_num = 3,
@@ -75,6 +76,7 @@ const NetworkConfig kMainnet{
     .miss_rate_suspend_threshold_percent = 30,
     .miss_rate_exit_threshold_percent = 60,
     .suspend_duration_blocks = 1'000,
+    .liveness_min_counted_heights = 1'000,
     .onboarding_admission_pow_difficulty_bits = 20,
     .validator_join_admission_pow_difficulty_bits = 22,
     // CLEANSLATE: These finalized-state protections are enabled at restart genesis.
@@ -123,6 +125,8 @@ NetworkConfig make_testnet() {
   // testnet-3's history was made without B1 (D10): it starts by signaled activation instead
   // (consensus::known_upgrades), never by height.
   net.block_interval_activation_height = std::numeric_limits<std::uint64_t>::max();
+  // Same for the liveness minimum (L4): by signaled activation (liveness_min_heights_upgrade_id).
+  net.liveness_min_heights_activation_height = std::numeric_limits<std::uint64_t>::max();
   return net;
 }
 

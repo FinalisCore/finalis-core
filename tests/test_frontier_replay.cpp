@@ -2291,7 +2291,7 @@ TEST(test_block_interval_rule_is_on_for_mainnet_and_signaled_on_testnet) {
   ASSERT_TRUE(!consensus::block_interval_rule_active(test, tip));
   ASSERT_EQ(consensus::min_child_timestamp_gap(test, tip), 1u);
   const auto known = consensus::known_upgrades(test);
-  ASSERT_EQ(known.size(), 1u);
+  ASSERT_EQ(known.size(), 2u);  // B1, then L4 (liveness-min-heights)
   ASSERT_TRUE(known[0].id == consensus::block_interval_upgrade_id(test));
   ASSERT_EQ(known[0].name, std::string("block-interval"));
   ASSERT_EQ(known[0].signal_start, 0u);

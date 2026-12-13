@@ -317,13 +317,16 @@ void apply_validator_state_changes_from_txs(const CanonicalDerivationConfig& cfg
                                             const UtxoSetV2& pre_utxos, std::uint64_t height);
 // The liveness rule, run once per finalized block: each member of `committee` (the parent height's
 // committee) that is ACTIVE or SUSPENDED counts one eligible height, and one participated height if it
-// is in `participants` (the block's prev_finality_signers). At a window rollover every validator with
-// at least 10 eligible heights in the window is SUSPENDED at a miss rate of
-// validator_miss_rate_suspend_threshold_percent, or EXITING at validator_miss_rate_exit_threshold_percent.
+// is in `participants` (the block's prev_finality_signers). At a window rollover a validator with enough
+// eligible heights is SUSPENDED at a miss rate of validator_miss_rate_suspend_threshold_percent, or
+// EXITING at validator_miss_rate_exit_threshold_percent. Enough is 10 under the old rule, which then
+// resets every validator's counts; under `min_heights_rule` (L4, liveness_min_heights_rule_active) it is
+// network.liveness_min_counted_heights, and a validator below it is not judged and keeps its counts.
 void update_validator_liveness_from_observed_participants(const CanonicalDerivationConfig& cfg,
                                                           CanonicalDerivedState* state, std::uint64_t height,
                                                           const std::vector<PubKey32>& committee,
-                                                          const std::vector<PubKey32>& participants);
+                                                          const std::vector<PubKey32>& participants,
+                                                          bool min_heights_rule);
 // The ticket difficulty checkpoint derivation uses for `epoch_start_height`, from finalized state (the
 // same rule and inputs the next checkpoint will be derived with).
 std::uint8_t ticket_difficulty_bits_for_epoch_from_state(const CanonicalDerivationConfig& cfg,
@@ -457,6 +460,9 @@ void advance_upgrade_records_at_epoch_end(const CanonicalDerivationConfig& cfg, 
 void cancel_unsupported_upgrade_activations(const ValidatorRegistry& validators, std::uint64_t next_epoch_start,
                                             UpgradeRecords* records);
 bool canonical_upgrade_active(const CanonicalDerivedState& state, const Hash32& id, std::uint64_t height);
+// L4 is on for the block after `parent`: its configured height is reached, or its upgrade is active in
+// `parent` (testnet-3). Every path that derives state uses this one helper.
+bool liveness_min_heights_rule_active(const NetworkConfig& network, const CanonicalDerivedState& parent);
 // Whether the block interval rule (B1) governs the child of `parent`. Chain data only, never a clock.
 // Never with an interval of one second, where it equals the older rule.
 bool block_interval_rule_active(const NetworkConfig& network, const CanonicalDerivedState& parent);

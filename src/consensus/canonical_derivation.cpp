@@ -615,7 +615,8 @@ void mark_epoch_reward_settled_for_height(const CanonicalDerivationConfig& cfg, 
 
 void update_validator_liveness_from_observed_participants(const CanonicalDerivationConfig& cfg, CanonicalDerivedState* state,
                                                           std::uint64_t height, const std::vector<PubKey32>& committee,
-                                                          const std::vector<PubKey32>& participants) {
+                                                          const std::vector<PubKey32>& participants,
+                                                          bool min_heights_rule) {
   if (committee.empty()) return;
   std::set<PubKey32> participant_set(participants.begin(), participants.end());
   state->last_participation_eligible_signers = participant_set.size();
@@ -645,10 +646,15 @@ void update_validator_liveness_from_observed_participants(const CanonicalDerivat
       (committee_epoch_start(height, cfg.network.committee_epoch_blocks) ==
        committee_epoch_start(height + 1, cfg.network.committee_epoch_blocks));
 
+  // Old rule: judge with 10 counted heights or more, then reset everyone. L4 rule: judge only with
+  // liveness_min_counted_heights or more; a validator below it keeps its counts into the next window.
+  const std::uint64_t min_counted =
+      min_heights_rule ? std::max<std::uint64_t>(cfg.network.liveness_min_counted_heights, 1) : 10;
   for (auto& [pub, info] : all) {
     const std::uint64_t eligible = info.eligible_count_window;
     const std::uint64_t participated = info.participated_count_window;
-    if (eligible >= 10) {
+    if (min_heights_rule && eligible < min_counted) continue;  // not judged yet: carry the counts
+    if (eligible >= min_counted) {
       const std::uint64_t miss = eligible >= participated ? (eligible - participated) : 0;
       const std::uint32_t miss_rate = static_cast<std::uint32_t>((miss * 100) / eligible);
       const bool currently_effective_active = state->validators.is_active_for_height(pub, height + 1);
@@ -1977,7 +1983,8 @@ bool apply_frontier_record_impl(const CanonicalDerivationConfig& cfg, const Cano
   for (const auto& sig : record.transition.prev_finality_signers) parent_participants.push_back(sig.validator_pubkey);
   accrue_frontier_epoch_reward(cfg, next.validators, &next.epoch_reward_states, record.transition, parent.committee);
   update_validator_liveness_from_observed_participants(cfg, &next, record.transition.height, parent.committee,
-                                                       parent_participants);
+                                                       parent_participants,
+                                                       liveness_min_heights_rule_active(cfg.network, prev));
   // Burned coins (slashed bonds) are not lost to the fixed supply: they return to the reserve.
   if (const auto burned = burned_output_units(recomputed.accepted_txs); burned > 0) {
     next.epoch_reward_states[committee_epoch_start(record.transition.height, cfg.network.committee_epoch_blocks)]
@@ -3125,6 +3132,12 @@ void cancel_unsupported_upgrade_activations(const ValidatorRegistry& validators,
 bool canonical_upgrade_active(const CanonicalDerivedState& state, const Hash32& id, std::uint64_t height) {
   const auto it = state.upgrade_records.find(id);
   return it != state.upgrade_records.end() && upgrade_active(it->second, height);
+}
+
+bool liveness_min_heights_rule_active(const NetworkConfig& network, const CanonicalDerivedState& parent) {
+  const auto height = parent.finalized_height + 1;
+  return height >= network.liveness_min_heights_activation_height ||
+         canonical_upgrade_active(parent, liveness_min_heights_upgrade_id(network), height);
 }
 
 bool block_interval_rule_active(const NetworkConfig& network, const CanonicalDerivedState& parent) {

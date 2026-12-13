@@ -52,6 +52,11 @@ struct NetworkConfig {
   // mainnet (from genesis); never (max) on testnet-3, where block_interval_upgrade_id turns the rule on by
   // signaled activation. Consensus-critical.
   std::uint64_t block_interval_activation_height{std::numeric_limits<std::uint64_t>::max()};
+  // First height whose liveness rule judges a validator only once it has liveness_min_counted_heights
+  // committee heights, and carries smaller counts into the next window instead of resetting them (L4). 0
+  // on mainnet (from genesis); never (max) on testnet-3, where liveness_min_heights_upgrade_id turns the
+  // rule on by signaled activation. Consensus-critical.
+  std::uint64_t liveness_min_heights_activation_height{std::numeric_limits<std::uint64_t>::max()};
   // An upgrade not locked in this many blocks after its first signal fails (its record is removed).
   // ~30 days at the 180 s minimum block interval; testnet ~3 days. Consensus-critical.
   std::uint64_t upgrade_signal_window_blocks{14'400};
@@ -83,6 +88,10 @@ struct NetworkConfig {
   std::uint32_t miss_rate_suspend_threshold_percent{30};
   std::uint32_t miss_rate_exit_threshold_percent{60};
   std::uint64_t suspend_duration_blocks{1'000};
+  // Committee heights a validator needs before the liveness rule judges it, once
+  // liveness_min_heights_activation_height or its upgrade has turned that rule on (before it: 10, and
+  // counts reset at every window end). Consensus-critical.
+  std::uint64_t liveness_min_counted_heights{1'000};
   std::uint32_t onboarding_admission_pow_difficulty_bits{0};
   std::uint32_t validator_join_admission_pow_difficulty_bits{0};
   // CLEANSLATE: Finality binding, availability recovery and confidential UTXOs (TxV2) are live from

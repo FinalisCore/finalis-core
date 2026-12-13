@@ -227,6 +227,8 @@ unknown upgrade reach `LOCKED_IN`:
   INVARIANTS D10).
 - **First upgrade:** `block-interval` (B1, `docs/reports/BLOCK_INTERVAL_PLAN.md`), testnet-3 only,
   from v2.3.11. Mainnet has that rule from genesis and an empty table.
+- **Second upgrade:** `liveness-min-heights` (L4, `docs/reports/LIVENESS_MIN_HEIGHTS_PLAN.md`), testnet-3
+  only. Mainnet has that rule from genesis.
 
 ## 7. Tests and verification
 

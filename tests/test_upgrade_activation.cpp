@@ -498,3 +498,33 @@ TEST(test_peer_rules_fingerprint_is_checked_at_the_peers_height) {
   other_window.upgrade_signal_window_blocks += 1;
   ASSERT_TRUE(!ok(consensus_rules_fingerprint(other_window, chain, 7, 400, {up}), 400, 50));
 }
+
+// L4 (liveness minimum): started by configured height (mainnet, from genesis) the handshake fingerprint
+// covers the minimum; on testnet-3 (by upgrade) it does not, so the testnet-3 fingerprint is unchanged
+// until the upgrade activates, and the upgrade id covers the minimum instead.
+TEST(test_rules_fingerprint_covers_the_liveness_minimum_only_where_its_rule_is_configured) {
+  ChainId chain;
+  chain.genesis_hash_hex = std::string(64, 'd');
+  {
+    const auto& base = mainnet_network();
+    auto other = base;
+    other.liveness_min_counted_heights = 500;
+    for (const std::uint64_t h : {std::uint64_t{1}, std::uint64_t{1'000'000}}) {
+      ASSERT_TRUE(consensus_rules_fingerprint(base, chain, 7, h) != consensus_rules_fingerprint(other, chain, 7, h));
+    }
+  }
+  {
+    const auto& base = testnet_network();
+    auto other = base;
+    other.liveness_min_counted_heights = 500;
+    for (const std::uint64_t h : {std::uint64_t{1}, std::uint64_t{20'321}, std::uint64_t{1'000'000}}) {
+      ASSERT_EQ(consensus_rules_fingerprint(base, chain, 7, h), consensus_rules_fingerprint(other, chain, 7, h));
+    }
+  }
+  auto net = testnet_network();
+  net.liveness_min_heights_activation_height = 9'000;
+  ASSERT_EQ(consensus_rules_fingerprint(net, chain, 7, 8'999),
+            consensus_rules_fingerprint(testnet_network(), chain, 7, 8'999));
+  ASSERT_TRUE(consensus_rules_fingerprint(net, chain, 7, 9'000) !=
+              consensus_rules_fingerprint(testnet_network(), chain, 7, 9'000));
+}
