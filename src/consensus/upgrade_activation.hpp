@@ -97,6 +97,12 @@ bool upgrade_active(const UpgradeRecord& rec, std::uint64_t height);
 // different upgrades. In known_upgrades for testnet-3 only (mainnet has the rule from genesis).
 Hash32 block_interval_upgrade_id(const NetworkConfig& network);
 
+// Id of the liveness minimum rule (L4): judge a validator only once it has
+// network.liveness_min_counted_heights committee heights, carrying smaller counts forward. It covers the
+// minimum, so networks with different minimums have different upgrades. In known_upgrades for testnet-3
+// only (mainnet has the rule from genesis).
+Hash32 liveness_min_heights_upgrade_id(const NetworkConfig& network);
+
 // Committee eligibility for the epoch starting at epoch_start_height: an operator must have signaled
 // every upgrade active at that height.
 bool operator_eligible_under_upgrades(const std::vector<UpgradeRecord>& records, const PubKey32& operator_id,
@@ -107,7 +113,8 @@ using UpgradeRecords = std::map<Hash32, UpgradeRecord>;
 bool operator_eligible_under_upgrades(const UpgradeRecords* records, const PubKey32& operator_id,
                                       std::uint64_t epoch_start_height);
 
-// Upgrades this binary knows for `network`: B1 ("block-interval") on testnet-3, none on mainnet.
+// Upgrades this binary knows for `network`: B1 ("block-interval") and L4 ("liveness-min-heights") on
+// testnet-3, none on mainnet.
 // Append-only: an id stays here for good once released. A binary missing a locked-in id reports
 // upgrade_required and stops signing at its activation (unimplemented_locked_in_upgrades).
 std::vector<UpgradeDef> known_upgrades(const NetworkConfig& network);

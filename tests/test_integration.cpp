@@ -10737,6 +10737,7 @@ TEST(test_committee_of_16_withholders_are_removed_by_liveness_variants) {
                               [](node::NodeConfig& c) {
                                 c.network.committee_epoch_blocks = 8;
                                 c.liveness_window_blocks_override = kWindow;
+                                c.network.liveness_min_counted_heights = 10;  // judge within a short test window (L4 rule)
                                 // The 200 ms cluster default is too short for 16 nodes under a
                                 // sanitizer: a slow member times out of round r before round r's
                                 // proposal reaches it, so it never signs the block the others
@@ -10842,6 +10843,7 @@ TEST(test_liveness_exit_keeps_bond_with_owner_variants) {
                                 c.network.committee_epoch_blocks = 8;
                                 c.network.unbond_delay_blocks = kUnbondDelay;
                                 c.liveness_window_blocks_override = kWindow;
+                                c.network.liveness_min_counted_heights = 10;  // judge within a short test window (L4 rule)
                               });
   auto& nodes = cluster.nodes;
   const auto keys = node::Node::deterministic_test_keypairs();
@@ -10972,6 +10974,7 @@ LateVoterOutcome run_late_voter_scenario(const std::string& base, const std::vec
     c.network.committee_epoch_blocks = 8;
     c.network.min_block_interval_ms = 600;  // room to deliver X's vote before the next block is built
     c.liveness_window_blocks_override = kWindow;
+    c.network.liveness_min_counted_heights = 10;  // judge within a short test window (L4 rule)
   });
   auto& nodes = cluster.nodes;
   std::vector<PubKey32> pubs;
@@ -18657,7 +18660,7 @@ void run_block_interval_signaled_activation(const std::string& base, bool stock_
   const consensus::UpgradeDef def{consensus::block_interval_upgrade_id(cluster.configs[0].network), "block-interval", 0};
   if (stock_table) {
     const auto known = consensus::known_upgrades(cluster.configs[0].network);
-    ASSERT_TRUE(known.size() == 1 && known[0].id == def.id);
+    ASSERT_TRUE(std::any_of(known.begin(), known.end(), [&](const auto& k) { return k.id == def.id; }));
   } else {
     for (auto& n : nodes) n->set_known_upgrades_for_test({def});
   }

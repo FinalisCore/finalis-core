@@ -371,9 +371,11 @@ bool Node::init() {
     const std::string name(v);
     const auto fp = crypto::sha256(Bytes(name.begin(), name.end()));
     std::lock_guard<std::mutex> lk(mu_);
-    // "block-interval" is the real rule (B1), so a chaos run can activate it; other names change no rule.
-    const auto id = name == "block-interval" ? consensus::block_interval_upgrade_id(cfg_.network)
-                                             : consensus::upgrade_id(name, fp);
+    // "block-interval" (B1) and "liveness-min-heights" (L4) are real rules, so a chaos run can activate
+    // them; other names change no rule.
+    const auto id = name == "block-interval"         ? consensus::block_interval_upgrade_id(cfg_.network)
+                    : name == "liveness-min-heights" ? consensus::liveness_min_heights_upgrade_id(cfg_.network)
+                                                     : consensus::upgrade_id(name, fp);
     chaos_known_upgrade_ = consensus::UpgradeDef{id, name, 0};
     log_line("CHAOS-UPGRADE known name=" + name + " id=" + hex_encode32(chaos_known_upgrade_->id));
   }

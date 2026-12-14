@@ -4,10 +4,14 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 
 #include "common/network.hpp"
+#include "consensus/canonical_derivation.hpp"
+#include "consensus/light_client.hpp"
+#include "consensus/upgrade_activation.hpp"
 #include "consensus/finalized_committee.hpp"
 #include "consensus/validator_registry.hpp"
 #include "consensus/votes.hpp"
@@ -471,4 +475,283 @@ TEST(test_round_timeout_backoff_grows_and_caps) {
   ASSERT_TRUE(round_timeout_ms_for_round(n, 64) > 1u);  // tiny base still grows
   n.round_timeout_backoff_num = n.round_timeout_backoff_den;
   ASSERT_EQ(round_timeout_ms_for_round(n, 50), 1u);  // num <= den disables backoff
+}
+
+// L4 (tests/KNOWN_DEFECTS.md): the old liveness rule judged a validator on as few as 10 committee
+// heights, however long the window (10,000 blocks, about 21 days at 180 s), so a short outage weighs far
+// more for a validator with few counted heights. Mainnet settings (testnet-3 uses the same), one window:
+// - V is on the committee for the whole window and misses 2,900 heights (29%, about 6 days offline).
+// - N is on the committee only for the last epoch (32 heights, e.g. it was activated late in the window) and
+//   misses 10 of them (30 min offline, e.g. a restart to upgrade).
+// - M is on the committee only for the last 10 heights and misses 3 (9 min offline).
+// - E is on the committee only for the last 10 heights and misses 6 (18 min offline).
+// Required: none of N, M, E is penalized for an outage that short while V, which missed far more, stays
+// ACTIVE. Under the old rule N and M were SUSPENDED for 1,000 blocks (about 50 h), and E was marked to exit
+// (unbond height set, one strike). The L4 rule (on mainnet from genesis) does not judge them yet.
+TEST(test_liveness_short_outage_with_few_committee_heights_is_not_penalized) {
+  const auto cfg = consensus::network_canonical_derivation_config(mainnet_network(), ChainId{});
+  ASSERT_EQ(cfg.validator_liveness_window_blocks, 10'000u);
+  ASSERT_EQ(cfg.validator_miss_rate_suspend_threshold_percent, 30u);
+  ASSERT_EQ(cfg.validator_miss_rate_exit_threshold_percent, 60u);
+  ASSERT_EQ(cfg.validator_suspend_duration_blocks, 1'000u);
+  ASSERT_EQ(cfg.network.committee_epoch_blocks, 32u);
+
+  consensus::CanonicalDerivedState state;
+  state.validators.set_rules(consensus::ValidatorRules{.min_bond = BOND_AMOUNT, .warmup_blocks = 0, .cooldown_blocks = 0});
+  const auto w = key_from_byte(0x71).public_key;  // always signs
+  const auto v = key_from_byte(0x72).public_key;
+  const auto n = key_from_byte(0x73).public_key;
+  const auto m = key_from_byte(0x74).public_key;
+  const auto e = key_from_byte(0x75).public_key;
+  std::uint32_t index = 0;
+  for (const auto& pub : {w, v, n, m, e}) {
+    std::string err;
+    ASSERT_TRUE(state.validators.register_bond(pub, OutPoint{zero_hash(), index++}, 0, BOND_AMOUNT, &err));
+  }
+  state.validators.advance_height(1);
+  for (const auto& pub : {w, v, n, m, e}) ASSERT_TRUE(state.validators.is_active_for_height(pub, 1));
+
+  const std::uint64_t last = cfg.validator_liveness_window_blocks - 1;  // the window rolls over after this height
+  for (std::uint64_t h = 1; h <= last; ++h) {
+    std::vector<PubKey32> committee{w, v};
+    std::vector<PubKey32> signers{w};
+    if (h > 2'900) signers.push_back(v);  // V misses heights 1..2900 of 9,999
+    if (h > last - 32) {
+      committee.push_back(n);
+      if (h > last - 32 + 10) signers.push_back(n);  // N misses the first 10 of its 32
+    }
+    if (h > last - 10) {
+      committee.push_back(m);
+      committee.push_back(e);
+      if (h > last - 10 + 3) signers.push_back(m);  // M misses the first 3 of its 10
+      if (h > last - 10 + 6) signers.push_back(e);  // E misses the first 6 of its 10
+    }
+    state.finalized_height = h - 1;
+    ASSERT_TRUE(consensus::liveness_min_heights_rule_active(cfg.network, state));  // mainnet: from genesis
+    consensus::update_validator_liveness_from_observed_participants(cfg, &state, h, committee, signers, true);
+  }
+  ASSERT_EQ(state.validator_liveness_window_start_height, cfg.validator_liveness_window_blocks);  // rolled over once
+
+  const auto vi = state.validators.get(v);
+  ASSERT_TRUE(vi.has_value());
+  ASSERT_EQ(vi->status, consensus::ValidatorStatus::ACTIVE);
+  ASSERT_EQ(vi->penalty_strikes, 0u);
+  for (const auto& pub : {n, m, e}) {
+    const auto info = state.validators.get(pub);
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->status, consensus::ValidatorStatus::ACTIVE);
+    ASSERT_EQ(info->penalty_strikes, 0u);
+    ASSERT_EQ(info->unbond_height, 0u);  // no exit pending for the end of the epoch
+    ASSERT_TRUE(state.validators.is_active_for_height(pub, last + 1));
+  }
+}
+
+namespace {
+
+// Drives the liveness rule (update_validator_liveness_from_observed_participants) window by window with
+// mainnet settings. W is always on the committee and always signs.
+struct LivenessRun {
+  consensus::CanonicalDerivationConfig cfg = consensus::network_canonical_derivation_config(mainnet_network(), ChainId{});
+  consensus::CanonicalDerivedState state;
+  PubKey32 w = key_from_byte(0x60).public_key;
+  std::uint64_t height{0};  // last height run
+};
+
+// What a validator does at an offset into the window: off the committee, on it and missed, on it and signed.
+enum class Seat { Off, Missed, Signed };
+using SeatPlan = std::function<Seat(std::uint64_t offset)>;
+
+LivenessRun make_liveness_run(const std::vector<PubKey32>& validators) {
+  LivenessRun r;
+  r.state.validators.set_rules(consensus::ValidatorRules{.min_bond = BOND_AMOUNT, .warmup_blocks = 0, .cooldown_blocks = 0});
+  std::uint32_t index = 0;
+  std::vector<PubKey32> all{r.w};
+  all.insert(all.end(), validators.begin(), validators.end());
+  for (const auto& pub : all) {
+    std::string err;
+    if (!r.state.validators.register_bond(pub, OutPoint{zero_hash(), index++}, 0, BOND_AMOUNT, &err)) {
+      throw std::runtime_error("register_bond: " + err);
+    }
+  }
+  r.state.validators.advance_height(1);
+  return r;
+}
+
+// Runs one window to its rollover. `rule` is whether L4 is on (mainnet: always).
+void run_liveness_window(LivenessRun* r, const std::vector<std::pair<PubKey32, SeatPlan>>& plans, bool rule) {
+  const auto start = r->state.validator_liveness_window_start_height;
+  for (;;) {
+    const std::uint64_t h = ++r->height;
+    if (h == 0) throw std::runtime_error("height 0");
+    std::vector<PubKey32> committee{r->w};
+    std::vector<PubKey32> signers{r->w};
+    for (const auto& [pub, plan] : plans) {
+      const auto seat = plan(h - std::max<std::uint64_t>(start, 1));
+      if (seat == Seat::Off) continue;
+      committee.push_back(pub);
+      if (seat == Seat::Signed) signers.push_back(pub);
+    }
+    consensus::update_validator_liveness_from_observed_participants(r->cfg, &r->state, h, committee, signers, rule);
+    if (r->state.validator_liveness_window_start_height != start) return;
+  }
+}
+
+// On the committee for `count` heights from `first` (offset into the window), missing the first `missed`.
+SeatPlan seats(std::uint64_t first, std::uint64_t count, std::uint64_t missed) {
+  return [=](std::uint64_t offset) {
+    if (offset < first || offset >= first + count) return Seat::Off;
+    return offset - first < missed ? Seat::Missed : Seat::Signed;
+  };
+}
+
+consensus::ValidatorInfo info_of(const LivenessRun& r, const PubKey32& pub) {
+  const auto info = r.state.validators.get(pub);
+  if (!info.has_value()) throw std::runtime_error("validator missing");
+  return *info;
+}
+
+}  // namespace
+
+// L4 rule: a validator below liveness_min_counted_heights (1,000 on mainnet) at the window end is not judged
+// and keeps its counts; at the next window end it is judged on both windows together. 600 + 600 counted
+// heights, 35% missed overall: not judged after window 1, SUSPENDED after window 2.
+TEST(test_liveness_min_heights_carries_a_small_sample_and_suspends_on_the_total) {
+  const auto x = key_from_byte(0x61).public_key;
+  auto r = make_liveness_run({x});
+  ASSERT_EQ(r.cfg.network.liveness_min_counted_heights, 1'000u);
+  const std::uint64_t window = r.cfg.validator_liveness_window_blocks;
+  run_liveness_window(&r, {{x, seats(window - 1 - 600, 600, 210)}}, true);  // the window's last 600 heights
+  auto info = info_of(r, x);
+  ASSERT_EQ(info.status, consensus::ValidatorStatus::ACTIVE);
+  ASSERT_EQ(info.penalty_strikes, 0u);
+  ASSERT_EQ(info.eligible_count_window, 600u);  // carried
+  ASSERT_EQ(info.participated_count_window, 390u);
+  run_liveness_window(&r, {{x, seats(0, 600, 210)}}, true);
+  info = info_of(r, x);
+  ASSERT_EQ(info.status, consensus::ValidatorStatus::SUSPENDED);  // 420 of 1,200 = 35%
+  ASSERT_EQ(info.penalty_strikes, 1u);
+  ASSERT_EQ(info.suspended_until_height, r.height + r.cfg.validator_suspend_duration_blocks);
+  ASSERT_EQ(info.eligible_count_window, 0u);  // judged: reset
+  ASSERT_EQ(info.participated_count_window, 0u);
+}
+
+// Same, 25% missed overall: ACTIVE, and its counts reset once it was judged.
+TEST(test_liveness_min_heights_carries_a_small_sample_and_keeps_a_validator_below_the_limit) {
+  const auto x = key_from_byte(0x62).public_key;
+  auto r = make_liveness_run({x});
+  const std::uint64_t window = r.cfg.validator_liveness_window_blocks;
+  run_liveness_window(&r, {{x, seats(window - 1 - 600, 600, 150)}}, true);
+  ASSERT_EQ(info_of(r, x).eligible_count_window, 600u);
+  run_liveness_window(&r, {{x, seats(0, 600, 150)}}, true);
+  const auto info = info_of(r, x);
+  ASSERT_EQ(info.status, consensus::ValidatorStatus::ACTIVE);
+  ASSERT_EQ(info.penalty_strikes, 0u);
+  ASSERT_EQ(info.eligible_count_window, 0u);
+  ASSERT_EQ(info.participated_count_window, 0u);
+}
+
+// A validator that is rarely on the committee (400 heights a window) and never signs is not let off: it
+// reaches the minimum in window 3 and is marked to exit (100% missed).
+TEST(test_liveness_min_heights_an_always_offline_rarely_picked_validator_is_forced_out) {
+  const auto x = key_from_byte(0x63).public_key;
+  auto r = make_liveness_run({x});
+  for (int windows = 1; windows <= 2; ++windows) {
+    run_liveness_window(&r, {{x, seats(100, 400, 400)}}, true);
+    const auto info = info_of(r, x);
+    ASSERT_EQ(info.unbond_height, 0u);
+    ASSERT_EQ(info.penalty_strikes, 0u);
+    ASSERT_EQ(info.eligible_count_window, 400u * static_cast<std::uint64_t>(windows));
+  }
+  run_liveness_window(&r, {{x, seats(100, 400, 400)}}, true);
+  const auto info = info_of(r, x);
+  ASSERT_EQ(info.unbond_height, r.height);  // marked to exit (EXITING at the end of the epoch)
+  ASSERT_EQ(info.penalty_strikes, 1u);
+}
+
+// For a validator on the committee all window, the L4 rule changes nothing: the same results as the old
+// rule at 29%, 30%, 59% and 60% missed of 9,999 heights.
+TEST(test_liveness_min_heights_leaves_a_full_window_unchanged) {
+  const std::vector<std::pair<std::uint8_t, std::uint64_t>> cases{{0x64, 2'900}, {0x65, 3'000}, {0x66, 5'900}, {0x67, 6'000}};
+  std::vector<std::vector<consensus::ValidatorInfo>> results;
+  for (const bool rule : {false, true}) {
+    std::vector<PubKey32> pubs;
+    for (const auto& [b, _] : cases) pubs.push_back(key_from_byte(b).public_key);
+    auto r = make_liveness_run(pubs);
+    std::vector<std::pair<PubKey32, SeatPlan>> plans;
+    for (std::size_t i = 0; i < cases.size(); ++i) plans.emplace_back(pubs[i], seats(0, 1'000'000, cases[i].second));
+    run_liveness_window(&r, plans, rule);
+    ASSERT_EQ(r.height, r.cfg.validator_liveness_window_blocks - 1);
+    std::vector<consensus::ValidatorInfo> infos;
+    for (const auto& pub : pubs) infos.push_back(info_of(r, pub));
+    ASSERT_EQ(infos[0].status, consensus::ValidatorStatus::ACTIVE);
+    ASSERT_EQ(infos[0].penalty_strikes, 0u);
+    ASSERT_EQ(infos[1].status, consensus::ValidatorStatus::SUSPENDED);
+    ASSERT_EQ(infos[2].status, consensus::ValidatorStatus::SUSPENDED);
+    ASSERT_EQ(infos[3].unbond_height, r.height);
+    for (const auto& info : infos) ASSERT_EQ(info.eligible_count_window, 0u);
+    results.push_back(infos);
+  }
+  for (std::size_t i = 0; i < cases.size(); ++i) {  // old rule vs L4 rule
+    const auto& a = results[0][i];
+    const auto& b = results[1][i];
+    ASSERT_TRUE(a.status == b.status && a.penalty_strikes == b.penalty_strikes && a.unbond_height == b.unbond_height &&
+                a.suspended_until_height == b.suspended_until_height && a.last_exit_height == b.last_exit_height &&
+                a.eligible_count_window == b.eligible_count_window &&
+                a.participated_count_window == b.participated_count_window);
+  }
+}
+
+// The rule follows its activation: before it (testnet-3 history) a validator with 32 counted heights and
+// 10 missed is SUSPENDED as before; after it, the same sample is carried, not judged.
+TEST(test_liveness_min_heights_applies_only_from_its_activation) {
+  const auto before = key_from_byte(0x68).public_key;
+  const auto after = key_from_byte(0x69).public_key;
+  auto r = make_liveness_run({before, after});
+  const std::uint64_t window = r.cfg.validator_liveness_window_blocks;
+  run_liveness_window(&r, {{before, seats(window - 1 - 32, 32, 10)}}, false);
+  ASSERT_EQ(info_of(r, before).status, consensus::ValidatorStatus::SUSPENDED);
+  run_liveness_window(&r, {{after, seats(window - 32, 32, 10)}}, true);
+  const auto info = info_of(r, after);
+  ASSERT_EQ(info.status, consensus::ValidatorStatus::ACTIVE);
+  ASSERT_EQ(info.penalty_strikes, 0u);
+  ASSERT_EQ(info.eligible_count_window, 32u);
+  ASSERT_EQ(info.participated_count_window, 22u);
+}
+
+// Mainnet has the L4 rule from genesis; testnet-3 only once its signaled upgrade is active in the parent
+// state, from the activation height on.
+TEST(test_liveness_min_heights_rule_activation_by_network) {
+  const auto& main = mainnet_network();
+  ASSERT_EQ(main.liveness_min_heights_activation_height, 0u);
+  ASSERT_EQ(main.liveness_min_counted_heights, 1'000u);
+  consensus::CanonicalDerivedState tip;
+  for (const std::uint64_t h : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{1'000'000}}) {
+    tip.finalized_height = h;
+    ASSERT_TRUE(consensus::liveness_min_heights_rule_active(main, tip));
+  }
+
+  const auto& test = testnet_network();
+  ASSERT_EQ(test.liveness_min_heights_activation_height, std::numeric_limits<std::uint64_t>::max());
+  ASSERT_EQ(test.liveness_min_counted_heights, 1'000u);
+  const auto id = consensus::liveness_min_heights_upgrade_id(test);
+  const auto known = consensus::known_upgrades(test);
+  ASSERT_TRUE(std::any_of(known.begin(), known.end(),
+                          [&](const auto& k) { return k.id == id && k.name == "liveness-min-heights"; }));
+  ASSERT_TRUE(consensus::known_upgrades(main).empty());
+
+  tip.finalized_height = 30'000;
+  ASSERT_TRUE(!consensus::liveness_min_heights_rule_active(test, tip));
+  consensus::UpgradeRecord rec;
+  rec.state = consensus::UpgradeState::Active;
+  rec.activation_height = 30'049;
+  tip.upgrade_records[id] = rec;
+  tip.finalized_height = 30'047;  // child 30,048: before the activation
+  ASSERT_TRUE(!consensus::liveness_min_heights_rule_active(test, tip));
+  tip.finalized_height = 30'048;  // child 30,049: the first height under the rule
+  ASSERT_TRUE(consensus::liveness_min_heights_rule_active(test, tip));
+
+  // The id covers the minimum: a network with another minimum has another upgrade.
+  auto other = test;
+  other.liveness_min_counted_heights = 500;
+  ASSERT_TRUE(consensus::liveness_min_heights_upgrade_id(other) != id);
 }
