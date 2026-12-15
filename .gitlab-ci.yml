@@ -453,3 +453,19 @@ release:
           url: "${PACKAGE_URL}/SHA256SUMS-linux.txt"
           direct_asset_path: /SHA256SUMS-linux.txt
           link_type: other
+
+# Copies the release to GitHub (FinalisCore/finalis-core) through the GitHub API; GitHub Actions stays
+# off. The tag itself reaches GitHub through the project's push mirror; the job waits for it. Needs the
+# CI/CD variable GITHUB_TOKEN (masked, protected; classic token with `repo` scope). Without it the job
+# skips itself, so a missing token never blocks the GitLab release.
+github-release:
+  stage: publish
+  image: alpine:3.20
+  rules:
+    - if: $CI_COMMIT_TAG
+  needs: [linux-tarball, release]
+  timeout: 45m
+  script:
+    - '[ -n "${GITHUB_TOKEN:-}" ] || { echo "GITHUB_TOKEN not set: GitHub release skipped"; exit 0; }'
+    - apk add --no-cache bash curl jq coreutils
+    - EXPECT_COMMIT="${CI_COMMIT_SHA}" bash scripts/publish_github_release.sh "${CI_COMMIT_TAG}" out
