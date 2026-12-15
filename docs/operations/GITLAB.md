@@ -1,7 +1,8 @@
 # GitLab: CI and releases
 
-The project lives at `gitlab.com/FinalisCore/finalis-core` (group `finaliscore`; the GitHub
-account is suspended). `.gitlab-ci.yml`:
+The project lives at `gitlab.com/FinalisCore/finalis-core` (group `finaliscore`). GitHub
+(`github.com/FinalisCore/finalis-core`) is a read-only copy: GitLab's push mirror sends it `main` and
+every tag, and GitHub Actions is off there. `.gitlab-ci.yml`:
 
 | Job | Runs on | When |
 |---|---|---|
@@ -15,6 +16,7 @@ account is suspended). `.gitlab-ci.yml`:
 | `coverage` (gcov + gcovr, `scripts/ci/coverage.sh`) | `saas-linux-medium-amd64` | nightly; manual button on merge requests. HTML report in the artifacts (`coverage/index.html`), line coverage % on the pipeline, covered lines shown in merge request diffs |
 | `linux-tarball` | GitLab shared runners | `v*` tags (publishes), pipelines started by hand (dry run) |
 | `release` | GitLab shared runners | `v*` tags |
+| `github-release` (copies the release and its files to GitHub) | GitLab shared runners | `v*` tags; skipped without `GITHUB_TOKEN` |
 | `docker-image-amd64`, `docker-image-arm64`, `docker-manifest` | GitLab shared runners (arm64: `saas-linux-small-arm64`) | `v*` tags (publish), pipelines started by hand (dry run, or publish with input `image_ref`) |
 
 The nightly jobs need a pipeline schedule: **Build > Pipeline schedules > New schedule**, target
@@ -50,8 +52,17 @@ quota. A manual sanitizer run on a merge request costs about 8 job-hours. Check 
 
 Push the tag to GitLab (`git push gitlab v2.2.15`). `linux-tarball` builds
 `finalis-core-linux-amd64.tar.gz` and `SHA256SUMS-linux.txt` and uploads them to the package
-registry. `release` publishes a GitLab release that links them. `scripts/install.sh` downloads from
-GitLab first and GitHub second. Not built on GitLab yet: the arm64 tarball, the Windows installer
+registry. `release` publishes a GitLab release that links them. `github-release` then waits for the
+mirror to push the tag to GitHub, checks that it points at the same commit, and publishes a GitHub
+release with the same two files (`scripts/publish_github_release.sh`, GitHub API only). It needs the
+CI/CD variable `GITHUB_TOKEN`: masked and protected, a classic GitHub token with `repo` scope; `v*`
+tags must be protected tags so protected variables reach their pipelines. `scripts/install.sh`
+downloads from GitLab first and GitHub second. The updater manifest (`manifest.txt`, `manifest.sig`)
+stays on GitLab only.
+
+To copy a release to GitHub by hand (one already published before the job existed, or a failed job):
+download the two files from GitLab, then
+`GITHUB_TOKEN=... scripts/publish_github_release.sh v2.3.13 <dir>`. Not built on GitLab yet: the arm64 tarball, the Windows installer
 and the wallet packages.
 
 The same tag builds the Docker image `registry.gitlab.com/finaliscore/finalis-core`: each
