@@ -35,6 +35,7 @@
 #include "common/network.hpp"
 #include "common/paths.hpp"
 #include "common/release_manifest.hpp"
+#include "common/signed_message.hpp"
 #include "common/socket_compat.hpp"
 #include "common/wide_arith.hpp"
 #include "common/version.hpp"
@@ -1684,6 +1685,8 @@ void print_user_cli_help(std::ostream& os) {
      << "  finalis-cli release-keygen --out <file> --pass-prompt\n"
      << "  finalis-cli release-manifest --version X.Y.Z --network <name> [--rules-fingerprint <fp>] [--upgrade-id <hex32>]... --out manifest.txt <artifact files...>\n"
      << "  finalis-cli release-sign --manifest manifest.txt --key <release key file> [--sigs manifest.sig] --pass-prompt\n"
+     << "  finalis-cli sign-message --file statement.txt --key <validator keystore> [--sigs statement.sig] --pass-prompt  # adds this key's signature (STEWARDS.md)\n"
+     << "  finalis-cli verify-message --file statement.txt [--sigs statement.sig]  # every signature must verify; prints the signer keys\n"
      << "  finalis-cli upgrade-signal --upgrade-id <hex32> [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--rpc <url>] [--pass <pass>]   (fee-free; the node signals by itself unless --no-upgrade-signal)\n"
      << "  finalis-cli validator_status [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--pass <pass>]\n"
      << "  finalis-cli economics_explain [--db ~/.finalis/" << net << "] [--file ~/.finalis/" << net << "/keystore/validator.json] [--pass <pass> | --validator <pubkey hex>]  # the reward formula with your numbers\n"
@@ -5099,6 +5102,86 @@ int run_cli(int argc, char** argv) {
     out << finalis::serialize_release_signatures(sigs);
     if (!out) {
       std::cerr << "release-sign: cannot write " << sigs_path << "\n";
+      return 1;
+    }
+    std::cout << "signatures=" << sigs_path << "\nsigners=" << sigs.size() << "\nsigned_by="
+              << finalis::hex_encode32(key.pubkey) << "\n";
+    return 0;
+  }
+
+  if (cmd == "sign-message" || cmd == "verify-message") {
+    const bool sign = cmd == "sign-message";
+    std::string file_path, key_path, passphrase, sigs_path;
+    for (int i = 2; i < argc; ++i) {
+      std::string a = argv[i];
+      if (a == "--file" && i + 1 < argc) file_path = argv[++i];
+      else if (a == "--key" && i + 1 < argc) key_path = argv[++i];
+      else if (a == "--pass" && i + 1 < argc) passphrase = argv[++i];
+      else if (a == "--sigs" && i + 1 < argc) sigs_path = argv[++i];
+    }
+    if (file_path.empty() || (sign && key_path.empty())) {
+      std::cerr << "usage: finalis-cli sign-message --file statement.txt --key <validator keystore> [--sigs statement.sig]"
+                   " --pass-prompt\n       finalis-cli verify-message --file statement.txt [--sigs statement.sig]\n";
+      return 1;
+    }
+    file_path = expand_user(file_path);
+    sigs_path = sigs_path.empty() ? std::filesystem::path(file_path).replace_extension(".sig").string()
+                                  : expand_user(sigs_path);
+    if (sigs_path == file_path) {
+      std::cerr << cmd << ": the statement and its signatures need different files (--sigs)\n";
+      return 1;
+    }
+    std::ifstream in(file_path, std::ios::binary);
+    if (!in) {
+      std::cerr << cmd << ": cannot read " << file_path << "\n";
+      return 1;
+    }
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string prev_text;
+    if (std::ifstream prev(sigs_path, std::ios::binary); prev) {
+      prev_text.assign((std::istreambuf_iterator<char>(prev)), std::istreambuf_iterator<char>());
+    }
+    std::string err;
+    if (!sign) {
+      const auto signers = finalis::verify_signed_message(text, prev_text, &err);
+      if (!signers) {
+        std::cout << "valid=no\nerror=" << err << "\n";
+        return 1;
+      }
+      std::cout << "valid=yes\nstatement_sha256=" << finalis::hex_encode32(finalis::crypto::sha256(
+                                                         finalis::Bytes(text.begin(), text.end())))
+                << "\n";
+      for (const auto& pk : *signers) std::cout << "signer=" << finalis::hex_encode32(pk) << "\n";
+      return 0;
+    }
+    finalis::keystore::ValidatorKey key;
+    if (!finalis::keystore::load_validator_keystore(expand_user(key_path), passphrase, &key, &err)) {
+      std::cerr << "sign-message: cannot load key: " << err << "\n";
+      return 1;
+    }
+    const auto sig = finalis::crypto::ed25519_sign(finalis::signed_message_digest(text),
+                                                   finalis::Bytes(key.privkey.begin(), key.privkey.end()));
+    if (!sig) {
+      std::cerr << "sign-message: signing failed\n";
+      return 1;
+    }
+    // One person may run several validators: each key adds its line; an earlier line of this key is replaced.
+    std::vector<finalis::ReleaseSignature> sigs;
+    if (!prev_text.empty()) {
+      const auto parsed = finalis::parse_release_signatures(prev_text, &err);
+      if (!parsed) {
+        std::cerr << "sign-message: existing " << sigs_path << " invalid: " << err << "\n";
+        return 1;
+      }
+      for (const auto& s : *parsed) {
+        if (s.pubkey != key.pubkey) sigs.push_back(s);
+      }
+    }
+    sigs.push_back(finalis::ReleaseSignature{key.pubkey, *sig});
+    std::ofstream out(sigs_path, std::ios::binary | std::ios::trunc);
+    out << finalis::serialize_release_signatures(sigs);
+    if (!out) {
+      std::cerr << "sign-message: cannot write " << sigs_path << "\n";
       return 1;
     }
     std::cout << "signatures=" << sigs_path << "\nsigners=" << sigs.size() << "\nsigned_by="

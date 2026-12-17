@@ -40,8 +40,16 @@ These hold now and are not up to the maintainer:
   cryptography and economics changes need a spec update and tests, and are open for comment for at
   least 7 days before merge.
 - Larger changes (protocol, economics, launch): proposed in a [GitLab work item](https://gitlab.com/finaliscore/finalis-core/-/work_items) first, with the
-  reasoning written down. Decisions and their reasons stay public.
+  reasoning written down. Decisions and their reasons stay public. Once [STEWARDS.md](STEWARDS.md) is in force, the stewards (people who run validators)
+  decide these by vote in the work item.
 - Security reports: private, per [SECURITY.md](SECURITY.md).
+
+## Stewards
+
+People who run validators can become stewards: one seat per person, proven by signing a statement
+with their validator keys. Stewards vote on larger changes, approve payments under FUNDING.md and
+review merge requests. They do not change a live chain: only validators running a release do. See
+[STEWARDS.md](STEWARDS.md) (proposed).
 
 ## From one maintainer to several
 
