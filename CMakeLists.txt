@@ -283,6 +283,7 @@ add_library(finalis_core
   src/genesis/embedded_testnet.cpp
   src/common/merkle.cpp
   src/common/release_manifest.cpp
+  src/common/signed_message.cpp
   src/common/address.cpp
   src/consensus/availability_retention.cpp
   src/wallet/utxo_selection.cpp
@@ -581,6 +582,7 @@ add_executable(finalis-tests
   tests/test_main.cpp
   tests/test_codec.cpp
   tests/test_release_manifest.cpp
+  tests/test_signed_message.cpp
   tests/test_pcp.cpp
   tests/test_reachability_advice.cpp
   tests/test_chain_id.cpp

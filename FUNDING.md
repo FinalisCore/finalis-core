@@ -46,7 +46,8 @@ Not paid: plans, time spent without a result, and the maintainer.
 
 **Not yet named.** Requirements:
 
-- two or three people, none of them the maintainer;
+- two or three people, none of them the maintainer, chosen from the stewards
+  ([STEWARDS.md](STEWARDS.md)) once that file is in force;
 - each with a public handle and a record of taking part in the project;
 - chosen in public, in a GitLab work item open for at least 14 days;
 - confirmed again every 12 months.
