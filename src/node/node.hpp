@@ -478,6 +478,8 @@ class Node {
   bool overwrite_runtime_frontier_cursor_for_test(std::uint64_t finalized_frontier);
   void set_peer_ip_for_test(int peer_id, const std::string& ip);
   void score_peer_for_test(int peer_id, p2p::MisbehaviorReason reason, const std::string& note);
+  // Delivers a P2P lifecycle event as the p2p thread does (no lock held by the caller).
+  void on_peer_event_for_test(int peer_id, p2p::PeerManager::PeerEventType type, const std::string& detail);
   void queue_overflow_while_locked_for_test(int peer_id);
   // The IP's status (connection-level faults and the strike ban) and one connection's status.
   p2p::PeerScoreStatus peer_score_status_for_test(const std::string& ip,
@@ -977,6 +979,8 @@ class Node {
   storage::NodeRuntimeStatusSnapshot build_runtime_status_snapshot_locked(std::uint64_t now_ms);
   void score_peer_locked(int peer_id, p2p::MisbehaviorReason reason, const std::string& note);
   void score_peer(int peer_id, p2p::MisbehaviorReason reason, const std::string& note);
+  // Ban check for code that does not hold mu_ (connect, accept filter, dialing); discipline_ is guarded by mu_.
+  bool ip_banned(const std::string& ip) const;
   bool should_mute_peer(int peer_id) const;
   void prune_caches_locked(std::uint64_t height, std::uint32_t round);
   bool check_rate_limit_locked(int peer_id, std::uint16_t msg_type);
@@ -1069,7 +1073,7 @@ class Node {
   consensus::VoteTracker votes_;      // precommits
   consensus::VoteTracker prevotes_;
   consensus::TimeoutVoteTracker timeout_votes_;
-  p2p::ConnectionDiscipline discipline_{30, 100, 600};  // per connection; IP ban after repeated strikes
+  p2p::ConnectionDiscipline discipline_{30, 100, 600};  // guarded by mu_; per connection; IP ban after repeated strikes
   p2p::VoteVerifyCache vote_verify_cache_{20'000};
   p2p::VoteVerifyCache invalid_vote_verify_cache_{20'000};
   p2p::VoteVerifyCache prevote_verify_cache_{20'000};

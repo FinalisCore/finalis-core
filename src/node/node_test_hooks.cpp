@@ -757,6 +757,10 @@ void Node::score_peer_for_test(int peer_id, p2p::MisbehaviorReason reason, const
   score_peer_locked(peer_id, reason, note);
 }
 
+void Node::on_peer_event_for_test(int peer_id, p2p::PeerManager::PeerEventType type, const std::string& detail) {
+  on_peer_event(peer_id, type, detail);
+}
+
 void Node::queue_overflow_while_locked_for_test(int peer_id) {
   std::lock_guard<std::mutex> lk(mu_);
   on_peer_event(peer_id, p2p::PeerManager::PeerEventType::QUEUE_OVERFLOW, "drop-low-priority");

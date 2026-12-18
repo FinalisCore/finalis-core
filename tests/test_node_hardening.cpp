@@ -606,3 +606,41 @@ TEST(test_proposal_clock_ready_follows_the_block_interval_rule) {
   parent.finalized_height = 9;
   ASSERT_TRUE(!proposal_clock_ready(later, parent, 10'149));
 }
+
+// The peer-ban list is written under the node lock (scoring) and was read without it when a peer
+// connected, when the accept filter ran and when dialing: a concurrent std::map read and insert
+// (TSan, CI 2026-12-18, tsan job on the v2.3.14 release MR). Run under TSan to see the race.
+TEST(test_node_peer_connect_ban_check_does_not_race_peer_scoring) {
+  auto cfg = make_cfg(unique_test_base("/tmp/finalis_test_node_ban_check_race"));
+  node::Node n(cfg);
+  ASSERT_TRUE(n.init());
+
+  constexpr int kRounds = 300;
+  std::atomic<bool> go{false};
+  std::thread connects([&]() {
+    while (!go.load()) std::this_thread::yield();
+    for (int i = 0; i < kRounds; ++i) {
+      n.on_peer_event_for_test(1000 + i, p2p::PeerManager::PeerEventType::CONNECTED,
+                               "198.51.100." + std::to_string(i % 50) + ":19440");
+    }
+  });
+  std::thread scoring([&]() {
+    while (!go.load()) std::this_thread::yield();
+    for (int i = 0; i < kRounds; ++i) {
+      const int id = 5000 + i;
+      n.set_peer_ip_for_test(id, "198.51.100." + std::to_string(i % 50));
+      // Enough to ban the connection: each ban is a strike against its IP.
+      for (int k = 0; k < 7; ++k) n.score_peer_for_test(id, p2p::MisbehaviorReason::INVALID_PAYLOAD, "bad");
+    }
+  });
+  go.store(true);
+  connects.join();
+  scoring.join();
+
+  // 300 banned connections over 50 IPs: 6 strikes each, every IP is banned.
+  for (int i = 0; i < 50; ++i) {
+    ASSERT_TRUE(n.peer_score_status_for_test("198.51.100." + std::to_string(i)).banned ||
+                n.peer_ip_strikes_for_test("198.51.100." + std::to_string(i)) >= 3);
+  }
+  n.stop();
+}
