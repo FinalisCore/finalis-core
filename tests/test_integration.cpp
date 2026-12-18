@@ -9106,8 +9106,12 @@ TEST(test_cluster_laggards_holding_one_third_block_lock_in_until_one_more_upgrad
   std::uint64_t activation = 0;
   const bool locked = wait_for(
       [&]() {
+        // One read: checking the state on a second read raced lock-in and left activation = 0.
         const auto rec = upgrade_record_on(*nodes[0], def.id);
-        if (not_locked()) return false;
+        if (!rec.has_value() ||
+            (rec->state != consensus::UpgradeState::LockedIn && rec->state != consensus::UpgradeState::Active)) {
+          return false;
+        }
         activation = rec->activation_height;
         return true;
       },
