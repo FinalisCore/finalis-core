@@ -414,7 +414,7 @@ bool Node::init() {
     });
     p2p_.set_accept_filter([this](const std::string& ip) {
       if (is_bootstrap_peer_ip(ip)) return true;
-      return !discipline_.is_banned(ip, now_unix());
+      return !ip_banned(ip);
     });
     p2p_.set_read_timeout_override([this](int peer_id, const p2p::PeerInfo& info) -> std::optional<std::uint32_t> {
       if (!info.established()) return std::nullopt;

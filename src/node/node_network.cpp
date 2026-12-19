@@ -769,7 +769,7 @@ void Node::on_peer_event(int peer_id, p2p::PeerManager::PeerEventType type, cons
     log_line("peer-connected peer_id=" + std::to_string(peer_id) + " dir=" + (info.inbound ? "inbound" : "outbound") +
              " endpoint=" + detail);
     const std::string ip = endpoint_to_ip(detail);
-    if (!is_bootstrap_peer_ip(ip) && discipline_.is_banned(ip, now_unix())) {
+    if (!is_bootstrap_peer_ip(ip) && ip_banned(ip)) {
       p2p_.disconnect_peer(peer_id);
       return;
     }
@@ -2501,7 +2501,7 @@ void Node::try_connect_bootstrap_peers() {
         if (is_self_endpoint_suppressed_locked(peer)) continue;
       }
       if (has_peer_endpoint(host, port)) continue;
-      if (!is_bootstrap_peer_ip(host) && discipline_.is_banned(host, now_unix())) continue;
+      if (!is_bootstrap_peer_ip(host) && ip_banned(host)) continue;
       if (!seed_preflight_ok(host, port)) continue;
       log_line("peer-connect-attempt endpoint=" + peer + " source=" + candidate.source);
       {
@@ -3235,6 +3235,11 @@ std::optional<p2p::NetAddress> Node::addrman_address_for_peer(const p2p::PeerInf
     if (parsed.has_value()) return parsed;
   }
   return std::nullopt;
+}
+
+bool Node::ip_banned(const std::string& ip) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return discipline_.is_banned(ip, now_unix());
 }
 
 void Node::score_peer(int peer_id, p2p::MisbehaviorReason reason, const std::string& note) {
